@@ -128,3 +128,15 @@ h3 { font-size: 14px; margin: 20px 0 2px; font-weight: 600; }
 .event-logs details { background: var(--page); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; min-width: 0; }
 .event-logs summary { cursor: pointer; font-weight: 600; color: var(--text-secondary); font-size: 13px; }
 .event-logs pre { margin: 8px 0 0; max-height: 340px; overflow: auto; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; color: var(--text-primary); }
+
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--grid); margin-bottom: 16px; }
+.tabs button { font: inherit; font-weight: 600; background: transparent; color: var(--text-secondary); border: 0; border-bottom: 2px solid transparent; padding: 8px 14px; cursor: pointer; }
+.tabs button[aria-selected="true"] { color: var(--text-primary); border-bottom-color: var(--series-1); }
+.tabs button:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+.strip .cells { display: flex; flex-wrap: wrap; gap: 2px; margin-top: 8px; }
+.strip .cell { width: 14px; height: 24px; border: 0; border-radius: 3px; padding: 0; cursor: pointer; }
+.strip .cell:hover, .strip .cell:focus-visible { outline: 2px solid var(--text-primary); outline-offset: 1px; }
+.cell-pass { background: var(--good); }
+.cell-fail { background: var(--critical); }
+.cell-other { background: var(--muted); }
+td .key { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 6px; border-radius: 1px; }

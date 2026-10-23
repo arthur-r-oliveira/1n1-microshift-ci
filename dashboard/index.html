@@ -16,57 +16,96 @@
     <button id="theme" class="ghost" type="button" aria-label="Toggle dark mode">Theme</button>
   </header>
 
-  <section class="filters" aria-label="Run selection">
-    <label>Run <select id="run-select"></select></label>
-    <span id="run-meta" class="muted"></span>
-  </section>
+  <nav class="tabs" role="tablist" aria-label="Views">
+    <button type="button" role="tab" id="tab-overview" aria-controls="view-overview" aria-selected="true">Overview</button>
+    <button type="button" role="tab" id="tab-details" aria-controls="view-details" aria-selected="false">Run details</button>
+  </nav>
 
-  <section id="verdict" class="verdict" aria-live="polite"></section>
+  <!-- ============================================================ OVERVIEW -->
+  <div id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+    <section class="filters" aria-label="Time range">
+      <label>Range <select id="range-select">
+        <option value="24">Last 24 hours</option>
+        <option value="168" selected>Last 7 days</option>
+        <option value="0">All runs</option>
+      </select></label>
+      <span id="ov-meta" class="muted"></span>
+    </section>
 
-  <section class="tiles" id="tiles"></section>
+    <section class="tiles" id="ov-tiles"></section>
 
-  <section class="card">
-    <h2>Claim traceability</h2>
-    <p class="muted">Each claim in the docs and the test that checks it, for the selected run.</p>
-    <div class="table-wrap"><table id="claims"><thead><tr>
-      <th>Test</th><th>Claim (quoted from the doc)</th><th>Result</th><th class="num">Measured</th><th>Details</th>
-    </tr></thead><tbody></tbody></table></div>
-  </section>
+    <section class="card">
+      <h2>Runs</h2>
+      <p class="muted">Each cell is one run, oldest to newest. Select a cell to open that run.</p>
+      <div id="ov-strip" class="strip"></div>
+    </section>
 
-  <section class="card" id="store-card" hidden>
-    <h2>Stateful replication</h2>
-    <p class="muted">A client on the bastion writes 20 records/s through the VIP to a replicated store (one instance per node, data on an LVMS PVC). The active instance replicates to its peer; after failback it catches up before serving again.</p>
-    <div class="tiles" id="store-tiles"></div>
-  </section>
+    <section class="card">
+      <h2>Test reliability</h2>
+      <p class="muted">Results per test across the runs in range. Sorted by failures, then by test ID.</p>
+      <div class="table-wrap"><table id="ov-tests"><thead><tr>
+        <th>Test</th><th class="num">Runs</th><th class="num">Pass rate</th><th class="num">Failures</th><th class="num">Median</th><th class="num">p95</th><th>Last failure</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
 
-  <section class="card">
-    <h2>Client-perceived failover downtime over time</h2>
-    <p class="muted">Node 01 MicroShift stopped → VIP moves to Node 02. Measured from the CI runner through the VIP. Reference lines: the doc's ~3 s claim and the 5 s pass threshold.</p>
-    <div id="trend" class="chart"></div>
-  </section>
+    <section class="card">
+      <h2>Client-perceived failover downtime</h2>
+      <p class="muted">Node 01 MicroShift stopped → VIP moves to Node 02, measured from the runner through the VIP. Statistics and chart cover the runs in the selected range.</p>
+      <div class="table-wrap"><table id="ov-downtime"><thead><tr>
+        <th>Target</th><th class="num">Runs</th><th class="num">Min</th><th class="num">Median</th><th class="num">p95</th><th class="num">Max</th><th class="num">Within 5 s</th>
+      </tr></thead><tbody></tbody></table></div>
+      <div id="trend" class="chart"></div>
+    </section>
 
-  <section class="card">
-    <h2>What the client saw</h2>
-    <p class="muted">Each tick is one request (every 100 ms) to the VIP, colored by the node that answered. Time 0 = disruption triggered.</p>
-    <label class="inline">Event <select id="event-select"></select></label>
-    <div id="timeline" class="chart"></div>
-    <h3>Logs for this event</h3>
-    <p class="muted">Client probe state changes and each node's keepalived journal, times relative to the trigger. Lab hostnames and addresses are replaced with labels.</p>
-    <div id="event-logs" class="event-logs"></div>
-  </section>
+    <section class="card">
+      <h2>Doc findings</h2>
+      <p class="muted">Review notes for the KCS author: places where the docs differ from what a working setup needs.</p>
+      <ul id="findings" class="findings"></ul>
+    </section>
 
-  <section class="card">
-    <h2>Doc findings</h2>
-    <p class="muted">Review notes for the KCS author: places where the docs differ from what a working setup needs.</p>
-    <ul id="findings" class="findings"></ul>
-  </section>
+    <section class="card">
+      <h2>Run history</h2>
+      <div class="table-wrap"><table id="history"><thead><tr>
+        <th>Run</th><th>Started (UTC)</th><th>Result</th><th class="num">Web (s)</th><th class="num">NodePort HTTP (s)</th><th class="num">NodePort TCP (s)</th><th class="num">Failback (s)</th><th class="num">Store lost</th><th>MicroShift</th><th>Commit</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+  </div>
 
-  <section class="card">
-    <h2>Run history</h2>
-    <div class="table-wrap"><table id="history"><thead><tr>
-      <th>Run</th><th>Started (UTC)</th><th>Result</th><th class="num">Web (s)</th><th class="num">NodePort HTTP (s)</th><th class="num">NodePort TCP (s)</th><th class="num">Failback (s)</th><th class="num">Store lost</th><th>MicroShift</th><th>Commit</th>
-    </tr></thead><tbody></tbody></table></div>
-  </section>
+  <!-- ========================================================= RUN DETAILS -->
+  <div id="view-details" role="tabpanel" aria-labelledby="tab-details" hidden>
+    <section class="filters" aria-label="Run selection">
+      <label>Run <select id="run-select"></select></label>
+      <span id="run-meta" class="muted"></span>
+    </section>
+
+    <section id="verdict" class="verdict" aria-live="polite"></section>
+
+    <section class="tiles" id="tiles"></section>
+
+    <section class="card">
+      <h2>Claim traceability</h2>
+      <p class="muted">Each claim in the docs and the test that checks it, for the selected run.</p>
+      <div class="table-wrap"><table id="claims"><thead><tr>
+        <th>Test</th><th>Claim (quoted from the doc)</th><th>Result</th><th class="num">Measured</th><th>Details</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <section class="card" id="store-card" hidden>
+      <h2>Stateful replication</h2>
+      <p class="muted">A client on the bastion writes 20 records/s through the VIP to a replicated store (one instance per node, data on an LVMS PVC). The active instance replicates to its peer; after failback it catches up before serving again.</p>
+      <div class="tiles" id="store-tiles"></div>
+    </section>
+
+    <section class="card">
+      <h2>What the client saw</h2>
+      <p class="muted">Each tick is one request (every 100 ms) to the VIP, colored by the node that answered. Time 0 = disruption triggered.</p>
+      <label class="inline">Event <select id="event-select"></select></label>
+      <div id="timeline" class="chart"></div>
+      <h3>Logs for this event</h3>
+      <p class="muted">Client probe state changes and each node's keepalived journal, times relative to the trigger. Lab hostnames and addresses are replaced with labels.</p>
+      <div id="event-logs" class="event-logs"></div>
+    </section>
+  </div>
 
   <footer class="muted">Generated by GitHub Actions on a self-hosted runner. Redacted evidence (probe samples, keepalived journals) is attached to each workflow run; lab hostnames and addresses are replaced with labels.</footer>
   <div id="tooltip" class="tooltip" role="tooltip" hidden></div>

@@ -31,6 +31,9 @@ def summary(r):
         "keepalived": r["environment"].get("keepalived"),
         "rtt_ms": r.get("client", {}).get("rtt_ms"),
         "store_lost": (r.get("store") or {}).get("lost"),
+        # Per-test status/value for the overview (cross-run reliability).
+        "tests": {t["id"]: {k: v for k, v in (("s", t["status"]), ("v", t.get("value")), ("u", t.get("unit")))
+                            if v is not None} for t in r["tests"]},
         "store_catchup_s": (r.get("store") or {}).get("catchup_s"),
     }
 
@@ -49,6 +52,8 @@ def main(results_path, site_dir):
     for old in idx["runs"][:-KEEP_RUNS]:
         (runs / f"{old['run_id']}.json").unlink(missing_ok=True)
     idx["runs"] = idx["runs"][-KEEP_RUNS:]
+    # Latest known title per test id (shared by all runs in the index).
+    idx["titles"] = {**idx.get("titles", {}), **{t["id"]: t["title"] for t in r["tests"]}}
     idx_path.write_text(json.dumps(idx, indent=1))
 
     shutil.copy(REPO / "tools" / "findings.json", site / "data" / "findings.json")

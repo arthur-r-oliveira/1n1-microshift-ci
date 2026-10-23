@@ -43,6 +43,14 @@ function badge(status) {
   return b;
 }
 
+// Compact status mark for tile labels: icon with an accessible name, no extra word.
+function statusIcon(status) {
+  const b = el("span", { class: `badge ${status}`, role: "img", "aria-label": STATUS_LABEL[status] || status,
+                          title: STATUS_LABEL[status] || status });
+  b.append(el("span", { class: "ico", "aria-hidden": "true" }, STATUS_ICON[status] || "?"));
+  return b;
+}
+
 const fmt = (v, unit = "s") => (v === null || v === undefined ? "—" : `${Number(v).toFixed(2)} ${unit}`.trim());
 const shortSha = (s) => (s ? s.slice(0, 7) : "local");
 
@@ -139,7 +147,7 @@ function renderStore() {
   const tile = (label, value, unit, note, status) => {
     const t = el("div", { class: "tile" });
     const l = el("div", { class: "label" });
-    if (status) l.append(badge(status), document.createTextNode(" "));
+    if (status) l.append(statusIcon(status), document.createTextNode(" "));
     l.append(document.createTextNode(label));
     t.append(l);
     const v = el("div", { class: "value" }, value === undefined || value === null ? "—" : String(value));
@@ -197,9 +205,9 @@ function renderClaims() {
 function renderTrend() {
   const box = $("#trend");
   box.replaceChildren();
-  const runs = INDEX.runs.filter((r) => r.downtime_s && Object.keys(r.downtime_s).length);
+  const runs = inRange().filter((r) => r.downtime_s && Object.keys(r.downtime_s).length);
   if (!runs.length) {
-    box.append(el("div", { class: "empty" }, "No failover measurements yet."));
+    box.append(el("div", { class: "empty" }, "No failover measurements in this range."));
     return;
   }
   const legend = el("div", { class: "legend" });
@@ -269,7 +277,7 @@ function renderTrend() {
   hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
   hit.addEventListener("click", () => {
     const i = Number(cross.getAttribute("x1")) ? runs.findIndex((_, k) => x(k) === Number(cross.getAttribute("x1"))) : -1;
-    if (i >= 0) selectRun(runs[i].run_id);
+    if (i >= 0) openRun(runs[i].run_id);
   });
   svg.append(hit);
   box.append(svg);
@@ -403,8 +411,8 @@ function renderHistory() {
   for (const r of [...INDEX.runs].reverse()) {
     const tr = el("tr", { class: RUN && r.run_id === RUN.run_id ? "selected" : "" });
     const c = el("td");
-    const a = el("a", { href: `#${r.run_id}` }, `#${r.run_number || r.run_id}`);
-    a.addEventListener("click", (e) => { e.preventDefault(); selectRun(r.run_id); });
+    const a = el("a", { href: `#run=${r.run_id}` }, `#${r.run_number || r.run_id}`);
+    a.addEventListener("click", (e) => { e.preventDefault(); openRun(r.run_id); });
     c.append(a);
     if (r.run_url) {
       c.append(document.createTextNode(" "));
@@ -424,6 +432,179 @@ function renderHistory() {
   }
 }
 
+// ------------------------------------------------------------- overview
+
+let RANGE_H = 168;  // hours; 0 = all runs
+
+function inRange() {
+  if (!RANGE_H) return INDEX.runs;
+  const cut = Date.now() - RANGE_H * 3600e3;
+  return INDEX.runs.filter((r) => Date.parse(r.started) >= cut);
+}
+
+function quantile(values, q) {
+  const a = values.filter((v) => typeof v === "number").sort((x, y) => x - y);
+  if (!a.length) return null;
+  const pos = (a.length - 1) * q;
+  const lo = Math.floor(pos);
+  const hi = Math.ceil(pos);
+  return a[lo] + (a[hi] - a[lo]) * (pos - lo);
+}
+
+const pct = (n, d) => (d ? `${Math.round((100 * n) / d)}%` : "—");
+const byTestId = (a, b) => a.localeCompare(b, undefined, { numeric: true });
+
+function statTile(label, value, unit, note, status) {
+  const t = el("div", { class: "tile" });
+  const l = el("div", { class: "label" });
+  if (status) l.append(statusIcon(status), document.createTextNode(" "));
+  l.append(document.createTextNode(label));
+  t.append(l);
+  const v = el("div", { class: "value" }, value === null || value === undefined ? "—" : String(value));
+  if (unit) v.append(el("small", {}, ` ${unit}`));
+  t.append(v);
+  if (note) t.append(el("div", { class: "note" }, note));
+  return t;
+}
+
+function timeAgo(iso) {
+  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  if (m < 1) return "just now";
+  if (m < 60) return `${m} min ago`;
+  if (m < 48 * 60) return `${Math.round(m / 60)} h ago`;
+  return `${Math.round(m / 1440)} days ago`;
+}
+
+function renderOvTiles() {
+  const box = $("#ov-tiles");
+  box.replaceChildren();
+  const runs = inRange();
+  const pass = runs.filter((r) => r.verdict === "pass").length;
+  const day = INDEX.runs.filter((r) => Date.parse(r.started) >= Date.now() - 86400e3).length;
+  const web = runs.map((r) => r.downtime_s?.["route-http"]);
+  const lostRuns = runs.filter((r) => typeof r.store_lost === "number");
+  const lost = lostRuns.reduce((n, r) => n + r.store_lost, 0);
+  const last = INDEX.runs[INDEX.runs.length - 1];
+  $("#ov-meta").textContent = `${runs.length} of ${INDEX.runs.length} published runs in range`;
+  box.append(
+    statTile("Runs", runs.length, "", `${day} in the last 24 h`),
+    statTile("Pass rate", pct(pass, runs.length), "", `${pass} passed · ${runs.length - pass} failed`,
+      runs.length ? (pass === runs.length ? "pass" : "fail") : null),
+    statTile("Web failover downtime, median", quantile(web, 0.5)?.toFixed(2), "s",
+      `p95 ${quantile(web, 0.95)?.toFixed(2) ?? "—"} s · doc claims ~3 s`),
+    statTile("Lost acknowledged writes", lostRuns.length ? lost : null, "",
+      `stateful store, ${lostRuns.length} runs`, lostRuns.length ? (lost === 0 ? "pass" : "fail") : null),
+    statTile("Last run", last ? `#${last.run_number || last.run_id}` : null, "",
+      last ? `${STATUS_LABEL[last.verdict]} · ${timeAgo(last.started)}` : "no runs yet", last?.verdict),
+  );
+}
+
+function renderStrip() {
+  const box = $("#ov-strip");
+  box.replaceChildren();
+  const runs = inRange().slice(-200);
+  if (!runs.length) {
+    box.append(el("div", { class: "empty" }, "No runs in this range."));
+    return;
+  }
+  const legend = el("div", { class: "legend" });
+  for (const [label, cls] of [["Pass", "pass"], ["Fail", "fail"]]) {
+    const item = el("span");
+    item.append(el("span", { class: `sw rect cell-${cls}` }));
+    item.append(document.createTextNode(label));
+    legend.append(item);
+  }
+  const cells = el("div", { class: "cells" });
+  for (const r of runs) {
+    const cls = r.verdict === "pass" ? "pass" : r.verdict === "fail" ? "fail" : "other";
+    const label = `Run #${r.run_number || r.run_id}, ${r.started.slice(0, 16).replace("T", " ")} UTC, ${STATUS_LABEL[r.verdict] || r.verdict}`;
+    const b = el("button", { type: "button", class: `cell cell-${cls}`, "aria-label": label });
+    const show = (evt) => showTip(evt, label, [
+      { value: fmt(r.downtime_s?.["route-http"]), label: "web failover downtime" },
+      { value: `${r.counts?.pass ?? 0} / ${Object.values(r.counts || {}).reduce((a, n) => a + n, 0)}`, label: "tests passed" },
+    ]);
+    b.addEventListener("pointermove", show);
+    b.addEventListener("focus", (e) => { const q = e.target.getBoundingClientRect(); show({ clientX: q.left, clientY: q.bottom }); });
+    b.addEventListener("pointerleave", hideTip);
+    b.addEventListener("blur", hideTip);
+    b.addEventListener("click", () => openRun(r.run_id));
+    cells.append(b);
+  }
+  box.append(legend, cells);
+}
+
+function renderTestTable() {
+  const body = $("#ov-tests tbody");
+  body.replaceChildren();
+  const agg = {};
+  for (const r of inRange()) {
+    for (const [id, t] of Object.entries(r.tests || {})) {
+      const a = (agg[id] ??= { runs: 0, pass: 0, fail: 0, values: [], lastFail: null, unit: t.u });
+      a.runs += 1;
+      if (t.s === "pass") a.pass += 1;
+      if (t.s === "fail") { a.fail += 1; a.lastFail = r; }
+      if (typeof t.v === "number") a.values.push(t.v);
+    }
+  }
+  const ids = Object.keys(agg).sort((x, y) => agg[y].fail - agg[x].fail || byTestId(x, y));
+  if (!ids.length) {
+    const tr = el("tr");
+    tr.append(el("td", { colspan: 7, class: "empty" }, "No per-test data yet (recorded from the next run on)."));
+    body.append(tr);
+    return;
+  }
+  for (const id of ids) {
+    const a = agg[id];
+    const gated = a.pass + a.fail;
+    const tr = el("tr");
+    const name = el("td");
+    name.append(el("b", {}, id), el("br"), el("span", { class: "muted" }, INDEX.titles?.[id] || ""));
+    tr.append(name);
+    tr.append(el("td", { class: "num" }, String(a.runs)));
+    const rate = el("td", { class: "num" });
+    if (gated) rate.append(badge(a.fail ? "fail" : "pass"), document.createTextNode(` ${pct(a.pass, gated)}`));
+    else rate.append(document.createTextNode("—"));
+    tr.append(rate);
+    tr.append(el("td", { class: "num" }, String(a.fail)));
+    tr.append(el("td", { class: "num" }, a.values.length ? fmt(quantile(a.values, 0.5), a.unit || "") : "—"));
+    tr.append(el("td", { class: "num" }, a.values.length ? fmt(quantile(a.values, 0.95), a.unit || "") : "—"));
+    const lf = el("td");
+    if (a.lastFail) {
+      const link = el("a", { href: `#run=${a.lastFail.run_id}` }, `#${a.lastFail.run_number || a.lastFail.run_id} · ${timeAgo(a.lastFail.started)}`);
+      link.addEventListener("click", (e) => { e.preventDefault(); openRun(a.lastFail.run_id); });
+      lf.append(link);
+    } else lf.append(document.createTextNode("—"));
+    tr.append(lf);
+    body.append(tr);
+  }
+}
+
+function renderDowntimeTable() {
+  const body = $("#ov-downtime tbody");
+  body.replaceChildren();
+  const runs = inRange();
+  for (const s of SERIES) {
+    const v = runs.map((r) => r.downtime_s?.[s.key]).filter((x) => typeof x === "number");
+    const tr = el("tr");
+    const name = el("td");
+    name.append(el("span", { class: "key", style: `background:var(${s.color})` }), document.createTextNode(s.label));
+    tr.append(name);
+    tr.append(el("td", { class: "num" }, String(v.length)));
+    for (const q of [0, 0.5, 0.95, 1]) tr.append(el("td", { class: "num" }, v.length ? fmt(quantile(v, q)) : "—"));
+    tr.append(el("td", { class: "num" }, pct(v.filter((x) => x <= 5).length, v.length)));
+    body.append(tr);
+  }
+}
+
+function renderOverview() {
+  renderOvTiles();
+  renderStrip();
+  renderTestTable();
+  renderDowntimeTable();
+  renderTrend();
+  renderHistory();
+}
+
 // ------------------------------------------------------------- wiring
 
 async function getJSON(path) {
@@ -432,22 +613,40 @@ async function getJSON(path) {
   return r.json();
 }
 
+function showView(view) {
+  for (const v of ["overview", "details"]) {
+    $(`#view-${v}`).hidden = v !== view;
+    $(`#tab-${v}`).setAttribute("aria-selected", String(v === view));
+  }
+  if (view === "details") renderTimeline();  // needs a visible box to size the chart
+  else renderTrend();
+}
+
 async function selectRun(id) {
   RUN = id ? await getJSON(`data/runs/${id}.json`) : null;
   $("#run-select").value = id || "";
-  if (id) history.replaceState(null, "", `#${id}`);
-  renderAll();
+  renderDetails();
 }
 
-function renderAll() {
+async function openRun(id) {
+  await selectRun(id);
+  history.replaceState(null, "", `#run=${id}`);
+  showView("details");
+}
+
+function renderDetails() {
   renderVerdict();
   renderRunMeta();
   renderTiles();
   renderStore();
   renderClaims();
-  renderTrend();
   renderTimeline();
   renderHistory();
+}
+
+function renderAll() {
+  renderOverview();
+  renderDetails();
 }
 
 async function init() {
@@ -461,8 +660,14 @@ async function init() {
     localStorage.setItem("theme", document.documentElement.dataset.theme);
     renderAll();
   });
+  $("#tab-overview").addEventListener("click", () => { history.replaceState(null, "", "#overview"); showView("overview"); });
+  $("#tab-details").addEventListener("click", () => {
+    if (RUN) history.replaceState(null, "", `#run=${RUN.run_id}`);
+    showView("details");
+  });
+  $("#range-select").addEventListener("change", (e) => { RANGE_H = Number(e.target.value); renderOverview(); });
   $("#event-select").addEventListener("change", renderTimeline);
-  $("#run-select").addEventListener("change", (e) => selectRun(e.target.value));
+  $("#run-select").addEventListener("change", (e) => openRun(e.target.value));
   window.addEventListener("resize", () => { renderTrend(); renderTimeline(); });
 
   try {
@@ -474,9 +679,18 @@ async function init() {
   const sel = $("#run-select");
   sel.replaceChildren(...[...INDEX.runs].reverse().map((r) =>
     el("option", { value: r.run_id }, `#${r.run_number || r.run_id} · ${r.started.slice(0, 10)} · ${STATUS_LABEL[r.verdict]}`)));
-  const wanted = location.hash.slice(1);
+
+  // #run=<id> opens a run; older links used #<id>.
+  const hash = location.hash.slice(1);
+  const wanted = hash.startsWith("run=") ? hash.slice(4) : hash;
   const latest = INDEX.runs[INDEX.runs.length - 1];
-  await selectRun(INDEX.runs.some((r) => r.run_id === wanted) ? wanted : latest?.run_id);
+  renderOverview();
+  if (INDEX.runs.some((r) => r.run_id === wanted)) {
+    await openRun(wanted);
+  } else {
+    if (latest) await selectRun(latest.run_id);
+    showView("overview");
+  }
 }
 
 init();
