@@ -180,7 +180,7 @@ sequenceDiagram
 1. **Self-hosted runner** on a RHEL host in the lab network (here: a bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci-setup.sh`: ansible-core 2.20, ansible-lint, yamllint, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
 2. **Repo secrets** (masked in logs): `NODE0_HOST`, `NODE1_HOST`, `VIP_ADDRESS` (VIP1), optional `VIP2_ADDRESS`, and `PULL_SECRET` (from console.redhat.com/openshift/install/pull-secret).
 3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`), `APP_DEPLOY_METHOD=direct` to skip Argo CD.
-4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch).
+4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch). While the repo is private on a plan without private Pages, the publish job still updates the `gh-pages` branch, uploads the site as a `dashboard-<run_id>` artifact, and copies it to `/var/www/1n1-dashboard` on the runner host if that directory exists (here served by httpd on port 8008, lab network only; override with the `LAB_DASHBOARD_DIR` repo variable).
 5. **Fork safety**: this is a public repo with a self-hosted runner. The workflow ignores fork PRs. Also set Settings → Actions → "Require approval for all outside collaborators".
 
 ## Reports
