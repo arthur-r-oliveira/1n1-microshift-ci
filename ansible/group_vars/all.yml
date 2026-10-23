@@ -52,9 +52,16 @@ gitops_repo: gitops-1.21-for-rhel-9-x86_64-rpms
 # 'argocd' syncs from the GitHub repo; 'direct' applies the manifests with oc
 # (used before the repo is reachable, e.g. first bootstrap).
 app_deploy_method: "{{ lookup('ansible.builtin.env', 'APP_DEPLOY_METHOD') | default('argocd', true) }}"
+# SSH URL + read-only deploy key: works for private and public repos.
 app_repo_url: >-
   {{ lookup('ansible.builtin.env', 'APP_REPO_URL')
-     | default('https://github.com/arthur-r-oliveira/1n1-microshift-ci.git', true) }}
+     | default('git@github.com:arthur-r-oliveira/1n1-microshift-ci.git', true) }}
+# Private key of the repo's read-only deploy key, from the environment
+# (ARGOCD_REPO_SSH_KEY, CI secret) or a file (ARGOCD_REPO_SSH_KEY_FILE, local runs).
+app_repo_ssh_key_file: "{{ lookup('ansible.builtin.env', 'ARGOCD_REPO_SSH_KEY_FILE') }}"
+app_repo_ssh_key: >-
+  {{ lookup('ansible.builtin.env', 'ARGOCD_REPO_SSH_KEY')
+     or (lookup('ansible.builtin.file', app_repo_ssh_key_file) if app_repo_ssh_key_file else '') }}
 app_revision: "{{ lookup('ansible.builtin.env', 'APP_REVISION') | default('main', true) }}"
 app_namespace: failover-probe
 app_route_host: failover-probe.apps.ci.local

@@ -49,7 +49,7 @@ env:
   VIP_INTERFACE: ${{ vars.VIP_INTERFACE || 'ens224' }}
   MICROSHIFT_VERSION: ${{ inputs.microshift_version || '4.22' }}
   APP_DEPLOY_METHOD: ${{ vars.APP_DEPLOY_METHOD || 'argocd' }}
-  APP_REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+  APP_REPO_URL: git@github.com:${{ github.repository }}.git
   APP_REVISION: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
   KEEPALIVED_VIRTUAL_SERVER: ${{ inputs.keepalived_virtual_server && 'true' || 'false' }}
   ANSIBLE_FORCE_COLOR: "1"
@@ -100,6 +100,7 @@ jobs:
         working-directory: ansible
         env:
           PULL_SECRET: ${{ secrets.PULL_SECRET }}
+          ARGOCD_REPO_SSH_KEY: ${{ secrets.ARGOCD_REPO_SSH_KEY }}
         run: >-
           ansible-playbook site.yml
           -e keepalived_virtual_server=${{ env.KEEPALIVED_VIRTUAL_SERVER }}

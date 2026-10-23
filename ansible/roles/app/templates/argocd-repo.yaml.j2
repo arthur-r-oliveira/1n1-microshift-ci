@@ -1,0 +1,13 @@
+# Argo CD repository credentials: the repo's read-only deploy key.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: repo-1n1-microshift-ci
+  namespace: openshift-gitops
+  labels:
+    argocd.argoproj.io/secret-type: repository
+stringData:
+  type: git
+  url: {{ app_repo_url }}
+  sshPrivateKey: |
+    {{ app_repo_ssh_key | trim | indent(4) }}

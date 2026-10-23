@@ -17,6 +17,22 @@
 - name: Deploy the workloads through Argo CD
   when: app_deploy_method == 'argocd'
   block:
+    - name: Write the Argo CD repository credentials (read-only deploy key)
+      when: app_repo_url is match('git@')
+      ansible.builtin.template:
+        src: argocd-repo.yaml.j2
+        dest: /etc/microshift/argocd-repo.yaml
+        mode: "0600"
+      no_log: true
+
+    - name: Apply the Argo CD repository credentials
+      when: app_repo_url is match('git@')
+      ansible.builtin.command: >-
+        oc --kubeconfig {{ microshift_kubeconfig }} apply -f /etc/microshift/argocd-repo.yaml
+      register: app_repo_secret
+      changed_when: "'configured' in app_repo_secret.stdout or 'created' in app_repo_secret.stdout"
+      no_log: true
+
     - name: Write the Argo CD project and Applications
       ansible.builtin.template:
         src: application.yaml.j2

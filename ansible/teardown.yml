@@ -73,6 +73,7 @@
         - /etc/microshift
         - /var/lib/microshift
         - /etc/crio/openshift-pull-secret
+        - /etc/microshift/argocd-repo.yaml
         - /etc/keepalived/keepalived.conf
         - /usr/libexec/keepalived/microshift_check.sh
         - /usr/libexec/keepalived/app_role.sh
