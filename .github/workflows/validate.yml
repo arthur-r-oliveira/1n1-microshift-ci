@@ -228,3 +228,26 @@ jobs:
       - name: Remove the MicroShift stack
         working-directory: ansible
         run: ansible-playbook teardown.yml
+
+  next:
+    # Continuous testing: queue the next run when this one ends (GitHub's cron
+    # is unreliable at 20-minute intervals). workflow_dispatch is the one event
+    # GITHUB_TOKEN may trigger. Stops on cancel, on lint failure (no fast
+    # failure loop) and with the repo variable CONTINUOUS_RUNS=false.
+    needs: [deploy, test, publish, teardown]
+    if: >-
+      !cancelled() && needs.deploy.result != 'skipped' &&
+      github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      vars.CONTINUOUS_RUNS != 'false'
+    runs-on: [self-hosted, ushift-lab]
+    permissions:
+      actions: write
+    steps:
+      - name: Queue the next run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >-
+          curl -fsS -X POST
+          -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"
+          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/validate.yml/dispatches"
+          -d '{"ref":"main"}' && echo "next run queued"

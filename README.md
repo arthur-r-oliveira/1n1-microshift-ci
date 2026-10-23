@@ -160,7 +160,8 @@ sequenceDiagram
 
 ## Schedule
 
-- Every 20 minutes (`*/20 * * * *`): fresh install, full test suite, publish, teardown. A run takes about 11 minutes.
+- **Continuously:** each run queues the next one when it finishes (job `next`), giving about 4 runs per hour back to back, since a run takes ~13 minutes. This stops when a run is cancelled or lint fails, or when the repo variable `CONTINUOUS_RUNS` is `false`.
+- Every 20 minutes (`*/20 * * * *`) as a safety net. GitHub doesn't reliably fire frequent cron schedules.
 - Nightly at 03:10 UTC: the same plus the disruptive extras (T12, T17).
 - Also on pushes to `main` and on manual dispatch. Runs never overlap (concurrency group `ushift-lab`); while one runs, at most one more waits.
 - The dashboard keeps the last 500 runs (about a week). `gh-pages` is a single commit that each publish replaces. Artifacts are kept for 30 days.
