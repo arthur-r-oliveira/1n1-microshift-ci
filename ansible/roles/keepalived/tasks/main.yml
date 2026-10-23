@@ -1,0 +1,51 @@
+---
+- name: Refresh network facts (MicroShift moves the management IP onto br-ex)
+  ansible.builtin.setup:
+    gather_subset: [network]
+
+- name: Install keepalived from the RHEL AppStream repository
+  ansible.builtin.dnf:
+    name: keepalived
+    state: present
+    enablerepo: rhel-9-for-x86_64-appstream-rpms
+
+- name: Install tcpdump (gratuitous ARP evidence for the tests)
+  ansible.builtin.dnf:
+    name: tcpdump
+    state: present
+
+- name: Install the MicroShift health check script
+  # /usr/libexec/keepalived/ carries keepalived_unconfined_script_exec_t,
+  # which lets the script run under SELinux enforcing.
+  ansible.builtin.template:
+    src: microshift_check.sh.j2
+    dest: /usr/libexec/keepalived/microshift_check.sh
+    owner: root
+    group: root
+    mode: "0755"
+    setype: keepalived_unconfined_script_exec_t
+
+- name: Install the application role hooks (notify + periodic re-send)
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/usr/libexec/keepalived/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+    setype: keepalived_unconfined_script_exec_t
+  loop: [app_role.sh, app_role_sync.sh]
+
+- name: Write keepalived.conf
+  ansible.builtin.template:
+    src: keepalived.conf.j2
+    dest: /etc/keepalived/keepalived.conf
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart keepalived
+
+- name: Enable and start keepalived
+  ansible.builtin.systemd_service:
+    name: keepalived
+    enabled: true
+    state: started

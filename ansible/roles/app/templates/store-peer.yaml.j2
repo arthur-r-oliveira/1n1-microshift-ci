@@ -1,0 +1,14 @@
+# Per-node settings for the replicated store (not in git: they differ per node).
+{% set peer = groups['microshift_nodes'] | difference([inventory_hostname]) | first %}
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ store_namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: store-peer
+  namespace: {{ store_namespace }}
+data:
+  PEER_URL: http://{{ hostvars[peer].ansible_default_ipv4.address }}:{{ store_nodeport }}

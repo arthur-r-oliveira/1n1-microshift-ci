@@ -1,0 +1,8 @@
+# Documents under review are kept outside the repository.
+docs/
+.env
+results/
+site/
+.venv/
+__pycache__/
+*.retry

@@ -1,0 +1,13 @@
+---
+# Reload (SIGHUP) instead of restart: keepalived re-reads its config without
+# going through shutdown (no VIP flap). A restart with tracked/notify scripts
+# in flight once made keepalived 2.2.8 send SIGTERM to PID 1 (systemd
+# re-exec, D-Bus dropped). Retries cover transient D-Bus errors.
+- name: Restart keepalived
+  ansible.builtin.systemd_service:
+    name: keepalived
+    state: reloaded
+  register: keepalived_reload
+  until: keepalived_reload is succeeded
+  retries: 3
+  delay: 5

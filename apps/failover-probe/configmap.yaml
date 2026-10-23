@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tcp-responder
+  namespace: failover-probe
+data:
+  server.py: |
+    # Plain TCP responder: stands in for "any TCP protocol" (e.g. OPC UA) in the PoC.
+    import os, socketserver
+    NODE = os.environ.get("NODE_NAME", "unknown")
+
+    class Handler(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.request.sendall(f"node={NODE}\n".encode())
+
+    socketserver.ThreadingTCPServer.allow_reuse_address = True
+    with socketserver.ThreadingTCPServer(("0.0.0.0", 9000), Handler) as srv:
+        srv.serve_forever()

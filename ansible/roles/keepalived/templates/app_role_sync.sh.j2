@@ -1,0 +1,9 @@
+#!/bin/bash
+# Managed by Ansible (1n1-microshift-ci).
+# vrrp_script run every 2 s: re-send the last VRRP state to the local
+# replicated store (covers pod restarts and missed notify hooks).
+# Always exits 0, so it can never affect the VRRP state itself.
+[ -r /run/keepalived-app-role ] && \
+  curl -s --connect-timeout 0.3 -m 0.5 -X PUT --data "$(cat /run/keepalived-app-role)" \
+    "http://{{ ansible_default_ipv4.address }}:{{ store_nodeport }}/role?source=sync" >/dev/null 2>&1
+exit 0

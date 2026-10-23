@@ -1,0 +1,50 @@
+---
+# The VIP NIC carries no address of its own: keepalived adds the VIPs there.
+# This has to run before MicroShift, which builds br-ex on the interface that
+# holds the default route (a DHCP lease on this NIC would add a second one).
+- name: Configure VIP interfaces without an address
+  community.general.nmcli:
+    conn_name: "vip-{{ item }}"
+    ifname: "{{ item }}"
+    type: ethernet
+    method4: disabled
+    method6: disabled
+    autoconnect: true
+    state: present
+  loop: "{{ keepalived_vips | map(attribute='interface') | unique }}"
+  register: vip_nic_conn
+
+- name: List connections bound to the VIP interfaces
+  ansible.builtin.command: nmcli -t -f NAME,DEVICE connection show
+  register: vip_nic_connections
+  changed_when: false
+
+- name: Remove other connections on the VIP interfaces (e.g. the DHCP 'Wired connection 1')
+  ansible.builtin.command: nmcli connection delete "{{ item.split(':')[0] }}"
+  loop: "{{ vip_nic_connections.stdout_lines }}"
+  when:
+    - item.split(':')[1] in (keepalived_vips | map(attribute='interface') | unique)
+    - not item.startswith('vip-')
+  changed_when: true
+
+- name: Activate the VIP interface connections
+  ansible.builtin.command: nmcli connection up "vip-{{ item.item }}"
+  loop: "{{ vip_nic_conn.results }}"
+  when: item is changed  # noqa: no-handler -- must be up before MicroShift starts
+  changed_when: true
+
+- name: ARP and reverse-path settings for two NICs on one subnet
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/90-1n1-vip.conf
+    reload: true
+  loop: "{{ vip_nic_sysctls | dict2items }}"
+  vars:
+    vip_nic_sysctls:
+      # Answer ARP only for addresses on the receiving NIC, and announce from
+      # the right one, so the VIP's MAC is always the VIP NIC's.
+      net.ipv4.conf.all.arp_ignore: 1
+      net.ipv4.conf.all.arp_announce: 2
+      # Loose reverse-path filtering: replies are routed by source policy.
+      net.ipv4.conf.all.rp_filter: 2

@@ -1,0 +1,12 @@
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: failover-probe
+  namespace: failover-probe
+spec:
+  host: failover-probe.apps.ci.local
+  to:
+    kind: Service
+    name: failover-probe
+  port:
+    targetPort: http

@@ -1,0 +1,210 @@
+name: Validate 1+1 MicroShift failover
+
+on:
+  push:
+    branches: [main]
+    paths: ["ansible/**", "apps/**", "tools/**", "dashboard/**", ".github/workflows/validate.yml"]
+  pull_request:
+    paths: ["ansible/**", "apps/**", "tools/**", "dashboard/**", ".github/workflows/validate.yml"]
+  schedule:
+    - cron: "*/20 * * * *"   # 3 runs per hour: fresh install + doc validation
+    - cron: "10 3 * * *"     # nightly run that also includes the disruptive extras
+  workflow_dispatch:
+    inputs:
+      microshift_version:
+        description: MicroShift minor version (rhocp-<v>-for-rhel-9 repo)
+        default: "4.22"
+      teardown_before:
+        description: Remove MicroShift before deploying (fresh install even if a previous run left it)
+        type: boolean
+        default: false
+      teardown_after:
+        description: Remove MicroShift after the run so the next run installs from scratch
+        type: boolean
+        default: true
+      run_extras:
+        description: Also run disruptive scenarios beyond the docs (keepalived stop, VIP NIC link loss)
+        type: boolean
+        default: false
+      keepalived_virtual_server:
+        description: Render the blueprint's virtual_server/real_server block literally
+        type: boolean
+        default: false
+
+# One shared lab: never run two pipelines against the nodes at once.
+concurrency:
+  group: ushift-lab
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  # Lab identifiers are secrets so GitHub masks them in the (public) logs.
+  NODE0_HOST: ${{ secrets.NODE0_HOST }}
+  NODE1_HOST: ${{ secrets.NODE1_HOST }}
+  VIP_ADDRESS: ${{ secrets.VIP_ADDRESS }}
+  VIP2_ADDRESS: ${{ secrets.VIP2_ADDRESS }}
+  VIP2_ENABLED: ${{ vars.VIP2_ENABLED || 'false' }}
+  VIP_INTERFACE: ${{ vars.VIP_INTERFACE || 'ens224' }}
+  MICROSHIFT_VERSION: ${{ inputs.microshift_version || '4.22' }}
+  APP_DEPLOY_METHOD: ${{ vars.APP_DEPLOY_METHOD || 'argocd' }}
+  APP_REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+  APP_REVISION: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
+  KEEPALIVED_VIRTUAL_SERVER: ${{ inputs.keepalived_virtual_server && 'true' || 'false' }}
+  ANSIBLE_FORCE_COLOR: "1"
+  TEARDOWN_KEEP_IMAGES: ${{ vars.TEARDOWN_KEEP_IMAGES || 'true' }}
+  # Per-task timing in the deploy/teardown logs (install duration).
+  ANSIBLE_CALLBACKS_ENABLED: ansible.posix.profile_tasks
+  # Unredacted evidence stays on the runner, outside the workspace.
+  RAW_EVIDENCE_DIR: ~/1n1-ci-evidence
+
+jobs:
+  lint:
+    # Self-hosted runner on a public repo: never run code from forks.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, ushift-lab]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Secret scan
+        run: python3 tools/secret_scan.py
+      - name: Toolchain
+        run: tools/ci-setup.sh
+      - name: yamllint
+        run: yamllint -s ansible apps .github
+      - name: ansible-lint
+        working-directory: ansible
+        run: ansible-lint site.yml teardown.yml storage.yml
+      - name: Python syntax
+        run: python -m py_compile tools/*.py
+
+  deploy:
+    needs: lint
+    runs-on: [self-hosted, ushift-lab]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: tools/ci-setup.sh
+      - name: Mask lab identifiers in logs
+        run: |
+          for h in "$NODE0_HOST" "$NODE1_HOST"; do
+            echo "::add-mask::${h%%.*}"
+            echo "::add-mask::${h#*.}"
+            for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
+          done
+      - name: Teardown before deploy
+        if: inputs.teardown_before
+        working-directory: ansible
+        run: ansible-playbook teardown.yml
+      - name: Deploy MicroShift, keepalived, GitOps and the probe app
+        working-directory: ansible
+        env:
+          PULL_SECRET: ${{ secrets.PULL_SECRET }}
+        run: >-
+          ansible-playbook site.yml
+          -e keepalived_virtual_server=${{ env.KEEPALIVED_VIRTUAL_SERVER }}
+
+  test:
+    needs: deploy
+    runs-on: [self-hosted, ushift-lab]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: tools/ci-setup.sh
+      - name: Mask lab identifiers in logs
+        run: |
+          for h in "$NODE0_HOST" "$NODE1_HOST"; do
+            echo "::add-mask::${h%%.*}"
+            echo "::add-mask::${h#*.}"
+            for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
+          done
+      - name: Run doc validation tests
+        run: >-
+          python -u tools/run_tests.py --results-dir results
+          ${{ (inputs.run_extras || github.event.schedule == '10 3 * * *') && '--extras' || '' }}
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: results-${{ github.run_id }}
+          # Redacted output only; raw evidence is in RAW_EVIDENCE_DIR on the runner.
+          path: |
+            results/
+            !results/raw/
+          if-no-files-found: warn
+          retention-days: 30
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ github.run_id }}
+          path: results/junit.xml
+          if-no-files-found: warn
+          retention-days: 30
+
+  publish:
+    needs: test
+    # Publish failing runs too; skip PRs so the dashboard tracks main.
+    if: always() && github.event_name != 'pull_request' && needs.test.result != 'skipped' && needs.test.result != 'cancelled'
+    runs-on: [self-hosted, ushift-lab]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: tools/ci-setup.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: results-${{ github.run_id }}
+          path: results
+      - name: Check out gh-pages
+        run: |
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
+            git fetch -q origin gh-pages
+            git worktree add site origin/gh-pages
+            git -C site checkout -q -B gh-pages
+          else
+            git worktree add --detach site
+            git -C site checkout -q --orphan gh-pages
+            git -C site rm -rqf .
+          fi
+      - name: Add this run to the dashboard
+        run: python tools/publish.py results/results.json site
+      - name: Push gh-pages
+        # The run history lives in data/ files, so the branch is kept as a
+        # single commit instead of growing by one commit per run.
+        working-directory: site
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -q --orphan gh-pages-next
+          git add -A
+          git commit -qm "Dashboard after run ${{ github.run_number }} (${{ github.sha }})"
+          git push -qf origin HEAD:gh-pages
+      - name: Clean up worktree
+        if: always()
+        run: git worktree remove --force site || true
+
+  teardown:
+    # Always leave the lab clean so the next run installs MicroShift from
+    # scratch. Inputs only exist on dispatch (null coerces to false in
+    # expressions), so other events always tear down.
+    needs: [deploy, test, publish]
+    if: >-
+      always() && needs.deploy.result != 'skipped' &&
+      (github.event_name != 'workflow_dispatch' || inputs.teardown_after)
+    runs-on: [self-hosted, ushift-lab]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: tools/ci-setup.sh
+      - name: Mask lab identifiers in logs
+        run: |
+          for h in "$NODE0_HOST" "$NODE1_HOST"; do
+            echo "::add-mask::${h%%.*}"
+            echo "::add-mask::${h#*.}"
+            for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
+          done
+      - name: Remove the MicroShift stack
+        working-directory: ansible
+        run: ansible-playbook teardown.yml

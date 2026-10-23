@@ -1,0 +1,10 @@
+# Managed by Ansible (1n1-microshift-ci)
+{% if microshift_storage_driver == 'none' %}
+storage:
+  driver: "none"
+{% endif %}
+apiServer:
+  subjectAltNames:
+{% for vip in keepalived_vips | selectattr('address') %}
+    - {{ vip.address }}
+{% endfor %}

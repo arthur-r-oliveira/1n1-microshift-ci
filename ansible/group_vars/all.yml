@@ -1,0 +1,64 @@
+---
+# MicroShift
+microshift_version: "{{ lookup('ansible.builtin.env', 'MICROSHIFT_VERSION') | default('4.22', true) }}"
+microshift_repos:
+  - "rhocp-{{ microshift_version }}-for-rhel-9-x86_64-rpms"
+  - fast-datapath-for-rhel-9-x86_64-rpms
+microshift_pull_secret: "{{ lookup('ansible.builtin.env', 'PULL_SECRET') }}"
+# LVMS (TopoLVM) carves PVs out of free space in this VG; run storage.yml first
+# on hosts whose VG is full (it drops the /home LV). 'none' disables LVMS.
+microshift_storage_driver: "{{ lookup('ansible.builtin.env', 'MICROSHIFT_STORAGE_DRIVER') | default('lvms', true) }}"
+microshift_lvms_vg: rhel
+microshift_lvms_spare_gb: 5
+microshift_kubeconfig: /var/lib/microshift/resources/kubeadmin/kubeconfig
+
+# Keepalived (values follow docs/1n1-blueprint.md)
+# VRRP adverts run on the management NIC (re-read after MicroShift moves its
+# IP onto br-ex); the VIPs live on a dedicated NIC with no address of its own.
+keepalived_vrrp_interface: "{{ ansible_default_ipv4.interface }}"
+keepalived_vips:
+  - name: VIP1
+    address: "{{ lookup('ansible.builtin.env', 'VIP_ADDRESS') }}"
+    interface: ens224
+    vrid: 51
+    master: node01
+    table: 224
+    enabled: true
+    # Tell the replicated store about VRRP state changes (notify hooks).
+    app_notify: true
+  # Reserved for an active/active layout (Node 02 primary); enable later.
+  - name: VIP2
+    address: "{{ lookup('ansible.builtin.env', 'VIP2_ADDRESS') }}"
+    interface: ens224
+    vrid: 52
+    master: node02
+    table: 225
+    enabled: "{{ lookup('ansible.builtin.env', 'VIP2_ENABLED') | default('false', true) | bool }}"
+keepalived_active_vips: "{{ keepalived_vips | selectattr('enabled') | selectattr('address') | list }}"
+# Send replies from a VIP back out of its own NIC (both NICs share a subnet).
+keepalived_vip_policy_routing: true
+keepalived_check_name: MicroShift_keepalived_check
+keepalived_check_interval: 2
+# VMware port groups often drop VRRP multicast; unicast is the safe default.
+keepalived_unicast: true
+# The blueprint mentions real_server entries on port 80 for TCP health checks.
+# That needs an LVS virtual_server; off by default because it changes the data
+# path (see the "Doc findings" panel). Enable to test the doc literally.
+keepalived_virtual_server: false
+keepalived_real_server_port: 80
+
+# GitOps (microshift-gitops / Argo CD) deploying apps/failover-probe
+gitops_repo: gitops-1.21-for-rhel-9-x86_64-rpms
+# 'argocd' syncs from the GitHub repo; 'direct' applies the manifests with oc
+# (used before the repo is reachable, e.g. first bootstrap).
+app_deploy_method: "{{ lookup('ansible.builtin.env', 'APP_DEPLOY_METHOD') | default('argocd', true) }}"
+app_repo_url: >-
+  {{ lookup('ansible.builtin.env', 'APP_REPO_URL')
+     | default('https://github.com/arthur-r-oliveira/1n1-microshift-ci.git', true) }}
+app_revision: "{{ lookup('ansible.builtin.env', 'APP_REVISION') | default('main', true) }}"
+app_namespace: failover-probe
+app_route_host: failover-probe.apps.ci.local
+# Replicated store (stateful use case): NodePort for clients (via the VIP)
+# and for replication between the two instances.
+store_namespace: replicated-store
+store_nodeport: 30500

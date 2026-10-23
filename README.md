@@ -1,0 +1,210 @@
+# 1+1 MicroShift failover CI
+
+## Why
+
+Customers running Red Hat build of MicroShift at the edge often ask how to get redundancy from two small devices. MicroShift doesn't cluster, so the answer in [KCS 7127121 — How to achieve Redundancy and implement a 1+1 Keepalived Failover with MicroShift?](https://access.redhat.com/solutions/7127121) is a 1+1 pattern: two independent MicroShift nodes behind an OS-level Keepalived VIP.
+
+This repository turns that guidance into a pipeline that runs on real hardware. It deploys the pattern from scratch, checks each statement in the article against what actually happens, and publishes the measurements. That lets the article's numbers and steps be re-verified on every MicroShift and RHEL release.
+
+## TL;DR of the guidance ([KCS 7127121](https://access.redhat.com/solutions/7127121))
+
+- **MicroShift does not natively cluster**: no multi-node clusters, no clustered etcd. For true HA at the edge, use OpenShift's 3-node, Two-Node with Arbiter (TNA) or Two-Node with Fencing (TNF) topologies. These need server-class nodes, and TNF also needs BMCs.
+- **1+1 failover with Keepalived** on the RHEL base OS is a supported configuration, as long as every component, especially Keepalived, comes from the Red Hat distribution.
+  - Node 01 is the primary (priority 100) and Node 02 the backup (99). They share a virtual IP that clients use.
+  - A `vrrp_script` (`MicroShift_keepalived_check`) health-checks MicroShift every 2 s. When it fails, Node 01 enters FAULT and drops the VIP. Node 02 takes the VIP over and sends gratuitous ARPs.
+  - Clients see **about 3 s of failover** for a simple web service or NodePort. Service switches back automatically when MicroShift recovers on Node 01.
+  - Restarting MicroShift (upgrades, config changes) fails the check, so never do maintenance on both nodes at once.
+- **A GitOps agent** on each node keeps applications consistent across the two independent instances.
+- **Stateful apps replicate their own data**: there is no shared storage and etcd isn't replicated. For stateless apps, use multiple replicas spread across the nodes, behind Keepalived or HAProxy.
+
+## Architecture
+
+```mermaid
+flowchart TB
+  gh["GitHub<br/>repo · Actions · Pages dashboard"]
+
+  subgraph bastion["Bastion VM · lab network"]
+    direction LR
+    runner["Actions runner<br/>Ansible · run_tests.py"]
+    clients["Clients<br/>probe.py · store_client.py"]
+  end
+
+  vip(("VIP1<br/>ens224"))
+
+  subgraph n1["Node 01 · MicroShift 4.22 · priority 100"]
+    direction TB
+    ka1["keepalived<br/>MicroShift_keepalived_check"]
+    app1["failover-probe<br/>:80 · :30080 · :30400"]
+    st1["replicated-store<br/>:30500"]
+    pvc1[("LVMS PVC")]
+    argo1["Argo CD"]
+    st1 --- pvc1
+  end
+
+  subgraph n2["Node 02 · MicroShift 4.22 · priority 99"]
+    direction TB
+    ka2["keepalived<br/>MicroShift_keepalived_check"]
+    app2["failover-probe<br/>:80 · :30080 · :30400"]
+    st2["replicated-store<br/>:30500"]
+    pvc2[("LVMS PVC")]
+    argo2["Argo CD"]
+    st2 --- pvc2
+  end
+
+  gh <-- "jobs · results" --> runner
+  runner -. "Ansible over SSH: deploy · teardown" .-> n1 & n2
+  clients --> vip
+  vip == "MASTER holds the VIP" ==> n1
+  vip -. "after failover" .-> n2
+  ka1 <-- "VRRP · mgmt NIC" --> ka2
+  st1 <-- "replication + catch-up" --> st2
+  argo1 & argo2 -. "pull apps/" .-> gh
+```
+
+## What the pipeline does
+
+1. **Deploy**: Ansible installs MicroShift 4.22 with LVMS, Keepalived (RHEL AppStream), microshift-gitops, a probe app and the replicated store on two RHEL 9.8 nodes.
+2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, and verifies that no acknowledged write is lost across failover and failback.
+3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs and review notes on the guidance.
+4. **Teardown**: MicroShift, LVMS volumes, GitOps and keepalived are removed after every run (even failed ones), so each run proves a fresh install. One-time host preparation and, by default, the image cache are kept. Dispatch inputs `teardown_before` / `teardown_after` override this.
+
+## CI pipeline
+
+```mermaid
+flowchart LR
+  trig["every 20 min · nightly 03:10 UTC (+extras)<br/>push to main · manual dispatch"] --> lint
+  lint["lint<br/>yamllint · ansible-lint"] --> deploy
+  deploy["deploy<br/>fresh install: VIP NIC, MicroShift + LVMS,<br/>keepalived, GitOps, workloads"] --> test
+  test["test<br/>T01–T17 against the live pair"] --> publish
+  publish["publish<br/>redacted results → Pages dashboard"] --> teardown
+  teardown["teardown (always)<br/>remove MicroShift, LVMS LVs, keepalived"]
+```
+
+## Stateful use case: the application replicates its own data
+
+The KCS states that for stateful apps, replication and failover are the application's responsibility. To test that, the pipeline runs a small **replicated store** (`apps/replicated-store/`), one instance per node:
+- **Data:** an append-only log on an **LVMS PVC**, fsync'd per write. Writes are idempotent on the client's record id.
+- **Replication:** the ACTIVE instance (behind the VIP) replicates every write to its peer synchronously (300 ms budget) and keeps a background replicator for anything not yet acknowledged.
+- **Role:** keepalived is the only source. Its `notify_master/backup/fault` hooks push each instance its VRRP state. A `vrrp_script` (`app_role_sync`, always exits 0) re-sends the state every 2 s, which covers pod restarts and missed hooks. Asking the VIP "who is serving" from inside the cluster is deliberately not used: OVN-Kubernetes can answer a pod's request to the VIP locally, which made both nodes believe they were active in testing.
+- **Promotion:** an instance that becomes ACTIVE bumps its epoch and **catches up from its peer before accepting writes**. Meanwhile writes get 503 and the client retries. If the peer is down, catch-up gives up within about 1 s so the failover isn't held up.
+- **Availability first:** when the peer is unreachable, writes are still acknowledged and replicated once it's back. If both nodes accepted writes during a split, the conflicting records are counted and reported, not resolved.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant C as Client (bastion)
+  participant V as VIP1
+  participant A as Store on Node 01
+  participant B as Store on Node 02
+  C->>V: POST /records (id, value)
+  V->>A: (Node 01 is MASTER)
+  A->>A: append + fsync (seq n, epoch e)
+  A->>B: replicate seq n
+  B-->>A: ack
+  A-->>C: 200 seq n, replicated
+  Note over A: systemctl stop microshift → check fails → FAULT
+  A->>A: notify_fault → STANDBY
+  Note over B: VRRP: Node 02 → MASTER, VIP moves
+  B->>B: notify_master → ACTIVE, epoch e+1, catch up from A
+  C->>V: POST /records (retries same id)
+  V->>B: forwarded (Node 02 now MASTER)
+  B->>A: replicate (A's pods still run)
+  B-->>C: 200 seq n+1
+  Note over A: MicroShift back → check passes → MASTER again (priority 100)
+  A->>A: notify_master → ACTIVE, epoch e+2
+  A->>B: catch up: GET /records?since=…
+  C->>V: POST /records
+  V->>A: forwarded (Node 01 MASTER again)
+  A-->>C: 503 while catching up (client retries)
+  A-->>C: 200 once caught up
+```
+
+**How it relates to OPC-UA:** this is the *transparent* redundancy pattern: the VIP hides which server is serving, and the server-side data is mirrored. Like a real OPC-UA server behind a VIP, client sessions aren't moved during a failover. Clients reconnect and retry, which is what `tools/store_client.py` does.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `ansible/site.yml` | Roles: `vip_nic`, `microshift`, `keepalived`, `gitops`, `app` |
+| `ansible/storage.yml` | Helper: frees the root VG for LVMS by dropping the `/home` LV (homes move to `/var/home`, `/home` becomes a symlink) |
+| `ansible/teardown.yml` | Removes the MicroShift stack (data, LVMS LVs, packages, keepalived, configs); runs at the end of every CI run |
+| `apps/failover-probe/` | UBI nginx + TCP responder that answer `node=<name>`, exposed as Route :80, NodePort 30080 (HTTP) and 30400 (TCP). Synced by Argo CD on each node. |
+| `apps/replicated-store/` | Stateful use case: replicated record store (`src/server.py`, stdlib Python on UBI) with an LVMS PVC, NodePort 30500. Synced by Argo CD; per-node peer settings come from Ansible. |
+| `tools/probe.py` | Client prober: one request per target every 100 ms, timestamped at send time |
+| `tools/store_client.py` | Store client: steady writes through the VIP with retries, verification of both nodes |
+| `tools/run_tests.py` | Test runner. Writes redacted `results/results.json`, `results/junit.xml`, the job summary and evidence. |
+| `tools/publish.py` | Adds a run to the Pages site |
+| `tools/findings.json` | Review notes on the guidance, shown on the dashboard |
+| `dashboard/` | Static dashboard (no external dependencies) |
+
+## Tests
+
+| ID | Claim | How |
+|---|---|---|
+| T01 | Keepalived from the Red Hat distribution | rpm vendor + source repo |
+| T02 | MicroShift does not cluster | one node per instance |
+| T03 | Primary 100, backup 99, 2 s `MicroShift_keepalived_check`, VIP on Node 01 | rendered config + VIP holder |
+| T04 | Failing check → FAULT | journal timing after `systemctl stop microshift` |
+| T05/T06 | ~3 s failover for web (Route) and NodePort/TCP | client downtime through the VIP, threshold 5 s |
+| T07 | Backup takes the VIP, sends gratuitous ARP | journal + tcpdump on Node 02 |
+| T08 | Transparent failback | start MicroShift on Node 01, measure |
+| T09 | GitOps keeps nodes consistent | Argo CD Synced/Healthy at the same revision; self-heal after drift |
+| T10 | Maintenance on both nodes = outage | simultaneous restart |
+| T11 | Links in the guidance resolve | local runs only |
+| T12 | Extras (nightly): keepalived stop, 20 s VIP NIC link loss | informational |
+| T13 | Stateful: writes are replicated to the peer | 30 s of writes, both logs identical, lag ≤ 1 s |
+| T14 | Stateful: failover keeps every acknowledged write | writes during `systemctl stop microshift`; 0 lost, 0 duplicates on Node 02 |
+| T15 | Stateful: failback catches up before serving | Node 01 has every Node 02 write before its first ack; logs identical |
+| T16 | Stateful: data survives a pod restart | delete the store pod; same records from the LVMS PVC |
+| T17 | Extras (nightly): replication link cut for 20 s | writes continue, peers converge after; informational |
+
+## Schedule
+
+- Every 20 minutes (`*/20 * * * *`): fresh install, full test suite, publish, teardown. A run takes about 11 minutes.
+- Nightly at 03:10 UTC: the same plus the disruptive extras (T12, T17).
+- Also on pushes to `main` and on manual dispatch. Runs never overlap (concurrency group `ushift-lab`); while one runs, at most one more waits.
+- The dashboard keeps the last 500 runs (about a week). `gh-pages` is a single commit that each publish replaces. Artifacts are kept for 30 days.
+
+## Lab topology and host prerequisites
+
+- Two RHEL 9.8 nodes registered to the Red Hat CDN, with root SSH access from the runner.
+- **Management NIC** (`ens192`) carries SSH, VRRP adverts and MicroShift's `br-ex`.
+- **VIP NIC** (`ens224`) has no address of its own: `vip_nic` removes its DHCP connection before MicroShift installs, otherwise MicroShift could build `br-ex` on the wrong NIC. Keepalived adds VIP1 (and later VIP2, primary on Node 02) there as a /32, with source policy routing and `arp_ignore`/`arp_announce`.
+- **IPv6** stays disabled via sysctl. The `ipv6.disable=1` kernel argument is removed (with a reboot if needed), because OVN-Kubernetes crashes without `/proc/sys/net/ipv6`.
+- **Storage**: LVMS needs free space in VG `rhel`. Run `ansible/storage.yml` once on hosts whose VG is full, or set `MICROSHIFT_STORAGE_DRIVER=none`.
+- **Argo CD**: microshift-gitops ships no `default` AppProject, so the workloads use a project scoped to this repo and their two namespaces.
+- **Ports**: Route :80, NodePorts 30080 (HTTP), 30400 (TCP) and 30500 (replicated store, client and replication traffic).
+
+## Setup (once)
+
+1. **Self-hosted runner** on a RHEL host in the lab network (here: a bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci-setup.sh`: ansible-core 2.20, ansible-lint, yamllint, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
+2. **Repo secrets** (masked in logs): `NODE0_HOST`, `NODE1_HOST`, `VIP_ADDRESS` (VIP1), optional `VIP2_ADDRESS`, and `PULL_SECRET` (from console.redhat.com/openshift/install/pull-secret).
+3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`), `APP_DEPLOY_METHOD=direct` to skip Argo CD.
+4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch).
+5. **Fork safety**: this is a public repo with a self-hosted runner. The workflow ignores fork PRs. Also set Settings → Actions → "Require approval for all outside collaborators".
+
+## Reports
+
+Each run produces, all from the redacted results:
+- `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs).
+- `results/junit.xml`: JUnit XML with one suite per test group and one testcase per test ID. Measured values are in `<properties>`, details and evidence in `<system-out>`. It's also uploaded on its own as the `junit-<run_id>` artifact.
+- A job summary table on the GitHub Actions run page.
+- Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.
+
+## What gets published
+
+Workflow logs, artifacts and the dashboard are public, so lab identifiers are kept out of them. `tools/run_tests.py` replaces hostnames, IPs, MACs and the domain with labels (`node01`, `<vip1>`, `<ip>`, ...). The workflow masks the GitHub secrets and the resolved node IPs in logs. Unredacted evidence stays on the runner in `~/1n1-ci-evidence/<run_id>/`.
+
+## Secrets hygiene
+
+Real values (pull secret, hosts, VIPs) live only in the gitignored `.env` and in GitHub repo secrets. `.env.example` is a template with placeholders. `tools/secret_scan.py` checks every tracked file for registry auth blobs, GitHub tokens, private keys and JWT-like tokens. It runs as the first step of the CI lint job and as a pre-commit hook (`git config core.hooksPath .githooks`). Red Hat's `rh-pre-commit` is recommended as well.
+
+## Local run
+
+```bash
+cp .env.example .env   # fill in
+set -a; . ./.env; set +a
+(cd ansible && ansible-playbook storage.yml && ansible-playbook site.yml)
+python3 tools/run_tests.py --results-dir results          # add --extras for T12
+python3 tools/publish.py results/results.json site && python3 -m http.server -d site
+```

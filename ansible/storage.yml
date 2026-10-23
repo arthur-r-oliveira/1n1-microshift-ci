@@ -1,0 +1,108 @@
+---
+# Helper: free space in the root VG for MicroShift LVMS (TopoLVM) by dropping
+# the separate /home logical volume. User homes move to /var/home (on the root
+# LV) and /home becomes a symlink to it, as on RHEL image mode.
+#
+#   ansible-playbook storage.yml            # then: ansible-playbook site.yml
+#
+# Idempotent: does nothing once the home LV is gone.
+- name: Move /home to /var/home and remove the home LV
+  hosts: microshift_nodes
+  become: true
+  vars:
+    storage_vg: rhel
+    storage_home_lv: home
+  tasks:
+    - name: Check whether the home LV still exists
+      ansible.builtin.command: lvs --noheadings -o lv_name {{ storage_vg }}/{{ storage_home_lv }}
+      register: storage_home_lv_check
+      changed_when: false
+      failed_when: false
+
+    - name: Migrate /home
+      when: storage_home_lv_check.rc == 0
+      block:
+        - name: Install SELinux and rsync tools
+          ansible.builtin.dnf:
+            name: [policycoreutils-python-utils, rsync]
+            state: present
+
+        - name: Label /var/home like /home
+          ansible.builtin.command: semanage fcontext -a -e /home /var/home
+          register: storage_fcontext
+          changed_when: storage_fcontext.rc == 0
+          failed_when: storage_fcontext.rc != 0 and 'already' not in storage_fcontext.stderr
+
+        - name: Create /var/home
+          ansible.builtin.file:
+            path: /var/home
+            state: directory
+            mode: "0755"
+
+        - name: Copy home directories to /var/home
+          ansible.builtin.command: rsync -aAXH /home/ /var/home/  # noqa: command-instead-of-module -- local copy on the node
+          changed_when: true
+
+        - name: Restore SELinux labels on /var/home
+          ansible.builtin.command: restorecon -R /var/home
+          changed_when: true
+
+        - name: Unmount /home and remove it from fstab
+          ansible.posix.mount:
+            path: /home
+            state: absent
+
+        - name: Remove the home LV
+          community.general.lvol:
+            vg: "{{ storage_vg }}"
+            lv: "{{ storage_home_lv }}"
+            state: absent
+            force: true
+
+    - name: Check whether /home is already a symlink
+      ansible.builtin.stat:
+        path: /home
+      register: storage_home_stat
+
+    # The mount module usually removes the mount point already; an empty
+    # directory left behind is replaced by the symlink.
+    - name: Remove a leftover empty /home directory
+      ansible.builtin.file:
+        path: /home
+        state: absent
+      when: storage_home_stat.stat.isdir | default(false) and not storage_home_stat.stat.islnk
+
+    - name: Link /home to /var/home
+      ansible.builtin.file:
+        src: var/home
+        dest: /home
+        state: link
+
+    - name: List users with homes under /home
+      ansible.builtin.getent:
+        database: passwd
+
+    - name: Point existing users at /var/home
+      ansible.builtin.user:
+        name: "{{ item.key }}"
+        home: "/var{{ item.value[4] }}"
+        move_home: false
+      loop: "{{ ansible_facts.getent_passwd | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      when: item.value[4].startswith('/home/')
+
+    - name: New users get homes under /var/home
+      ansible.builtin.lineinfile:
+        path: /etc/default/useradd
+        regexp: '^HOME='
+        line: HOME=/var/home
+
+    - name: Report free space in the VG
+      ansible.builtin.command: vgs --noheadings --units g -o vg_free {{ storage_vg }}
+      register: storage_vg_free
+      changed_when: false
+
+    - name: Show free space
+      ansible.builtin.debug:
+        msg: "{{ storage_vg }} free: {{ storage_vg_free.stdout | trim }}"

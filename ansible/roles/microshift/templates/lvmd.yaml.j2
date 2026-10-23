@@ -1,0 +1,7 @@
+# Managed by Ansible (1n1-microshift-ci)
+socket-name: /run/lvmd/lvmd.socket
+device-classes:
+  - name: default
+    volume-group: {{ microshift_lvms_vg }}
+    spare-gb: {{ microshift_lvms_spare_gb }}
+    default: true

@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+"""Validate the claims in docs/1n1-blueprint.md and docs/poc-2-node-failover.md
+against the live 1+1 MicroShift + Keepalived deployment.
+
+Runs from the CI runner, which also plays the client role: it reaches the
+nodes over SSH (as root) and measures failover through the VIP with probe.py.
+
+Writes <results-dir>/results.json (consumed by the dashboard) plus raw
+evidence (probe CSVs, keepalived journals) next to it.
+"""
+import argparse
+import concurrent.futures
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import probe  # noqa: E402
+import store_client  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+BLUEPRINT = "docs/1n1-blueprint.md"
+POC = "docs/poc-2-node-failover.md"
+KUBECONFIG = "/var/lib/microshift/resources/kubeadmin/kubeconfig"
+OC = f"oc --kubeconfig {KUBECONFIG}"
+
+
+def env(name, default=None):
+    v = os.environ.get(name, "")
+    return v if v else default
+
+
+class Ctx:
+    def __init__(self, args):
+        self.node0 = env("NODE0_HOST")
+        self.node1 = env("NODE1_HOST")
+        self.vip = env("VIP_ADDRESS")
+        if not (self.node0 and self.node1 and self.vip):
+            sys.exit("NODE0_HOST, NODE1_HOST and VIP_ADDRESS must be set")
+        self.vip_iface = env("VIP_INTERFACE", "ens224")
+        self.route_host = env("ROUTE_HOST", "failover-probe.apps.ci.local")
+        self.threshold = float(env("FAILOVER_THRESHOLD_S", "5"))
+        self.claimed = float(env("FAILOVER_CLAIMED_S", "3"))
+        self.interval = float(env("PROBE_INTERVAL_MS", "100")) / 1000
+        self.check_interval = int(env("KEEPALIVED_CHECK_INTERVAL", "2"))
+        self.deploy_method = env("APP_DEPLOY_METHOD", "argocd")
+        # Public, redacted output (uploaded and published) vs raw evidence
+        # (real hostnames/IPs), which stays on the runner.
+        self.out = Path(args.results_dir)
+        self.out.mkdir(parents=True, exist_ok=True)
+        raw = Path(os.path.expanduser(env("RAW_EVIDENCE_DIR", str(self.out / "raw"))))
+        self.raw = raw / env("GITHUB_RUN_ID", time.strftime("local-%Y%m%d%H%M%S"))
+        self.raw.mkdir(parents=True, exist_ok=True)
+        self.extras = args.extras
+        self.names = {}  # host -> MicroShift node name
+        self.iface = {}  # host -> VRRP interface
+        self.timelines = {}
+        self.logs = {}  # event -> keepalived journals + probe transitions
+        self.node_ip = {}  # host -> management IP (direct NodePort access)
+        self.event_hook = None  # optional: t_client -> (summary lines, transition lines)
+        self.store = {}  # stateful use case summary for the dashboard
+
+
+# ---------------------------------------------------------------- helpers
+
+def ssh(host, cmd, timeout=120):
+    r = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+         f"root@{host}", cmd],
+        capture_output=True, text=True, timeout=timeout)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+def out(host, cmd, timeout=120):
+    rc, so, se = ssh(host, cmd, timeout)
+    if rc != 0:
+        raise RuntimeError(f"{host}: `{cmd}` failed rc={rc}: {se or so}")
+    return so
+
+
+def wait_until(fn, timeout, step=1.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if fn():
+                return True
+        except Exception:
+            pass
+        time.sleep(step)
+    return False
+
+
+def vip_holders(ctx):
+    held = []
+    for h in (ctx.node0, ctx.node1):
+        rc, so, _ = ssh(h, f"ip -4 -o addr show | grep -qw '{ctx.vip}'")
+        if rc == 0:
+            held.append(h)
+    return held
+
+
+def node_now(host):
+    return float(out(host, "date +%s.%N"))
+
+
+def journal(host, since, unit="keepalived"):
+    """Journal lines of `unit` since node-local epoch `since`, as (epoch, text)."""
+    so = out(host, f"journalctl -u {unit} --since @{int(since) - 1} -o short-unix --no-pager")
+    lines = []
+    for ln in so.splitlines():
+        parts = ln.split(" ", 1)
+        try:
+            lines.append((float(parts[0]), parts[1] if len(parts) > 1 else ""))
+        except ValueError:
+            continue
+    return lines
+
+
+def first_line(lines, pattern, since):
+    rx = re.compile(pattern)
+    return next(((t, s) for t, s in lines if t >= since and rx.search(s)), None)
+
+
+PRIVATE_IP_RE = re.compile(r"\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)(?:\.\d{1,3}){2,3}\b")
+MAC_RE = re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I)
+
+
+class Redactor:
+    """Replaces lab identifiers with stable labels in everything made public."""
+
+    def __init__(self):
+        self.pairs = []
+
+    def add(self, secret, label):
+        if secret and secret != label:
+            self.pairs.append((secret, label))
+            self.pairs.sort(key=lambda p: -len(p[0]))
+
+    def __call__(self, text):
+        for secret, label in self.pairs:
+            text = text.replace(secret, label)
+        text = MAC_RE.sub("<mac>", text)
+        return PRIVATE_IP_RE.sub("<ip>", text)
+
+
+REDACT = Redactor()
+
+
+def save(ctx, name, text):
+    (ctx.raw / name).write_text(text)
+    (ctx.out / name).write_text(REDACT(text))
+
+
+# Set by main()'s run() wrapper: the current test group and when the previous
+# result was recorded (per-test duration for the JUnit report).
+CURRENT = {"group": "-", "since": time.time()}
+
+
+def result(tid, title, claim, doc, status, details="", value=None, unit=None, threshold=None,
+           evidence=None, extra=None):
+    now = time.time()
+    r = {"id": tid, "title": title, "claim": claim, "doc": doc, "status": status, "details": details,
+         "group": CURRENT["group"], "duration_s": round(now - CURRENT["since"], 2)}
+    CURRENT["since"] = now
+    if value is not None:
+        r["value"] = value
+        r["unit"] = unit
+    if threshold is not None:
+        r["threshold"] = threshold
+    if evidence:
+        r["evidence"] = evidence
+    if extra:
+        r.update(extra)
+    print(REDACT(f"[{status.upper():5}] {tid} {title} {details}"), flush=True)
+    return r
+
+
+def ensure_baseline(ctx, prober, timeout=420):
+    """Both nodes healthy, VIP on node0, and node0 serving every target."""
+    for h in (ctx.node0, ctx.node1):
+        ssh(h, "systemctl is-active -q microshift || systemctl start microshift; "
+               "systemctl is-active -q keepalived || systemctl start keepalived", timeout=300)
+    ok = wait_until(lambda: vip_holders(ctx) == [ctx.node0] and prober.recent_ok(ctx.names[ctx.node0], 2.0),
+                    timeout, 2)
+    if not ok:
+        raise RuntimeError(f"baseline not reached: VIP holders={vip_holders(ctx)}")
+    # Let the backup's check script settle as well.
+    wait_until(lambda: "BACKUP" in out(ctx.node1, "journalctl -u keepalived -n 20 --no-pager"), 30, 2)
+    time.sleep(3)
+
+
+def disruption(ctx, prober, name, trigger_cmd, from_host, to_host, wait_for_switch=True, settle=5.0,
+               capture_garp=False):
+    """Run `trigger_cmd` on `from_host` and measure the client-perceived impact."""
+    garp = {}
+
+    def tcpdump():
+        rc, so, se = ssh(to_host, f"timeout 40 tcpdump -l -nn -i {ctx.vip_iface} -c 4 "
+                                  f"'arp and arp[14:4] = 0x{ip_hex(ctx.vip)}' 2>&1", timeout=60)
+        garp["out"] = so
+
+    t_dump = None
+    if capture_garp:
+        t_dump = threading.Thread(target=tcpdump, daemon=True)
+        t_dump.start()
+        time.sleep(2)
+    t_client = time.time()
+    t_node = float(out(from_host, f"date +%s.%N; {trigger_cmd} </dev/null >/dev/null 2>&1 &",
+                       timeout=60).splitlines()[0])
+    to_node = ctx.names[to_host]
+    switched = wait_until(lambda: prober.recent_ok(to_node, settle), 120, 0.5) if wait_for_switch else True
+    if not wait_for_switch:
+        time.sleep(settle)
+    if t_dump:
+        t_dump.join(45)
+    per_target = {}
+    for t in prober.targets:
+        s = prober.snapshot(t.name, t_client - 5)
+        per_target[t.name] = probe.analyze(s, t_client, ctx.names[from_host], to_node)
+        ctx.timelines.setdefault(name, {})[t.name] = probe.timeline(s, t_client - 3, time.time())
+    probe.write_csv(prober.snapshot(since=t_client - 5), ctx.raw / f"probe-{name}.csv")
+    save(ctx, f"probe-{name}.csv", (ctx.raw / f"probe-{name}.csv").read_text())
+    journals = record_event(ctx, prober, name, t_client, t_node, per_target)
+    if garp.get("out"):
+        save(ctx, f"tcpdump-garp-{name}.txt", garp["out"])
+    return {"t_client": t_client, "t_node": t_node, "switched": switched, "targets": per_target,
+            "garp": garp.get("out", ""), "journals": journals}
+
+
+def ip_hex(ip):
+    return "".join(f"{int(o):02x}" for o in ip.split("."))
+
+
+def log_group(title, lines):
+    """Print a collapsible group in GitHub Actions (plain header elsewhere)."""
+    gha = env("GITHUB_ACTIONS") == "true"
+    print(REDACT(f"::group::{title}" if gha else f"----- {title}"), flush=True)
+    for ln in lines or ["(nothing logged)"]:
+        print(REDACT(ln))
+    if gha:
+        print("::endgroup::", flush=True)
+
+
+def record_event(ctx, prober, name, t_client, t_node, summary=None):
+    """Collect keepalived journals (both nodes) and probe state changes for one
+    disruption; save them as evidence, print them to the workflow log and keep
+    them for the dashboard. Returns the raw journals keyed by host."""
+    journals, kl = {}, {}
+    for i, h in enumerate((ctx.node0, ctx.node1), 1):
+        label = f"node{i:02d}"
+        try:
+            j = journal(h, t_node - 2)
+        except Exception as e:  # node may be unreachable (e.g. link-loss test)
+            j = [(t_node, f"(journal unavailable: {e})")]
+        journals[h] = j
+        save(ctx, f"journal-{name}-{label}.log", "\n".join(f"{t:.3f} {m}" for t, m in j))
+        # Drop the "<host> " prefix journalctl adds; times relative to the trigger.
+        kl[label] = [f"{t - t_node:+8.2f}s  {m.split(' ', 1)[1] if ' ' in m else m}" for t, m in j][-200:]
+    pl = probe.transitions(prober.snapshot(since=t_client - 3), t_client)
+    head = [f"event '{name}', t=0 is the trigger; probe interval {int(ctx.interval * 1000)} ms"]
+    if ctx.event_hook:
+        extra_head, extra_lines = ctx.event_hook(t_client)
+        head += extra_head
+        pl = sorted(pl + extra_lines, key=lambda ln: float(ln.strip().split("s", 1)[0]))
+    if summary:
+        head += [f"{k:14}  downtime {v['downtime_s']}s, failed samples {v['failed_samples']}, "
+                 f"first answer from {v['to_node']} at {v['switch_s']}s" for k, v in summary.items()]
+    log_group(f"[{name}] client probes", head + pl)
+    for label, lines in kl.items():
+        log_group(f"[{name}] keepalived {label}", lines)
+    ctx.logs[name] = {"summary": head, "probe": pl[-300:], "keepalived": kl}
+    return journals
+
+
+# ------------------------------------------------------------------ tests
+
+def t01_keepalived_source(ctx):
+    ev, ok = [], True
+    for h in (ctx.node0, ctx.node1):
+        vendor = out(h, "rpm -q --qf '%{VENDOR}|%{NAME}-%{VERSION}-%{RELEASE}' keepalived")
+        repo = out(h, "dnf -q repoquery --installed --qf '%{from_repo}' keepalived 2>/dev/null || "
+                      "dnf info --installed keepalived | awk -F: '/From repo/{gsub(/ /,\"\",$2);print $2}'")
+        good = vendor.startswith("Red Hat") and "appstream" in repo
+        ok &= good
+        ev.append(f"{ctx.names[h]}: {vendor} from {repo}")
+    return result("T01", "Keepalived comes from the Red Hat distribution",
+                  "supported provided all components — especially Keepalived — are used from the Red Hat distribution",
+                  BLUEPRINT, "pass" if ok else "fail", "; ".join(ev), evidence=ev)
+
+
+def t02_independent_nodes(ctx):
+    ev, ok = [], True
+    for h in (ctx.node0, ctx.node1):
+        nodes = out(h, f"{OC} get nodes -o name").split()
+        ok &= len(nodes) == 1
+        ev.append(f"{h.split('.')[0]}: {len(nodes)} node(s) {' '.join(nodes)}")
+    return result("T02", "MicroShift instances are independent single-node clusters",
+                  "MicroShift does not natively support multi-node clusters or clustered etcd",
+                  BLUEPRINT, "pass" if ok else "fail", "; ".join(ev), evidence=ev)
+
+
+def t03_roles(ctx):
+    conf = {h: out(h, "cat /etc/keepalived/keepalived.conf") for h in (ctx.node0, ctx.node1)}
+    save(ctx, "keepalived-node01.conf", conf[ctx.node0])
+    save(ctx, "keepalived-node02.conf", conf[ctx.node1])
+
+    def grab(c, key):
+        m = re.search(rf"^\s*{key}\s+(\S+)", c, re.M)
+        return m.group(1) if m else None
+
+    s0, p0 = grab(conf[ctx.node0], "state"), grab(conf[ctx.node0], "priority")
+    s1, p1 = grab(conf[ctx.node1], "state"), grab(conf[ctx.node1], "priority")
+    m = re.search(r"vrrp_script\s+(\S+)\s*{[^}]*interval\s+(\d+)", conf[ctx.node0], re.S)
+    holders = vip_holders(ctx)
+    checks = {
+        "node01 MASTER/100": (s0, p0) == ("MASTER", "100"),
+        "node02 BACKUP/99": (s1, p1) == ("BACKUP", "99"),
+        "vrrp_script MicroShift_keepalived_check every 2s": bool(m) and m.group(1) == "MicroShift_keepalived_check"
+                                                           and m.group(2) == "2",
+        "VIP held by node01 only": holders == [ctx.node0],
+    }
+    ev = [f"{k}: {'ok' if v else 'NO'}" for k, v in checks.items()]
+    return result("T03", "Node 01 is primary (100), Node 02 backup (99), VIP on Node 01",
+                  "Node 01 is configured as ACTIVE with a higher priority (e.g., 100); Node 02 is configured as "
+                  "BACKUP with a lower priority (e.g., 99)",
+                  BLUEPRINT, "pass" if all(checks.values()) else "fail", "; ".join(ev), evidence=ev)
+
+
+def failover_tests(ctx, prober):
+    """T04-T08 all come from one controlled failover + failback cycle."""
+    res = []
+    ensure_baseline(ctx, prober)
+    ev = disruption(ctx, prober, "failover", "systemctl stop microshift", ctx.node0, ctx.node1,
+                    capture_garp=True)
+    j0, j1 = ev["journals"][ctx.node0], ev["journals"][ctx.node1]
+
+    # T04: check script failure -> FAULT
+    fault = first_line(j0, r"Entering FAULT STATE", ev["t_node"])
+    script = first_line(j0, r"MicroShift_keepalived_check.*(returning 1|failed|exited)", ev["t_node"])
+    limit = 2 * ctx.check_interval + 1
+    if fault:
+        lat = round(fault[0] - ev["t_node"], 2)
+        status = "pass" if lat <= limit else "fail"
+        details = f"FAULT {lat}s after `systemctl stop microshift` (limit {limit}s)"
+    else:
+        lat, status, details = None, "fail", "no 'Entering FAULT STATE' in node01 journal"
+    res.append(result("T04", "Failing health check puts Node 01 into FAULT state",
+                      "This script failing (exiting with status 1) is enough to trigger a failover … Node 01 enters "
+                      "FAULT STATE, removes its VIPs", BLUEPRINT, status, details, lat, "s", limit,
+                      evidence=[s for _, s in filter(None, [script, fault])]))
+
+    # T05 / T06: client-perceived failover time
+    tg = ev["targets"]
+    web = tg["route-http"]
+    r5 = failover_result(ctx, "T05", "Web service (Route on port 80) fails over within threshold",
+                         "approximately 3 seconds from the client's perspective for a simple web service",
+                         web, ev["switched"])
+    r5["targets"] = {"route-http": web}
+    res.append(r5)
+    np_worst = max((tg["nodeport-http"], tg["nodeport-tcp"]), key=lambda x: x["downtime_s"])
+    r6 = failover_result(ctx, "T06", "NodePort traffic (HTTP and raw TCP) fails over within threshold",
+                         "Ingress and Egress traffic for NodePort … any TCP protocol would work and show failover",
+                         np_worst, ev["switched"], doc=POC)
+    r6["targets"] = {k: tg[k] for k in ("nodeport-http", "nodeport-tcp")}
+    res.append(r6)
+
+    # T07: gratuitous ARP from the new master
+    garp_j = first_line(j1, r"[Ss]ending gratuitous ARP", ev["t_node"])
+    master = first_line(j1, r"Entering MASTER STATE", ev["t_node"])
+    garp_pkts = [ln for ln in ev["garp"].splitlines() if "ARP" in ln and ctx.vip in ln]
+    evidence = [s for _, s in filter(None, [master, garp_j])] + garp_pkts[:4]
+    res.append(result("T07", "Backup takes the VIP and sends gratuitous ARPs",
+                      "BACKUP Node 02 detects this, takes over the VIP, transitions to ACTIVE STATE, and sends "
+                      "gratuitous ARPs to update network caches",
+                      BLUEPRINT, "pass" if master and (garp_j or garp_pkts) and vip_holders(ctx) == [ctx.node1]
+                      else "fail",
+                      f"MASTER on node02: {'yes' if master else 'no'}; GARP in journal: {'yes' if garp_j else 'no'}; "
+                      f"GARP packets captured: {len(garp_pkts)}", evidence=evidence))
+
+    # T08: failback when MicroShift returns
+    fb = disruption(ctx, prober, "failback", "systemctl start microshift", ctx.node0, ctx.node0)
+    # from_node for failback is node02 (who was serving)
+    for v in fb["targets"].values():
+        v["from_node"] = ctx.names[ctx.node1]
+    worst = max(fb["targets"].values(), key=lambda x: x["downtime_s"])
+    back = fb["switched"] and vip_holders(ctx) == [ctx.node0]
+    status = "pass" if back and worst["downtime_s"] <= ctx.threshold else "fail"
+    res.append(result("T08", "Service switches back to Node 01 when MicroShift is restarted",
+                      "When MicroShift is restarted on the original ACTIVE node, service transparently switches back "
+                      "to it", BLUEPRINT, status,
+                      f"VIP back on node01: {'yes' if back else 'no'}; worst downtime {worst['downtime_s']}s, "
+                      f"switch-back {worst['switch_s']}s after start",
+                      worst["downtime_s"], "s", ctx.threshold, extra={"targets": fb["targets"]}))
+    return res
+
+
+def failover_result(ctx, tid, title, claim, m, switched, doc=BLUEPRINT):
+    d = m["downtime_s"]
+    status = "pass" if switched and d <= ctx.threshold else "fail"
+    return result(tid, title, claim, doc, status,
+                  f"downtime {d}s ({m['failed_samples']} failed samples), first answer from node02 "
+                  f"{m['switch_s']}s after trigger; doc claims ~{ctx.claimed:g}s, threshold {ctx.threshold:g}s",
+                  d, "s", ctx.threshold, extra={"switch_s": m["switch_s"], "claimed": ctx.claimed})
+
+
+def t09_gitops(ctx):
+    if ctx.deploy_method != "argocd":
+        return [result("T09", "GitOps keeps both nodes consistent",
+                       "A GitOps agent can be implemented on both nodes to ensure applications are consistently "
+                       "deployed", BLUEPRINT, "skip", f"APP_DEPLOY_METHOD={ctx.deploy_method}")]
+    q = (f"{OC} -n openshift-gitops get application failover-probe -o "
+         "jsonpath='{.status.sync.status} {.status.health.status} {.status.sync.revision}'")
+
+    def state(h):
+        parts = out(h, q).split()
+        return parts + [""] * (3 - len(parts))
+
+    synced = wait_until(lambda: all(state(h)[:2] == ["Synced", "Healthy"] for h in (ctx.node0, ctx.node1)), 300, 5)
+    s0, s1 = state(ctx.node0), state(ctx.node1)
+    same = s0[2] and s0[2] == s1[2]
+    ev = [f"node01: {' '.join(s0)}", f"node02: {' '.join(s1)}"]
+    res = [result("T09", "Both nodes converge on the same Git revision via Argo CD",
+                  "A GitOps agent can be implemented on both nodes to ensure applications are consistently deployed "
+                  "and configured across independent MicroShift nodes", BLUEPRINT,
+                  "pass" if synced and same else "fail", "; ".join(ev), evidence=ev,
+                  extra={"revision": s0[2]})]
+
+    # Drift: delete the workload on node02 and expect Argo CD self-heal.
+    t0 = time.time()
+    out(ctx.node1, f"{OC} -n failover-probe delete deployment failover-probe --wait=false")
+    healed = wait_until(lambda: ssh(ctx.node1, f"{OC} -n failover-probe rollout status deployment/failover-probe "
+                                               "--timeout=5s")[0] == 0, 300, 3)
+    took = round(time.time() - t0, 1)
+    res.append(result("T09b", "Argo CD restores drift on a node (self-heal)",
+                      "helps maintain configuration consistency, since clustered etcd is not feasible",
+                      BLUEPRINT, "pass" if healed else "fail",
+                      f"deployment deleted on node02, restored in {took}s" if healed else "not restored in 300s",
+                      took if healed else None, "s"))
+    return res
+
+
+def t10_simultaneous_maintenance(ctx, prober):
+    ensure_baseline(ctx, prober)
+    t_node = {}
+
+    def restart(h):
+        t_node[h] = float(out(h, "date +%s.%N; systemctl restart microshift", timeout=300).splitlines()[0])
+
+    t_client = time.time()
+    with concurrent.futures.ThreadPoolExecutor(2) as ex:
+        list(ex.map(restart, (ctx.node0, ctx.node1)))
+    recovered = wait_until(lambda: prober.recent_ok(ctx.names[ctx.node0], 3.0), 300, 1)
+    faults = {h: first_line(journal(h, t_node[h]), r"Entering FAULT STATE", t_node[h]) for h in t_node}
+    m = probe.analyze(prober.snapshot("route-http", t_client - 5), t_client,
+                      ctx.names[ctx.node0], ctx.names[ctx.node0])
+    ctx.timelines["maintenance"] = {
+        t.name: probe.timeline(prober.snapshot(t.name, t_client - 3), t_client - 3, time.time())
+        for t in prober.targets}
+    record_event(ctx, prober, "maintenance", t_client, min(t_node.values()),
+                 {t.name: probe.analyze(prober.snapshot(t.name, t_client - 5), t_client,
+                                        ctx.names[ctx.node0], ctx.names[ctx.node0]) for t in prober.targets})
+    both_fault = all(faults.values())
+    if both_fault:
+        status, note = "pass", "both nodes entered FAULT during the restart, as the doc warns"
+    else:
+        status = "warn"
+        missed = [ctx.names[h] for h, f in faults.items() if not f]
+        note = (f"check script did not catch the restart window on {', '.join(missed)} "
+                f"(restart shorter than the {ctx.check_interval}s check interval or pods kept serving)")
+    return result("T10", "Restarting MicroShift on both nodes at once causes an outage",
+                  "The check script fails during this period — avoid running maintenance on both nodes "
+                  "simultaneously", BLUEPRINT, status,
+                  f"{note}; client downtime {m['downtime_s']}s; recovered: {'yes' if recovered else 'no'}",
+                  m["downtime_s"], "s")
+
+
+LINK_RE = re.compile(r"\]\((https?://[^)\s]+)\)")
+INTERNAL_HOSTS = ("docs.google.com", "redhat.atlassian.net", "issues.redhat.com", "source.redhat.com")
+
+
+def t11_links(ctx):
+    res = []
+    for doc in (BLUEPRINT, POC):
+        if not (REPO / doc).exists():
+            # docs/ is not part of the repository; only checked where it exists.
+            res.append(result("T11" + ("a" if doc == BLUEPRINT else "b"), f"Links in {Path(doc).name} resolve",
+                              "documentation links are valid and customer-accessible", doc, "skip",
+                              "document not available on this runner"))
+            continue
+        text = (REPO / doc).read_text()
+        urls = list(dict.fromkeys(LINK_RE.findall(text)))
+        # The blueprint's private notes are not customer facing; check them separately.
+        bad, internal, blocked, ev = [], [], [], []
+        for u in urls:
+            host = urllib.request.urlparse(u).hostname or ""
+            if host in INTERNAL_HOSTS:
+                # Never echo internal URLs; the host is enough to act on.
+                internal.append(u)
+                ev.append(f"INTERNAL link on {host}")
+                continue
+            code, final = check_url(u)
+            redirected = final and final.rstrip("/") != u.rstrip("/")
+            if code in (401, 403, 429):
+                # docs.redhat.com and others reject automated clients; that
+                # says nothing about the link itself.
+                blocked.append(u)
+            elif code is None or code >= 400:
+                bad.append(u)
+            ev.append(f"{code or 'ERR'} {u}" + (f" -> {final}" if redirected else ""))
+        status = "fail" if bad else ("warn" if internal or blocked else "pass")
+        res.append(result("T11" + ("a" if doc == BLUEPRINT else "b"), f"Links in {Path(doc).name} resolve",
+                          "documentation links are valid and customer-accessible", doc, status,
+                          f"{len(urls)} links: {len(bad)} broken, {len(blocked)} not verifiable (bot protection), "
+                          f"{len(internal)} internal-only", evidence=ev))
+    return res
+
+
+def check_url(u):
+    req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 (1n1-microshift-ci link check)"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.geturl()
+    except urllib.error.HTTPError as e:
+        return e.code, e.geturl()
+    except Exception:
+        return None, None
+
+
+def t12_extras(ctx, prober):
+    res = []
+    ensure_baseline(ctx, prober)
+    ev = disruption(ctx, prober, "keepalived-stop", "systemctl stop keepalived", ctx.node0, ctx.node1)
+    w = max(ev["targets"].values(), key=lambda x: x["downtime_s"])
+    res.append(result("T12a", "Failover when keepalived itself stops on Node 01 (not in doc)",
+                      "beyond the documented scenario", "-", "info",
+                      f"worst downtime {w['downtime_s']}s", w["downtime_s"], "s"))
+    ssh(ctx.node0, "systemctl start keepalived")
+
+    ensure_baseline(ctx, prober)
+    iface = ctx.vip_iface
+    cmd = (f"systemd-run --on-active=1 --unit=ci-linkdown /bin/sh -c "
+           f"'ip link set {iface} down; sleep 20; ip link set {iface} up'")
+    ev = disruption(ctx, prober, "link-loss", cmd, ctx.node0, ctx.node1)
+    w = max(ev["targets"].values(), key=lambda x: x["downtime_s"])
+    res.append(result("T12b", "Failover when Node 01 loses the VIP NIC link for 20s (not in doc)",
+                      "beyond the documented scenario", "-", "info",
+                      f"worst downtime {w['downtime_s']}s (track_interface, not the health check)",
+                      w["downtime_s"], "s"))
+    time.sleep(25)
+    ensure_baseline(ctx, prober)
+    return res
+
+
+# ------------------------------------------------------------ stateful
+
+def store_hosts(ctx):
+    return {"node01": ctx.node_ip[ctx.node0], "node02": ctx.node_ip[ctx.node1]}
+
+
+def store_stats_lines(ctx):
+    lines = []
+    for label, ip in store_hosts(ctx).items():
+        st = store_client.stats(ip) or {}
+        lines.append(f"store {label}: role {st.get('role')} ({st.get('role_source')}), epoch {st.get('epoch')}, "
+                     f"last_seq {st.get('last_seq')}, lag {st.get('lag')}, conflicts {st.get('conflicts')}, "
+                     f"last catch-up {st.get('last_catchup_s')}s ok={st.get('last_catchup_ok')}")
+    return lines
+
+
+def wait_store_roles(ctx, active, timeout=90):
+    """Wait until the store on `active` is ACTIVE (not catching up) and the other is STANDBY."""
+    hosts = {ctx.node0: ctx.node_ip[ctx.node0], ctx.node1: ctx.node_ip[ctx.node1]}
+
+    def ok():
+        st = {h: store_client.stats(ip) for h, ip in hosts.items()}
+        return all(st.values()) and all(
+            st[h]["role"] == ("ACTIVE" if h == active else "STANDBY") and not st[h]["catching_up"] for h in st)
+    return wait_until(ok, timeout, 1)
+
+
+def converge(ctx, timeout=30):
+    hosts = list(store_hosts(ctx).values())
+    return wait_until(lambda: len({(store_client.stats(h) or {}).get("ids_sha256") for h in hosts}) == 1, timeout, 1)
+
+
+def stateful_tests(ctx, prober):
+    """T13-T16: application-level replication through failover and failback."""
+    res, n0, n1 = [], ctx.names[ctx.node0], ctx.names[ctx.node1]
+    ensure_baseline(ctx, prober)
+    if not wait_store_roles(ctx, ctx.node0):
+        raise RuntimeError("replicated store not ACTIVE on node01 / STANDBY on node02: " + "; ".join(
+            store_stats_lines(ctx)))
+    w = store_client.Writer(ctx.vip, rate=20).start()
+    ctx.event_hook = lambda t0: (store_stats_lines(ctx), w.transitions(t0, t0 - 3))
+    try:
+        # T13: steady state
+        t_start, max_lag = time.time(), 0
+        while time.time() - t_start < 30:
+            st = store_client.stats(ctx.node_ip[ctx.node0]) or {}
+            max_lag = max(max_lag, st.get("lag") or 0)
+            time.sleep(1)
+        w.pause()
+        converge(ctx, 10)
+        v = store_client.verify(w.acked_ids(), store_hosts(ctx))
+        w.resume()
+        ok = v["identical"] and v["lost_acked"] == 0 and v["duplicates"] == 0 and max_lag <= 20
+        res.append(result("T13", "Writes on the active node are replicated to the peer",
+                          "For stateful applications in a 1+1 MicroShift setup, data replication and failover are "
+                          "the application's responsibility", BLUEPRINT, "pass" if ok else "fail",
+                          f"{v['acked']} acked writes, both nodes identical: {v['identical']}, lost {v['lost_acked']}, "
+                          f"duplicates {v['duplicates']}, max replication lag {max_lag} records (limit 20 = 1 s)",
+                          max_lag, "records", 20))
+
+        # T14: failover keeps acknowledged data
+        ev = disruption(ctx, prober, "store-failover", "systemctl stop microshift", ctx.node0, ctx.node1)
+        wait_until(lambda: w.served_by(n1, 3), 60, 0.5)
+        fo_unavail = w.unavailability(ev["t_client"])
+        acked_fo = w.acked_ids()
+        ctx.timelines["store-failover"]["store-write"] = w.timeline(ev["t_client"] - 3, time.time())
+        v = store_client.verify(acked_fo, {"node02": ctx.node_ip[ctx.node1]})
+        st1 = store_client.stats(ctx.node_ip[ctx.node1]) or {}
+        st0f = store_client.stats(ctx.node_ip[ctx.node0]) or {}
+        lost, dup = v["nodes"]["node02"]["missing_acked"], v["nodes"]["node02"]["duplicates"]
+        # Exactly one ACTIVE: the old primary must have stepped down.
+        single = st1.get("role") == "ACTIVE" and st0f.get("role") == "STANDBY"
+        ok = lost == 0 and dup == 0 and single
+        res.append(result("T14", "Failover keeps every acknowledged write",
+                          "data replication and failover are the application's responsibility, since there is no "
+                          "shared storage and etcd is not replicated", BLUEPRINT, "pass" if ok else "fail",
+                          f"node02 {st1.get('role')} (epoch {st1.get('epoch')}), node01 {st0f.get('role')}; acked writes "
+                          f"missing on node02 {lost}, duplicates {dup}; writes unavailable for {fo_unavail}s",
+                          fo_unavail, "s", extra={"store": {"lost": lost, "duplicates": dup}}))
+
+        # T15: failback catches up before serving
+        time.sleep(10)  # node02 keeps taking writes
+        ev = disruption(ctx, prober, "store-failback", "systemctl start microshift", ctx.node0, ctx.node0)
+        wait_until(lambda: w.served_by(n0, 3), 90, 0.5)
+        fb_unavail = w.unavailability(ev["t_client"])
+        first = w.first_ack_from(n0, ev["t_client"])
+        ctx.timelines["store-failback"]["store-write"] = w.timeline(ev["t_client"] - 3, time.time())
+        w.pause()
+        converge(ctx, 15)
+        acked_all = w.acked_ids()
+        v = store_client.verify(acked_all, store_hosts(ctx))
+        st0 = store_client.stats(ctx.node_ip[ctx.node0]) or {}
+        caught_up = False
+        if first:
+            before = w.acked_ids(before=first["t"])
+            log0 = store_client.fetch_all(ctx.node_ip[ctx.node0])
+            caught_up = before <= {r["id"] for r in log0[:first["seq"] - 1]}
+        ok = caught_up and v["identical"] and v["lost_acked"] == 0 and v["duplicates"] == 0
+        res.append(result("T15", "Failback: Node 01 catches up from Node 02 before serving",
+                          "When MicroShift is restarted on the original ACTIVE node, service transparently switches "
+                          "back to it", BLUEPRINT, "pass" if ok else "fail",
+                          f"node01 had all earlier writes before its first ack: {caught_up}; catch-up "
+                          f"{st0.get('last_catchup_s')}s; final logs identical: {v['identical']}, lost {v['lost_acked']}, "
+                          f"duplicates {v['duplicates']}; writes unavailable for {fb_unavail}s",
+                          st0.get("last_catchup_s"), "s"))
+        ctx.store.update(acked=v["acked"], lost=v["lost_acked"], duplicates=v["duplicates"],
+                         conflicts=max((store_client.stats(h) or {}).get("conflicts", 0)
+                                       for h in store_hosts(ctx).values()),
+                         max_lag_records=max_lag, failover_unavailable_s=fo_unavail,
+                         failback_unavailable_s=fb_unavail, catchup_s=st0.get("last_catchup_s"),
+                         unacked=len(w.unacked))
+    finally:
+        w.stop()
+        ctx.event_hook = None
+
+    # T16: data survives a pod restart (LVMS PVC)
+    ip0 = ctx.node_ip[ctx.node0]
+    before = store_client.stats(ip0) or {}
+    out(ctx.node0, f"{OC} -n replicated-store delete pod -l app=replicated-store --wait=false")
+    time.sleep(3)
+    back = wait_until(lambda: (store_client.stats(ip0) or {}).get("count") is not None, 120, 2)
+    after = store_client.stats(ip0) or {}
+    same = back and after.get("count") == before.get("count") and after.get("ids_sha256") == before.get("ids_sha256")
+    res.append(result("T16", "Store data survives a pod restart (LVMS PVC)",
+                      "applications keep their own state on node-local storage", "-", "pass" if same else "fail",
+                      f"records before {before.get('count')}, after restart {after.get('count')}, same content: {same}"))
+    ctx.store["restart_preserved"] = bool(same)
+    wait_store_roles(ctx, ctx.node0, 60)
+    return res
+
+
+def t17_store_partition(ctx, prober):
+    """Extra: cut replication between the stores for 20 s; writes continue, then converge."""
+    ensure_baseline(ctx, prober)
+    if not wait_store_roles(ctx, ctx.node0, 60):
+        return result("T17", "Replication link loss: keep accepting, then catch up", "", "-", "skip",
+                      "store roles not settled")
+    w = store_client.Writer(ctx.vip, rate=20).start()
+    rules = []
+    for h, peer in ((ctx.node0, ctx.node1), (ctx.node1, ctx.node0)):
+        rule = f"PREROUTING -p tcp -s {ctx.node_ip[peer]} --dport 30500 -j DROP"
+        rules.append((h, rule))
+    t0 = time.time()
+    for h, rule in rules:
+        out(h, f"systemd-run --unit=ci-partition-{int(t0)} /bin/sh -c "
+               f"'iptables -t raw -I {rule}; sleep 20; iptables -t raw -D {rule}'")
+    max_lag = 0
+    while time.time() - t0 < 22:
+        max_lag = max(max_lag, (store_client.stats(ctx.node_ip[ctx.node0]) or {}).get("lag") or 0)
+        time.sleep(1)
+    w.pause()
+    converged = converge(ctx, 30)
+    took = round(time.time() - t0 - 20, 1)
+    v = store_client.verify(w.acked_ids(), store_hosts(ctx))
+    w.stop()
+    conflicts = max((store_client.stats(h) or {}).get("conflicts", 0) for h in store_hosts(ctx).values())
+    return result("T17", "Replication link loss for 20 s: writes continue, peers converge after (not in doc)",
+                  "availability first: acknowledge while the peer is unreachable, replicate later", "-", "info",
+                  f"max lag {max_lag} records; converged {took}s after the link returned: {converged}; "
+                  f"lost {v['lost_acked']}, duplicates {v['duplicates']}, conflicts {conflicts}",
+                  max_lag, "records")
+
+
+# ------------------------------------------------------------------- main
+
+def environment_info(ctx):
+    h = ctx.node0
+    return {
+        "rhel": out(h, "cat /etc/redhat-release"),
+        "microshift": out(h, "rpm -q --qf '%{VERSION}-%{RELEASE}' microshift"),
+        "keepalived": out(h, "rpm -q --qf '%{VERSION}-%{RELEASE}' keepalived"),
+        "gitops": ssh(h, "rpm -q --qf '%{VERSION}-%{RELEASE}' microshift-gitops")[1],
+        "kernel": out(h, "uname -r"),
+        "nodes": [ctx.names[ctx.node0], ctx.names[ctx.node1]],
+    }
+
+
+def client_rtt(ctx):
+    samples = [probe.sample_once(probe.Target("rtt", "tcp", ctx.vip, 30400), 1.0) for _ in range(10)]
+    ok = sorted(s.latency_ms for s in samples if s.ok)
+    return round(ok[len(ok) // 2], 1) if ok else None
+
+
+def write_junit(doc, path):
+    """JUnit XML from the (already redacted) results: one suite per group."""
+    suites = ET.Element("testsuites", name="1n1-microshift-ci", timestamp=doc["started"])
+    by_group = {}
+    for t in doc["tests"]:
+        by_group.setdefault(t.get("group", "-"), []).append(t)
+    for group, tests in by_group.items():
+        suite = ET.SubElement(suites, "testsuite", name=group, tests=str(len(tests)),
+                              failures=str(sum(t["status"] == "fail" for t in tests)),
+                              skipped=str(sum(t["status"] == "skip" for t in tests)),
+                              time=f"{sum(t.get('duration_s', 0) for t in tests):.2f}")
+        for t in tests:
+            case = ET.SubElement(suite, "testcase", classname=f"1n1.{group}", name=f"{t['id']} {t['title']}",
+                                 time=f"{t.get('duration_s', 0):.2f}")
+            props = ET.SubElement(case, "properties")
+            for key in ("status", "value", "unit", "threshold", "doc"):
+                if t.get(key) not in (None, ""):
+                    ET.SubElement(props, "property", name=key, value=str(t[key]))
+            if t["status"] == "fail":
+                ET.SubElement(case, "failure", message=t.get("details", "")[:500], type="AssertionError").text = \
+                    t.get("details", "")
+            elif t["status"] == "skip":
+                ET.SubElement(case, "skipped", message=t.get("details", ""))
+            out_lines = [f"claim: {t.get('claim', '')}", f"status: {t['status']}", f"details: {t.get('details', '')}"]
+            out_lines += [f"evidence: {e}" for e in t.get("evidence", [])]
+            ET.SubElement(case, "system-out").text = "\n".join(out_lines)
+    ET.indent(suites)
+    ET.ElementTree(suites).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def write_step_summary(doc):
+    """Markdown result table on the GitHub Actions run page (redacted data)."""
+    path = env("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    icon = {"pass": "✅", "fail": "❌", "warn": "⚠️", "skip": "⏭️", "info": "ℹ️"}
+    env_ = doc.get("environment", {})
+    lines = [f"## 1+1 MicroShift failover: {icon.get(doc['verdict'], '')} {doc['verdict'].upper()}", "",
+             f"MicroShift `{env_.get('microshift')}` · keepalived `{env_.get('keepalived')}` · {env_.get('rhel', '')}",
+             "", "| Test | Result | Measured | Details |", "|---|---|---|---|"]
+    for t in doc["tests"]:
+        measured = f"{t['value']} {t.get('unit') or ''}".strip() if t.get("value") is not None else ""
+        details = t.get("details", "").replace("|", "\\|")
+        lines.append(f"| **{t['id']}** {t['title']} | {icon.get(t['status'], '')} {t['status']} | {measured} "
+                     f"| {details} |")
+    store = doc.get("store") or {}
+    if store:
+        lines += ["", f"**Stateful store:** {store.get('acked')} acked writes, {store.get('lost')} lost, "
+                  f"{store.get('duplicates')} duplicates, failover write gap {store.get('failover_unavailable_s')} s, "
+                  f"failback catch-up {store.get('catchup_s')} s"]
+    lines += ["", "Dashboard: https://arthur-r-oliveira.github.io/1n1-microshift-ci/"]
+    with open(path, "a") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def register_redactions(ctx):
+    for i, h in enumerate((ctx.node0, ctx.node1), 1):
+        label = f"node{i:02d}"
+        route = out(h, "ip -o route get 1.1.1.1")
+        src = re.search(r" src (\S+)", route)
+        via = re.search(r" via (\S+)", route)
+        REDACT.add(ctx.names[h], label)
+        REDACT.add(h, label)
+        REDACT.add(h.split(".")[0], label)
+        REDACT.add(out(h, "hostname -s"), label)
+        if src:
+            ctx.node_ip[h] = src.group(1)
+            REDACT.add(src.group(1), f"<{label}-ip>")
+        if via:
+            REDACT.add(via.group(1), "<gateway>")
+        if "." in h:
+            REDACT.add(h.split(".", 1)[1], "<domain>")
+    REDACT.add(ctx.vip, "<vip1>")
+    REDACT.add(env("VIP2_ADDRESS"), "<vip2>")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--results-dir", default="results")
+    ap.add_argument("--extras", action="store_true", help="run disruptive scenarios beyond the docs (T12)")
+    ap.add_argument("--only", help="comma-separated test groups: "
+                                   "static,failover,stateful,gitops,maintenance,links,extras")
+    args = ap.parse_args()
+    ctx = Ctx(args)
+    groups = set((args.only or "static,failover,stateful,gitops,maintenance,links" + (",extras" if args.extras else ""))
+                 .split(","))
+
+    started = datetime.datetime.now(datetime.timezone.utc)
+    for h in (ctx.node0, ctx.node1):
+        ctx.names[h] = out(h, f"{OC} get nodes -o jsonpath='{{.items[0].metadata.name}}'")
+        ctx.iface[h] = out(h, "ip -o route get 1.1.1.1 | sed -n 's/.* dev \\([^ ]*\\).*/\\1/p'")
+    register_redactions(ctx)
+
+    tests, errors = [], []
+    prober = probe.Prober(probe.default_targets(ctx.vip, ctx.route_host), ctx.interval).start()
+
+    def run(group, fn, *a):
+        if group not in groups:
+            return
+        CURRENT.update(group=group, since=time.time())
+        try:
+            r = fn(*a)
+            tests.extend(r if isinstance(r, list) else [r])
+        except Exception as e:  # keep going; a crashed group is reported as an error
+            errors.append(f"{group}: {e}")
+            tests.append(result(f"ERR-{group}", f"Test group '{group}' crashed", "", "-", "fail", str(e)))
+
+    try:
+        run("static", t01_keepalived_source, ctx)
+        run("static", t02_independent_nodes, ctx)
+        run("static", t03_roles, ctx)
+        run("failover", failover_tests, ctx, prober)
+        run("stateful", stateful_tests, ctx, prober)
+        run("gitops", t09_gitops, ctx)
+        run("maintenance", t10_simultaneous_maintenance, ctx, prober)
+        run("links", t11_links, ctx)
+        run("extras", t12_extras, ctx, prober)
+        run("extras", t17_store_partition, ctx, prober)
+        if groups & {"failover", "stateful", "maintenance", "extras"}:
+            try:
+                ensure_baseline(ctx, prober)
+            except Exception as e:
+                errors.append(f"final baseline: {e}")
+    finally:
+        prober.stop()
+
+    gating = [t for t in tests if t["status"] in ("pass", "fail")]
+    verdict = "fail" if any(t["status"] == "fail" for t in gating) else "pass"
+    doc = {
+        "schema": 1,
+        "run_id": env("GITHUB_RUN_ID", started.strftime("local-%Y%m%d%H%M%S")),
+        "run_number": env("GITHUB_RUN_NUMBER"),
+        "run_url": (f"{env('GITHUB_SERVER_URL')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"
+                    if env("GITHUB_RUN_ID") else None),
+        "sha": env("GITHUB_SHA"),
+        "ref": env("GITHUB_REF_NAME"),
+        "event": env("GITHUB_EVENT_NAME", "manual"),
+        "started": started.isoformat(timespec="seconds"),
+        "finished": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+        "verdict": verdict,
+        "environment": environment_info(ctx),
+        "client": {"probe_interval_ms": int(ctx.interval * 1000), "rtt_ms": client_rtt(ctx),
+                   "threshold_s": ctx.threshold, "claimed_s": ctx.claimed,
+                   "keepalived_virtual_server": env("KEEPALIVED_VIRTUAL_SERVER", "false")},
+        "tests": tests,
+        "timelines": ctx.timelines,
+        "logs": ctx.logs,
+        "store": ctx.store,
+        "errors": errors,
+    }
+    raw_json = json.dumps(doc, indent=1)
+    (ctx.raw / "results.json").write_text(raw_json)
+    public_json = REDACT(raw_json)
+    (ctx.out / "results.json").write_text(public_json)
+    # Reports are generated from the redacted results only.
+    public = json.loads(public_json)
+    write_junit(public, ctx.out / "junit.xml")
+    write_step_summary(public)
+    print(f"raw evidence (not published): {ctx.raw}")
+    print(f"\nverdict: {verdict}  ({sum(t['status'] == 'pass' for t in tests)} pass, "
+          f"{sum(t['status'] == 'fail' for t in tests)} fail, {len(tests)} total)")
+    return 0 if verdict == "pass" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

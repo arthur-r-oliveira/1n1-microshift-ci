@@ -1,0 +1,61 @@
+# microshift-gitops ships no 'default' AppProject; this one is scoped to the
+# CI workloads: one repo, their namespaces, and only Namespace at cluster scope.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: failover-ci
+  namespace: openshift-gitops
+spec:
+  description: 1n1-microshift-ci probe workload
+  sourceRepos:
+    - {{ app_repo_url }}
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: {{ app_namespace }}
+    - server: https://kubernetes.default.svc
+      namespace: {{ store_namespace }}
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: failover-probe
+  namespace: openshift-gitops
+spec:
+  project: failover-ci
+  source:
+    repoURL: {{ app_repo_url }}
+    targetRevision: {{ app_revision }}
+    path: apps/failover-probe
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ app_namespace }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: replicated-store
+  namespace: openshift-gitops
+spec:
+  project: failover-ci
+  source:
+    repoURL: {{ app_repo_url }}
+    targetRevision: {{ app_revision }}
+    path: apps/replicated-store
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ store_namespace }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

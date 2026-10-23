@@ -1,0 +1,4 @@
+# Controller toolchain for CI (same versions the playbooks were tested with).
+ansible-core>=2.20,<2.21
+ansible-lint
+yamllint

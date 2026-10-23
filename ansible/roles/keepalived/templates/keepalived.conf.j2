@@ -1,0 +1,88 @@
+# Managed by Ansible (1n1-microshift-ci). Mirrors docs/1n1-blueprint.md.
+{% set peers = groups['microshift_nodes'] | difference([inventory_hostname]) %}
+{% set subnet = ansible_default_ipv4.network ~ '/' ~ ansible_default_ipv4.prefix %}
+global_defs {
+    router_id {{ inventory_hostname }}
+    enable_script_security
+    script_user root
+}
+
+vrrp_script {{ keepalived_check_name }} {
+    script "/usr/libexec/keepalived/microshift_check.sh"
+    interval {{ keepalived_check_interval }}
+    timeout {{ keepalived_check_interval - 1 if keepalived_check_interval > 1 else 1 }}
+    fall 1
+    rise 1
+}
+{% if keepalived_active_vips | selectattr('app_notify', 'defined') | selectattr('app_notify') | list %}
+
+# Re-sends the VRRP state to the replicated store; always exits 0.
+vrrp_script app_role_sync {
+    script "/usr/libexec/keepalived/app_role_sync.sh"
+    interval 2
+    timeout 2
+}
+{% endif %}
+{% for vip in keepalived_active_vips %}
+
+# {{ vip.name }}: primary on {{ vip.master }}
+vrrp_instance VI_{{ vip.name }} {
+    state {{ 'MASTER' if inventory_hostname == vip.master else 'BACKUP' }}
+    interface {{ keepalived_vrrp_interface }}
+    virtual_router_id {{ vip.vrid }}
+    priority {{ 100 if inventory_hostname == vip.master else 99 }}
+    advert_int 1
+{% if keepalived_unicast %}
+    unicast_src_ip {{ ansible_default_ipv4.address }}
+    unicast_peer {
+{% for p in peers %}
+        {{ hostvars[p].ansible_default_ipv4.address }}
+{% endfor %}
+    }
+{% endif %}
+    track_interface {
+        {{ vip.interface }}
+    }
+    virtual_ipaddress {
+        {{ vip.address }}/32 dev {{ vip.interface }}
+    }
+{% if keepalived_vip_policy_routing %}
+    virtual_rules {
+        from {{ vip.address }}/32 table {{ vip.table }} priority {{ 100 + loop.index }}
+    }
+    virtual_routes {
+        {{ subnet }} dev {{ vip.interface }} scope link table {{ vip.table }}
+        default via {{ ansible_default_ipv4.gateway }} dev {{ vip.interface }} table {{ vip.table }}
+    }
+{% endif %}
+    track_script {
+        {{ keepalived_check_name }}
+{% if vip.app_notify | default(false) %}
+        app_role_sync weight 0
+{% endif %}
+    }
+{% if vip.app_notify | default(false) %}
+    notify_master "/usr/libexec/keepalived/app_role.sh MASTER"
+    notify_backup "/usr/libexec/keepalived/app_role.sh BACKUP"
+    notify_fault "/usr/libexec/keepalived/app_role.sh FAULT"
+{% endif %}
+}
+{% endfor %}
+{% if keepalived_virtual_server | bool %}
+{% for vip in keepalived_active_vips %}
+
+virtual_server {{ vip.address }} {{ keepalived_real_server_port }} {
+    delay_loop 2
+    lb_algo rr
+    lb_kind DR
+    protocol TCP
+{% for h in groups['microshift_nodes'] %}
+    real_server {{ hostvars[h].ansible_default_ipv4.address }} {{ keepalived_real_server_port }} {
+        TCP_CHECK {
+            connect_timeout 1
+        }
+    }
+{% endfor %}
+}
+{% endfor %}
+{% endif %}

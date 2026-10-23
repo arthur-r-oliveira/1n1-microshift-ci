@@ -1,0 +1,7 @@
+#!/bin/bash
+# Managed by Ansible (1n1-microshift-ci).
+# keepalived notify hook (MASTER, BACKUP or FAULT): record the VRRP state for
+# app_role_sync.sh and push it to the local replicated store. Best effort.
+echo "$1" > /run/keepalived-app-role
+curl -s --connect-timeout 0.3 -m 0.5 -X PUT --data "$1" "http://{{ ansible_default_ipv4.address }}:{{ store_nodeport }}/role?source=notify" >/dev/null 2>&1
+exit 0

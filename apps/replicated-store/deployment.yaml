@@ -1,0 +1,63 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: replicated-store
+  namespace: replicated-store
+  labels:
+    app: replicated-store
+spec:
+  replicas: 1
+  # RWO volume: never run two pods against the same PVC.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: replicated-store
+  template:
+    metadata:
+      labels:
+        app: replicated-store
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: store
+          image: registry.access.redhat.com/ubi9/python-312:latest
+          command: ["python3", "-u", "/app/server.py"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: DATA_DIR
+              value: /data
+          # PEER_URL and VIP_URL differ per node; Ansible writes this ConfigMap.
+          envFrom:
+            - configMapRef:
+                name: store-peer
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 2
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: data
+              mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: app
+          configMap:
+            name: store-app
+        - name: data
+          persistentVolumeClaim:
+            claimName: store-data

@@ -1,0 +1,82 @@
+---
+# Remove the MicroShift stack so the next run installs it from scratch.
+# Removed: MicroShift data and packages, LVMS volumes, microshift-gitops,
+# keepalived (and with it the VIP), and the configs this repo writes.
+# Kept (one-time host preparation): enabled repos, the VIP NIC connection,
+# IPv6 sysctls/kernel arguments, the /home -> /var/home move, and by default
+# the container image cache (TEARDOWN_KEEP_IMAGES=false makes
+# microshift-cleanup-data wipe it too).
+- name: Remove the MicroShift stack
+  hosts: microshift_nodes
+  become: true
+  vars:
+    teardown_keep_images: "{{ lookup('ansible.builtin.env', 'TEARDOWN_KEEP_IMAGES') | default('true', true) | bool }}"
+    teardown_vg: rhel
+  tasks:
+    - name: Stop keepalived (releases the VIP)
+      ansible.builtin.systemd_service:
+        name: keepalived
+        state: stopped
+      failed_when: false
+
+    - name: Check whether MicroShift is installed
+      ansible.builtin.stat:
+        path: /usr/bin/microshift-cleanup-data
+      register: teardown_cleanup_tool
+
+    - name: Wipe MicroShift data, OVN state and certificates
+      ansible.builtin.command: >-
+        microshift-cleanup-data --all {{ '--keep-images' if teardown_keep_images else '' }}
+      args:
+        stdin: "y"
+      when: teardown_cleanup_tool.stat.exists
+      changed_when: true
+
+    # microshift-cleanup-data removes the pods but leaves kubelet's volume
+    # mounts (e.g. LVMS PVCs), which keeps the LVs open. Unmount deepest first.
+    - name: Unmount leftover kubelet volume mounts
+      ansible.builtin.shell: |
+        set -o pipefail
+        mounts=$(findmnt -rn -o TARGET | { grep '^/var/lib/kubelet/' || true; } | sort -r)
+        for m in $mounts; do umount -l "$m" && echo "$m"; done
+        exit 0
+      register: teardown_umount
+      changed_when: teardown_umount.stdout | length > 0
+
+    - name: List LVMS (TopoLVM) logical volumes
+      # TopoLVM names its LVs by UUID; the OS LVs (root, swap) are left alone.
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        lvs --noheadings -o lv_name {{ teardown_vg }} | awk '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1}'
+      register: teardown_lvms_lvs
+      changed_when: false
+
+    - name: Remove LVMS logical volumes
+      community.general.lvol:
+        vg: "{{ teardown_vg }}"
+        lv: "{{ item }}"
+        state: absent
+        force: true
+      loop: "{{ teardown_lvms_lvs.stdout_lines }}"
+
+    - name: Remove MicroShift, GitOps, the OpenShift client and keepalived
+      ansible.builtin.dnf:
+        name: [microshift, "microshift-*", openshift-clients, keepalived]
+        state: absent
+        autoremove: true
+
+    - name: Remove configs and state written by this repo
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/microshift
+        - /var/lib/microshift
+        - /etc/crio/openshift-pull-secret
+        - /etc/keepalived/keepalived.conf
+        - /usr/libexec/keepalived/microshift_check.sh
+        - /usr/libexec/keepalived/app_role.sh
+        - /usr/libexec/keepalived/app_role_sync.sh
+        - /run/keepalived-app-role
+        - /var/lib/kubelet
+        - /root/.kube/config

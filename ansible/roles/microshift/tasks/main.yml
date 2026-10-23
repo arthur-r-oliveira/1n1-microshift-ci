@@ -1,0 +1,102 @@
+---
+- name: IPv6 prerequisites
+  ansible.builtin.import_tasks: ipv6.yml
+
+- name: List enabled repositories
+  ansible.builtin.command: subscription-manager repos --list-enabled
+  register: microshift_enabled_repos
+  changed_when: false
+
+- name: Enable MicroShift repositories
+  ansible.builtin.command: subscription-manager repos --enable {{ item }}
+  loop: "{{ microshift_repos }}"
+  when: item not in microshift_enabled_repos.stdout
+  changed_when: true
+
+- name: Install MicroShift and the OpenShift client
+  ansible.builtin.dnf:
+    name:
+      - "microshift-{{ microshift_version }}*"
+      - openshift-clients
+    state: present
+
+- name: Install the pull secret
+  ansible.builtin.copy:
+    content: "{{ microshift_pull_secret }}"
+    dest: /etc/crio/openshift-pull-secret
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+  notify: Restart microshift
+
+- name: Check free space for LVMS
+  when: microshift_storage_driver != 'none'
+  block:
+    - name: Read free space in the LVMS volume group
+      ansible.builtin.command: vgs --noheadings --units g --nosuffix -o vg_free {{ microshift_lvms_vg }}
+      register: microshift_vg_free
+      changed_when: false
+
+    - name: Require free space beyond the LVMS spare
+      ansible.builtin.assert:
+        that: microshift_vg_free.stdout | trim | float > microshift_lvms_spare_gb
+        fail_msg: >-
+          VG {{ microshift_lvms_vg }} has {{ microshift_vg_free.stdout | trim }}G free; LVMS needs more than
+          {{ microshift_lvms_spare_gb }}G. Run storage.yml first, or set MICROSHIFT_STORAGE_DRIVER=none.
+
+    - name: Write the LVMS config
+      ansible.builtin.template:
+        src: lvmd.yaml.j2
+        dest: /etc/microshift/lvmd.yaml
+        mode: "0644"
+      notify: Restart microshift
+
+- name: Write MicroShift config
+  ansible.builtin.template:
+    src: config.yaml.j2
+    dest: /etc/microshift/config.yaml
+    mode: "0644"
+  notify: Restart microshift
+
+- name: Enable and start MicroShift
+  ansible.builtin.systemd_service:
+    name: microshift
+    enabled: true
+    state: started
+
+- name: Flush handlers so config changes apply before waiting
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the API server
+  ansible.builtin.command: oc --kubeconfig {{ microshift_kubeconfig }} get --raw /readyz
+  register: microshift_readyz
+  until: microshift_readyz.rc == 0 and microshift_readyz.stdout == 'ok'
+  retries: 60
+  delay: 10
+  changed_when: false
+
+- name: Wait for the router and DNS
+  ansible.builtin.command: >-
+    oc --kubeconfig {{ microshift_kubeconfig }} -n {{ item.ns }}
+    rollout status {{ item.kind }}/{{ item.name }} --timeout=30s
+  loop:
+    - { ns: openshift-ingress, kind: deployment, name: router-default }
+    - { ns: openshift-dns, kind: daemonset, name: dns-default }
+  register: microshift_rollout
+  until: microshift_rollout.rc == 0
+  retries: 30
+  delay: 10
+  changed_when: false
+
+- name: Create /root/.kube
+  ansible.builtin.file:
+    path: /root/.kube
+    state: directory
+    mode: "0700"
+
+- name: Make kubeconfig available to root's oc
+  ansible.builtin.file:
+    src: "{{ microshift_kubeconfig }}"
+    dest: /root/.kube/config
+    state: link

@@ -1,0 +1,5 @@
+---
+- name: Restart microshift
+  ansible.builtin.systemd_service:
+    name: microshift
+    state: restarted

@@ -1,0 +1,8 @@
+#!/bin/bash
+# Managed by Ansible (1n1-microshift-ci).
+# vrrp_script health check: exit 1 puts this node into FAULT state.
+systemctl is-active --quiet microshift || exit 1
+# The router must answer on port 80 (any HTTP status means it is serving).
+code=$(curl -s -o /dev/null --connect-timeout 0.3 -m 0.5 -w '%{http_code}' http://{{ ansible_default_ipv4.address }}:80/)
+[ "$code" != "000" ] || exit 1
+exit 0

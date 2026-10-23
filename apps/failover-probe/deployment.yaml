@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: failover-probe
+  namespace: failover-probe
+  labels:
+    app: failover-probe
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: failover-probe
+  template:
+    metadata:
+      labels:
+        app: failover-probe
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: write-index
+          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
+          command: ["/bin/sh", "-c", "echo \"node=${NODE_NAME}\" > /html/index.html"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          volumeMounts:
+            - name: html
+              mountPath: /html
+          securityContext: &restricted
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: nginx
+          image: registry.access.redhat.com/ubi9/nginx-124:latest
+          # The S2I image's default command only prints usage; run nginx directly.
+          command: ["nginx", "-g", "daemon off;"]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+            periodSeconds: 2
+          volumeMounts:
+            - name: html
+              mountPath: /opt/app-root/src
+          securityContext: *restricted
+        - name: tcp-responder
+          image: registry.access.redhat.com/ubi9/python-312:latest
+          command: ["python3", "/app/server.py"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: tcp
+              containerPort: 9000
+          readinessProbe:
+            tcpSocket:
+              port: tcp
+            periodSeconds: 2
+          volumeMounts:
+            - name: app
+              mountPath: /app
+          securityContext: *restricted
+      volumes:
+        - name: html
+          emptyDir: {}
+        - name: app
+          configMap:
+            name: tcp-responder

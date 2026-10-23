@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: replicated-store
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+# The hash suffix rolls the pod whenever server.py changes.
+configMapGenerator:
+  - name: store-app
+    files:
+      - server.py=src/server.py

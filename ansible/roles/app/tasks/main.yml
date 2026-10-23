@@ -1,0 +1,63 @@
+---
+# Per-node peer/VIP settings for the replicated store must exist before its
+# pod starts (envFrom), whichever deploy method is used.
+- name: Write the replicated store's per-node settings
+  ansible.builtin.template:
+    src: store-peer.yaml.j2
+    dest: /etc/microshift/store-peer.yaml
+    mode: "0644"
+
+- name: Apply the replicated store's per-node settings
+  ansible.builtin.command: >-
+    oc --kubeconfig {{ microshift_kubeconfig }}
+    apply -f /etc/microshift/store-peer.yaml
+  register: app_store_peer
+  changed_when: "'configured' in app_store_peer.stdout or 'created' in app_store_peer.stdout"
+
+- name: Deploy the workloads through Argo CD
+  when: app_deploy_method == 'argocd'
+  block:
+    - name: Write the Argo CD project and Applications
+      ansible.builtin.template:
+        src: application.yaml.j2
+        dest: /etc/microshift/failover-probe-application.yaml
+        mode: "0644"
+      register: app_manifest
+
+    - name: Apply the Argo CD project and Applications
+      ansible.builtin.command: >-
+        oc --kubeconfig {{ microshift_kubeconfig }}
+        apply -f /etc/microshift/failover-probe-application.yaml
+      register: app_apply
+      changed_when: "'configured' in app_apply.stdout or 'created' in app_apply.stdout"
+
+- name: Deploy the workloads directly
+  when: app_deploy_method == 'direct'
+  block:
+    - name: Copy manifests
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../apps/{{ item }}/"
+        dest: "/etc/microshift/{{ item }}/"
+        mode: "0644"
+      loop: [failover-probe, replicated-store]
+
+    - name: Apply manifests
+      ansible.builtin.command: >-
+        oc --kubeconfig {{ microshift_kubeconfig }}
+        apply -k /etc/microshift/{{ item }}/
+      loop: [failover-probe, replicated-store]
+      register: app_apply
+      changed_when: "'configured' in app_apply.stdout or 'created' in app_apply.stdout"
+
+- name: Wait for the workloads to be ready
+  ansible.builtin.command: >-
+    oc --kubeconfig {{ microshift_kubeconfig }} -n {{ item.ns }}
+    rollout status deployment/{{ item.name }} --timeout=30s
+  loop:
+    - { ns: "{{ app_namespace }}", name: failover-probe }
+    - { ns: "{{ store_namespace }}", name: replicated-store }
+  register: app_rollout
+  until: app_rollout.rc == 0
+  retries: 30
+  delay: 10
+  changed_when: false
