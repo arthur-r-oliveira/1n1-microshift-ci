@@ -369,10 +369,13 @@ async def main():
         nodes[name] = await parent.add_variable(ua.NodeId(f"PLC.{name}", ns), ua.QualifiedName(name, ns),
                                                 ua.Variant(init, vt))
     nodes["ServiceLevel"] = srv.get_node(ua.ObjectIds.Server_ServiceLevel)
-    # Transparent redundancy behind the VIP, with mirrored data between the servers.
+    # One endpoint (the VIP) and mirrored application state, but sessions and
+    # subscriptions are not mirrored and no RedundantServerSet is exposed, so
+    # this is neither OPC UA "Transparent" nor non-transparent redundancy
+    # (OPC 10000-4 §6.6.2). ServiceLevel carries the active/standby status.
     try:
         await srv.get_node(ua.ObjectIds.Server_ServerRedundancy_RedundancySupport).write_value(
-            ua.Variant(ua.RedundancySupport.Transparent, ua.VariantType.Int32))
+            ua.Variant(ua.RedundancySupport.None_, ua.VariantType.Int32))
     except Exception:
         pass
     for name, fn, ins, outs in [

@@ -94,27 +94,29 @@ Each run installs everything from scratch and removes it at the end, so every ru
 
 ### 4.2 Failover and failback (VRRP)
 
+VRRP elects the master by priority [RFC3768] (keepalived defaults to VRRPv2; current VRRPv3 is [RFC9568]).
+
 1. MicroShift stops on Node 01. Within ≤ 2 s the health check fails, Node 01 enters FAULT and sends a priority-0 advertisement.
-2. Node 02 becomes MASTER, adds the VIP and sends gratuitous ARPs. Clients reconnect to Node 02.
+2. Node 02 becomes MASTER, adds the VIP and sends gratuitous ARPs [RFC5227]. Clients reconnect to Node 02.
 3. When MicroShift is back on Node 01, the check passes and Node 01 preempts (priority 100). The VIP returns to it.
 
 ### 4.3 Application-level replication
 
-Both stateful workloads follow the same model. The **active** instance (behind the VIP) persists every write to its PVC, replicates it to the peer synchronously (with a short budget), and re-sends anything unacknowledged in the background. An instance that **becomes active** first catches up from its peer. When journals diverge after a node loss, the **higher epoch wins**: the loser discards its unreplicated tail, and that discard is reported as RPO.
+Both stateful workloads use **primary-backup replication** [DS4 §Consistency and replication]. The **active** instance (behind the VIP) persists every write to its PVC, replicates it to the peer synchronously (with a short budget), and re-sends anything unacknowledged in the background. An instance that **becomes active** first catches up from its peer. When journals diverge after a node loss, the **higher epoch wins** [DS4 §Fault tolerance], [RAFT]: the loser discards its unreplicated tail, and that discard is reported as RPO. Writes keep being accepted while the peer is unreachable (availability over consistency during a partition [CAP]).
 
 | | replicated-store | opcua-plc |
 |---|---|---|
 | Protocol to the client | HTTP (NodePort 30500) | OPC-UA (NodePort 30484): subscriptions plus the `WriteSetpoint` method |
 | Replication between instances | HTTP `POST /replicate`, `GET /records` | OPC-UA method calls `Replicate`, `GetJournal` |
-| Status exposed | `/stats` | `ServiceLevel` (255 active, 100 standby, 1 catching up), `Peer.*` nodes |
+| Status exposed | `/stats` | `ServiceLevel` (255 Healthy/active, 100 Degraded/standby, 1 NoData/catching up [OPCUA-P4-SL]), `Peer.*` nodes |
 | Role source | keepalived notify and sync hooks | keepalived notify and sync hooks (port 30485) |
 
 ## 5. Non-functional design
 
 - **Repeatability:** a fresh install per run, a pinned controller toolchain (`tools/ci-setup.sh`), pinned collections, and pinned image tags for the workloads.
-- **Measurement accuracy:**
+- **Measurement accuracy** (RTO and RPO as defined in [NIST-800-34], measured from the client):
   - clients sample every 100 ms, timestamped at send time;
-  - node clocks are synchronized through the `timesync` role (unsynchronized clocks had drifted 2 s apart);
+  - node clocks are synchronized through the `timesync` role (unsynchronized clocks had drifted 2 s apart) [DS4 §Coordination], [RFC5905];
   - the logs of both nodes are shown on one timeline relative to the trigger.
 - **Confidentiality:**
   - logs, artifacts and the dashboard are redacted: hostnames, IPs, MACs and the domain become labels;
@@ -149,3 +151,7 @@ Both stateful workloads follow the same model. The **active** instance (behind t
 | 9 | **Red Hat Hardened Images** (images.redhat.com, `registry.access.redhat.com/hi/`) for every workload: distroless runtimes, a builder variant for pip | Hardened, minimal, signed images with SBOMs; read-only root filesystems; no custom image build or registry needed |
 | 10 | IPv6 disabled via **sysctl**, not the kernel argument | OVN-Kubernetes needs `/proc/sys/net/ipv6` |
 | 11 | LVMS space by **dropping the `/home` LV** (`storage.yml`) | The root VG had no free space; homes move to `/var/home` |
+
+## 8. References
+
+Keys in brackets (e.g. [DS4 §Fault tolerance]) refer to [REFERENCES.md](REFERENCES.md), which also holds the glossary: industrial edge, PLC, SCADA/MES, OPC UA, ServiceLevel, VRRP, epoch, RTO/RPO.

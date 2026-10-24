@@ -13,6 +13,7 @@ The guidance under test is [KCS 7127121](https://access.redhat.com/solutions/712
 - [High-level design (HLD)](user-docs/HLD.md): purpose, architecture, flows, design decisions.
 - [Low-level design (LLD)](user-docs/LLD.md): roles, configuration, workloads, tests, reports, CI.
 - [Operations runbook](user-docs/OPERATIONS.md): running, pausing, secrets, runner, troubleshooting.
+- [Glossary and references](user-docs/REFERENCES.md): OPC UA, PLC, industrial edge, VRRP, replication, RTO/RPO, with public sources (Tanenbaum & van Steen, OPC Foundation, IETF, NIST).
 
 ## TL;DR of the guidance ([KCS 7127121](https://access.redhat.com/solutions/7127121))
 
@@ -127,7 +128,7 @@ sequenceDiagram
   A-->>C: 200 once caught up
 ```
 
-**How it relates to OPC-UA:** this is the *transparent* redundancy pattern: the VIP hides which server is serving, and the server-side data is mirrored. Like a real OPC-UA server behind a VIP, client sessions aren't moved during a failover. Clients reconnect and retry, which is what `tools/store_client.py` does.
+**How it relates to OPC-UA:** the VIP gives clients one endpoint and the data is mirrored between the servers (hot standby). That is **not** OPC UA *transparent* redundancy in the specification's sense (OPC 10000-4 §6.6.2): sessions and subscriptions aren't mirrored, so clients reconnect and retry, which is what the store and OPC-UA clients do. See the conformance note in [user-docs/REFERENCES.md](user-docs/REFERENCES.md).
 
 ## OPC-UA use case: simulated PLC with server-to-server replication
 

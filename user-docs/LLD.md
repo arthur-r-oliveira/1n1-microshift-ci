@@ -54,7 +54,7 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 
 ## 2. keepalived
 
-Rendered from `ansible/roles/keepalived/templates/keepalived.conf.j2`, per node:
+Rendered from `ansible/roles/keepalived/templates/keepalived.conf.j2`, per node. keepalived speaks VRRPv2 by default [RFC3768]; the new master announces the VIP with gratuitous ARPs [RFC5227], [RFC5798].
 
 - **`global_defs`:** `enable_script_security`, `script_user root`.
 - **`vrrp_script MicroShift_keepalived_check`:** `interval 2`, `timeout 1`, `fall 1`, `rise 1`. The script (`microshift_check.sh`) requires `systemctl is-active microshift`, and the router to answer on the node IP at port 80 (`curl` with a 0.3 s connect and 0.5 s total budget).
@@ -107,8 +107,8 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 | `Line1/Setpoint` (Double), `Line1/Sequence` (Int64) | Last setpoint, journal length |
 | `Status/Node`, `Status/Role`, `Status/Epoch`, `Status/Conflicts` | Own status |
 | `Status/PeerRole`, `Status/PeerServiceLevel`, `Status/PeerLastSync` | Peer status, learned over OPC-UA |
-| `Server/ServiceLevel` (standard, i=2267) | 255 active, 100 standby, 1 catching up |
-| `Server/ServerRedundancy/RedundancySupport` | Transparent |
+| `Server/ServiceLevel` (standard, i=2267) | 255 active (Healthy), 100 standby (Degraded), 1 catching up (NoData) [OPCUA-P4-SL] |
+| `Server/ServerRedundancy/RedundancySupport` | None (one VIP endpoint plus mirrored state is not OPC UA transparent redundancy; see [REFERENCES](REFERENCES.md#conformance-note-opc-ua-redundancy)) |
 
 - **Methods (on `PLC`):**
 
@@ -120,7 +120,7 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 
 - **Replication loop:** the active PLC pushes every 100 ms, re-sending a 50-entry overlap behind the peer's acknowledged position.
 - **Promotion:** catch-up through `GetJournal(len - 50)`; counter = max(own, peer).
-- **Epoch rule:** on a divergence the higher epoch wins and the loser truncates its tail. Discarded entries show up in `status.discarded`.
+- **Epoch rule:** on a divergence the higher epoch wins and the loser truncates its tail. Discarded entries show up in `status.discarded`. The same idea as terms or view numbers in replication protocols [DS4 §Fault tolerance], [RAFT].
 
 ## 4. Tests (`tools/run_tests.py`)
 
@@ -139,6 +139,8 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 | Session recovery | Client detects the broken session (0.5 s without data) → new session established |
 | RPO (process) | Last counter value seen from the old server − (first value from the new server − 1); in increments, and in seconds at 10 Hz |
 | RPO (writes) | Acknowledged writes (store records, PLC setpoints) missing on the surviving or recovered node |
+
+RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the client's side. Reference keys in brackets point to [REFERENCES.md](REFERENCES.md).
 
 ### 4.3 Catalogue
 
