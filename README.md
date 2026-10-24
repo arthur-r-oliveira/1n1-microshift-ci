@@ -121,6 +121,22 @@ sequenceDiagram
 
 **How it relates to OPC-UA:** this is the *transparent* redundancy pattern: the VIP hides which server is serving, and the server-side data is mirrored. Like a real OPC-UA server behind a VIP, client sessions aren't moved during a failover. Clients reconnect and retry, which is what `tools/store_client.py` does.
 
+## OPC-UA use case: simulated PLC with server-to-server replication
+
+`apps/opcua-plc/` runs a simulated PLC on each node (Python `asyncua` 2.1.0 on Red Hat's hardened **Project Hummingbird** images: the `python:3.15-builder` init container installs the pinned library, the distroless `python:3.15` runtime runs it with a read-only root filesystem). The active PLC runs the process (a production counter at 10 Hz) and accepts setpoints through the `WriteSetpoint` OPC-UA method. **All replication between the two PLCs uses OPC-UA:**
+- **Data:** the active PLC calls `Replicate(...)` on its peer every 100 ms (state) and synchronously for each acknowledged setpoint (journal entry). Both are persisted on each node's LVMS PVC.
+- **Status:** each server publishes its role and the standard **ServiceLevel** (255 active, 100 standby, 1 catching up), plus the peer's status learned over the link (`Peer.Role`, `Peer.ServiceLevel`, `Peer.LastSync`).
+- **Catch-up and conflicts:** a PLC becoming active first calls `GetJournal(since)` on its peer. If the journals diverged (node loss), the entry from the **higher epoch wins**; the loser discards its unreplicated tail and reports it.
+- **Role** comes from keepalived (the notify/sync hooks also call the PLC on port 30485).
+
+`tools/opcua_client.py` acts as SCADA/MES on the bastion: a 100 ms subscription through the VIP, a setpoint write every second, automatic reconnect. It measures, per scenario:
+- **RTO:** fault → first data from the new server;
+- **outage:** last data from the old server → first data from the new one;
+- **session recovery:** time to re-establish the OPC-UA session;
+- **RPO:** counter increments and acknowledged writes lost.
+
+OPC-UA sessions are long-lived, so RTO includes noticing the broken session and reconnecting (the gate is 10 s, `OPCUA_RTO_LIMIT_S`). Limits: security mode None, simulated process values, sessions aren't migrated (clients reconnect, as with any transparent-redundancy setup behind a VIP).
+
 ## Layout
 
 | Path | What |
@@ -129,8 +145,10 @@ sequenceDiagram
 | `ansible/storage.yml` | Helper: frees the root VG for LVMS by dropping the `/home` LV (homes move to `/var/home`, `/home` becomes a symlink) |
 | `ansible/teardown.yml` | Removes the MicroShift stack (data, LVMS LVs, packages, keepalived, configs); runs at the end of every CI run |
 | `apps/failover-probe/` | UBI nginx + TCP responder that answer `node=<name>`, exposed as Route :80, NodePort 30080 (HTTP) and 30400 (TCP). Synced by Argo CD on each node. |
+| `apps/opcua-plc/` | Simulated OPC-UA PLC (`src/plc.py`) on Hummingbird images, LVMS PVC, NodePorts 30484 (OPC-UA) and 30485 (role hook). Synced by Argo CD. |
 | `apps/replicated-store/` | Stateful use case: replicated record store (`src/server.py`, stdlib Python on UBI) with an LVMS PVC, NodePort 30500. Synced by Argo CD; per-node peer settings come from Ansible. |
 | `tools/probe.py` | Client prober: one request per target every 100 ms, timestamped at send time |
+| `tools/opcua_client.py` | OPC-UA client: subscription, setpoint writes, reconnect; RTO/RPO metrics and journal verification |
 | `tools/store_client.py` | Store client: steady writes through the VIP with retries, verification of both nodes |
 | `tools/run_tests.py` | Test runner. Writes redacted `results/results.json`, `results/junit.xml`, the job summary and evidence. |
 | `tools/publish.py` | Adds a run to the Pages site |
@@ -157,6 +175,10 @@ sequenceDiagram
 | T15 | Stateful: failback catches up before serving | Node 01 has every Node 02 write before its first ack; logs identical |
 | T16 | Stateful: data survives a pod restart | delete the store pod; same records from the LVMS PVC |
 | T17 | Extras (nightly): replication link cut for 20 s | writes continue, peers converge after; informational |
+| T18 | OPC-UA: planned failover keeps process state and writes | RTO ≤ 10 s, RPO 0 increments, 0 writes lost |
+| T19 | OPC-UA: failback catches up over OPC-UA | outage ≤ 10 s, RPO 0, journals converged |
+| T20 | OPC-UA: node loss (crash-like) | VIP NIC down plus VRRP/replication cut for 20 s; RTO ≤ 10 s, RPO reported |
+| T21 | OPC-UA: replication link cut | journal lag and convergence; informational |
 
 ## Schedule
 
@@ -171,10 +193,11 @@ sequenceDiagram
 - Two RHEL 9.8 nodes registered to the Red Hat CDN, with root SSH access from the runner.
 - **Management NIC** (`ens192`) carries SSH, VRRP adverts and MicroShift's `br-ex`.
 - **VIP NIC** (`ens224`) has no address of its own: `vip_nic` removes its DHCP connection before MicroShift installs, otherwise MicroShift could build `br-ex` on the wrong NIC. Keepalived adds VIP1 (and later VIP2, primary on Node 02) there as a /32, with source policy routing and `arp_ignore`/`arp_announce`.
+- **Time sync:** the `timesync` role points chrony at `NTP_SERVERS` (env/secret). The lab blocks the public NTP pool, and unsynchronized node clocks had drifted 2 s apart, which skews cross-node timings.
 - **IPv6** stays disabled via sysctl. The `ipv6.disable=1` kernel argument is removed (with a reboot if needed), because OVN-Kubernetes crashes without `/proc/sys/net/ipv6`.
 - **Storage**: LVMS needs free space in VG `rhel`. Run `ansible/storage.yml` once on hosts whose VG is full, or set `MICROSHIFT_STORAGE_DRIVER=none`.
 - **Argo CD**: microshift-gitops ships no `default` AppProject, so the workloads use a project scoped to this repo and their two namespaces.
-- **Ports**: Route :80, NodePorts 30080 (HTTP), 30400 (TCP) and 30500 (replicated store, client and replication traffic).
+- **Ports**: Route :80, NodePorts 30080 (HTTP), 30400 (TCP), 30500 (replicated store), 30484 (OPC-UA PLC) and 30485 (PLC role hook).
 
 ## Setup (once)
 

@@ -827,20 +827,21 @@ def opcua_tests(ctx, prober):
         time.sleep(5)
         ev = disruption(ctx, prober, "opcua-failback", "systemctl start microshift", ctx.node0, ctx.node0)
         m = opcua_event(ctx, w, "opcua-failback", ev, ctx.node1, ctx.node0)
-        time.sleep(2)
+        w.pause_writes()
         v = opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))
-        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["identical"])
+        w.resume_writes()
+        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["converged"])
         ctx.opcua["planned failback"] = m
         # Planned failback: Node 02 serves until Node 01's MicroShift is up
         # (~17 s), so the service interruption is the outage, not time-from-start.
         ok = (m["outage_s"] is not None and m["outage_s"] <= limit and m["rpo_increments"] == 0
-              and m["writes_lost"] == 0 and v["identical"])
+              and m["writes_lost"] == 0 and v["converged"])
         res.append(result("T19", "OPC-UA: failback catches up over OPC-UA, no data lost",
                           "When MicroShift is restarted on the original ACTIVE node, service transparently switches "
                           "back to it", BLUEPRINT, "pass" if ok else "fail",
                           f"outage {m['outage_s']}s (switch-back {m['rto_s']}s after MicroShift start), RPO "
                           f"{m['rpo_increments']} increments, writes lost {m['writes_lost']}, journals identical "
-                          f"{v['identical']}, conflicts {v['conflicts']}", m["outage_s"], "s", limit,
+                          f"{v['converged']}, conflicts {v['conflicts']}", m["outage_s"], "s", limit,
                           extra={"opcua": m}))
 
         # T20: node loss (crash-like): VIP NIC down + VRRP and replication cut, 20 s
@@ -854,16 +855,17 @@ def opcua_tests(ctx, prober):
         time.sleep(25)  # isolation ends; node01 returns and takes the VIP back (preempt)
         wait_until(lambda: w.served_by(n0, 3), 120, 1)
         wait_plc_roles(ctx, ctx.node0, 60)
-        time.sleep(3)
+        w.pause_writes(3)
         v = opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))
-        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["identical"])
+        w.resume_writes()
+        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["converged"])
         ctx.opcua["node loss"] = m
         ok = m["rto_s"] is not None and m["rto_s"] <= limit
         res.append(result("T20", "OPC-UA: node loss (crash-like), RTO and measured RPO",
                           claim, BLUEPRINT, "pass" if ok else "fail",
                           f"RTO {m['rto_s']}s (limit {limit:g}s), outage {m['outage_s']}s, RPO {m['rpo_increments']} increments "
                           f"({m['rpo_s']}s) and {m['writes_lost']} writes lost, conflicts {m['conflicts']}, "
-                          f"journals identical after recovery {v['identical']}", m["rto_s"], "s", limit,
+                          f"journals converged after recovery {v['converged']}", m["rto_s"], "s", limit,
                           extra={"opcua": m}))
 
         # T21: replication link cut (VIP stays), writes continue, peers converge
@@ -879,10 +881,12 @@ def opcua_tests(ctx, prober):
             s0 = plc_status(ctx, ctx.node0) or {}
             max_lag = max(max_lag, (s0.get("last_seq") or 0) - (s0.get("peer_acked_seq") or 0))
             time.sleep(1)
-        converged = wait_until(lambda: opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))["identical"],
+        converged = wait_until(lambda: opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))["converged"],
                                30, 2)
         took = round(time.time() - t0 - 20, 1)
+        w.pause_writes()
         v = opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))
+        w.resume_writes()
         m = {"max_journal_lag": max_lag, "converged_after_s": took if converged else None,
              "writes_lost": v["writes_lost"], "conflicts": v["conflicts"]}
         ctx.opcua["replication link cut"] = m

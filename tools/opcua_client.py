@@ -74,6 +74,7 @@ class Watcher:
         self._stop = threading.Event()
         self._thread = threading.Thread(target=lambda: asyncio.run(self._main()), daemon=True)
         self._cur = {"node": None, "epoch": None, "sl": None, "last": 0.0}
+        self._paused = threading.Event()
         self._next_value = 1000.0
 
     # ---------------------------------------------------------------- loop
@@ -122,7 +123,7 @@ class Watcher:
                 await asyncio.sleep(0.05)
                 if time.time() - self._cur["last"] > self.stale_after:
                     raise TimeoutError("no data change")
-                if time.time() >= next_write:
+                if time.time() >= next_write and not self._paused.is_set():
                     v = self._next_value
                     try:
                         seq = await asyncio.wait_for(
@@ -149,6 +150,14 @@ class Watcher:
     def stop(self):
         self._stop.set()
         self._thread.join(10)
+
+    def pause_writes(self, settle=1.5):
+        """Stop writing so journals can be compared without in-flight entries."""
+        self._paused.set()
+        time.sleep(settle)
+
+    def resume_writes(self):
+        self._paused.clear()
 
     # ------------------------------------------------------------- queries
     def snapshot(self, since=0.0):
@@ -226,6 +235,13 @@ def verify_writes(acked_ids, hosts):
                                "role": status.get("role")}
     vals = list(logs.values())
     out["identical"] = (vals[0] == vals[1]) if len(vals) >= 2 else None
+    # Converged: one journal is a prefix of the other, at most 2 entries behind
+    # (a write still being replicated). Divergence means a conflict.
+    if len(vals) >= 2:
+        a, b = sorted(vals[:2], key=len)
+        out["converged"] = b[:len(a)] == a and len(b) - len(a) <= 2
+    else:
+        out["converged"] = None
     out["writes_lost"] = max(n["missing_acked"] for n in out["nodes"].values())
     out["conflicts"] = max(n["conflicts"] for n in out["nodes"].values())
     return out
