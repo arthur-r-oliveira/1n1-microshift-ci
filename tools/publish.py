@@ -39,7 +39,24 @@ def summary(r):
         "opcua_rto_failback_s": ((r.get("opcua") or {}).get("planned failback") or {}).get("rto_s"),
         "opcua_rto_nodeloss_s": ((r.get("opcua") or {}).get("node loss") or {}).get("rto_s"),
         "opcua_rpo_nodeloss_s": ((r.get("opcua") or {}).get("node loss") or {}).get("rpo_s"),
+        "opcua_appfail_outage_s": ((r.get("opcua") or {}).get("application failure") or {}).get("outage_s"),
+        "replication_mode": r.get("replication_mode") or "single-writer",
+        "splitbrain": {k: v for k, v in (r.get("splitbrain") or {}).items()
+                       if k in ("reconverged_after_s", "single_active_after_s", "segment_b_serving_after_s",
+                                "plc_writes_lost", "plc_discarded", "store_lost", "store_discarded",
+                                "setpoint_conflicts", "both_active_plc")},
+        "resources": resource_summary(r),
     }
+
+
+def resource_summary(r):
+    """Per node and layer: average and peak CPU (millicores) and memory (MB)."""
+    out = {}
+    for node, d in ((r.get("resources") or {}).get("nodes") or {}).items():
+        out[node] = {layer: {"cpu": (m.get("cpu_m") or {}).get("avg"), "cpu_max": (m.get("cpu_m") or {}).get("max"),
+                             "mem": (m.get("mem_mb") or {}).get("avg"), "mem_max": (m.get("mem_mb") or {}).get("max")}
+                     for layer, m in (d.get("summary") or {}).items()}
+    return out
 
 
 def main(results_path, site_dir):

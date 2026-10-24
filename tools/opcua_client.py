@@ -63,7 +63,7 @@ def journal(host):
 class Watcher:
     """Background OPC-UA client (own asyncio loop in a thread)."""
 
-    def __init__(self, vip, write_every=1.0, stale_after=0.5):
+    def __init__(self, vip, write_every=1.0, stale_after=0.5, first_value=1000.0):
         self.host = vip
         self.write_every = write_every
         self.stale_after = stale_after
@@ -75,7 +75,7 @@ class Watcher:
         self._thread = threading.Thread(target=lambda: asyncio.run(self._main()), daemon=True)
         self._cur = {"node": None, "epoch": None, "sl": None, "last": 0.0}
         self._paused = threading.Event()
-        self._next_value = 1000.0
+        self._next_value = float(first_value)  # distinct ranges per client keep write ids unique
 
     # ---------------------------------------------------------------- loop
     def _event(self, kind, detail=""):
@@ -168,9 +168,24 @@ class Watcher:
         samples, _ = self.snapshot(time.time() - window)
         return len(samples) >= window * 5 and all(s[2] == node for s in samples)
 
-    def acked_ids(self):
+    def acked_ids(self, since=None, until=None):
         with self._lock:
-            return set(self.acked)
+            return {i for i, a in self.acked.items()
+                    if (since is None or a[0] >= since) and (until is None or a[0] <= until)}
+
+    def first_ack(self, since):
+        with self._lock:
+            ts = [a[0] for a in self.acked.values() if a[0] >= since]
+        return min(ts) if ts else None
+
+    def longest_gap(self, since, until):
+        """Longest stretch without a data change in [since, until] (seconds)."""
+        samples, _ = self.snapshot(since - 5)
+        ts = [since] + [s[0] for s in samples if since <= s[0] <= until] + [until]
+        before = [s[0] for s in samples if s[0] < since]
+        if before:
+            ts[0] = before[-1]
+        return round(max(b - a for a, b in zip(ts, ts[1:])), 3)
 
     def metrics(self, t_trigger, from_node, to_node):
         samples, events = self.snapshot(t_trigger - 10)

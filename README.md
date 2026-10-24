@@ -35,7 +35,8 @@ flowchart TB
   subgraph bastion["Bastion VM · lab network"]
     direction LR
     runner["Actions runner<br/>Ansible · run_tests.py"]
-    clients["Clients<br/>probe.py · store_client.py"]
+    clients["Clients via the VIP<br/>probe.py · store_client.py · opcua_client.py"]
+    seg["Segment clients (split brain)<br/>A → Node 01 · B → Node 02"]
   end
 
   vip(("VIP1<br/>ens224"))
@@ -45,9 +46,12 @@ flowchart TB
     ka1["keepalived<br/>MicroShift_keepalived_check"]
     app1["failover-probe<br/>:80 · :30080 · :30400"]
     st1["replicated-store<br/>:30500"]
-    pvc1[("LVMS PVC")]
+    plc1["opcua-plc<br/>:30484 · role :30485"]
+    pvc1[("LVMS PVCs")]
     argo1["Argo CD"]
+    smp1["node_sampler<br/>cgroups · /proc"]
     st1 --- pvc1
+    plc1 --- pvc1
   end
 
   subgraph n2["Node 02 · MicroShift 4.22 · priority 99"]
@@ -55,26 +59,31 @@ flowchart TB
     ka2["keepalived<br/>MicroShift_keepalived_check"]
     app2["failover-probe<br/>:80 · :30080 · :30400"]
     st2["replicated-store<br/>:30500"]
-    pvc2[("LVMS PVC")]
+    plc2["opcua-plc<br/>:30484 · role :30485"]
+    pvc2[("LVMS PVCs")]
     argo2["Argo CD"]
+    smp2["node_sampler<br/>cgroups · /proc"]
     st2 --- pvc2
+    plc2 --- pvc2
   end
 
   gh <-- "jobs · results" --> runner
   runner -. "Ansible over SSH: deploy · teardown" .-> n1 & n2
   clients --> vip
+  seg -. "node IPs" .-> n1 & n2
   vip == "MASTER holds the VIP" ==> n1
   vip -. "after failover" .-> n2
   ka1 <-- "VRRP · mgmt NIC" --> ka2
-  st1 <-- "replication + catch-up" --> st2
+  st1 <-- "replication + catch-up (HTTP)" --> st2
+  plc1 <-- "replication (OPC-UA)" --> plc2
   argo1 & argo2 -. "pull apps/" .-> gh
 ```
 
 ## What the pipeline does
 
 1. **Deploy**: Ansible installs MicroShift 4.22 with LVMS, Keepalived (RHEL AppStream), microshift-gitops, a probe app and the replicated store on two RHEL 9.8 nodes.
-2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, and verifies that no acknowledged write is lost across failover and failback.
-3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs and review notes on the guidance.
+2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, verifies that no acknowledged write is lost across failover and failback, splits the nodes apart (split brain) and records the resources each layer uses.
+3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs, results per replication mode, resource usage per layer and review notes on the guidance.
 4. **Teardown**: MicroShift, LVMS volumes, GitOps and keepalived are removed after every run (even failed ones), so each run proves a fresh install. One-time host preparation and, by default, the image cache are kept. Dispatch inputs `teardown_before` / `teardown_after` override this.
 
 ## CI pipeline
@@ -82,11 +91,12 @@ flowchart TB
 ```mermaid
 flowchart LR
   trig["every 20 min · nightly 03:10 UTC (+extras)<br/>push to main · manual dispatch"] --> lint
-  lint["lint<br/>yamllint · ansible-lint"] --> deploy
-  deploy["deploy<br/>fresh install: VIP NIC, MicroShift + LVMS,<br/>keepalived, GitOps, workloads"] --> test
-  test["test<br/>T01–T17 against the live pair"] --> publish
+  lint["lint<br/>secret scan · yamllint · ansible-lint<br/>unit tests (pytest)"] --> deploy
+  deploy["deploy<br/>fresh install: VIP NIC, MicroShift + LVMS,<br/>keepalived, GitOps, workloads<br/>replication mode: odd run single-writer, even islands"] --> test
+  test["test<br/>T01–T24 against the live pair<br/>+ resource sampling on both nodes"] --> publish
   publish["publish<br/>redacted results → Pages dashboard"] --> teardown
-  teardown["teardown (always)<br/>remove MicroShift, LVMS LVs, keepalived"]
+  teardown["teardown (always)<br/>remove MicroShift, LVMS LVs, keepalived"] --> next
+  next["next<br/>queue the next run"]
 ```
 
 ## Stateful use case: the application replicates its own data
@@ -96,7 +106,8 @@ The KCS states that for stateful apps, replication and failover are the applicat
 - **Replication:** the ACTIVE instance (behind the VIP) replicates every write to its peer synchronously (300 ms budget) and keeps a background replicator for anything not yet acknowledged.
 - **Role:** keepalived is the only source. Its `notify_master/backup/fault` hooks push each instance its VRRP state. A `vrrp_script` (`app_role_sync`, always exits 0) re-sends the state every 2 s, which covers pod restarts and missed hooks. Asking the VIP "who is serving" from inside the cluster is deliberately not used: OVN-Kubernetes can answer a pod's request to the VIP locally, which made both nodes believe they were active in testing.
 - **Promotion:** an instance that becomes ACTIVE bumps its epoch and **catches up from its peer before accepting writes**. Meanwhile writes get 503 and the client retries. If the peer is down, catch-up gives up within about 1 s so the failover isn't held up.
-- **Availability first:** when the peer is unreachable, writes are still acknowledged and replicated once it's back. If both nodes accepted writes during a split, the conflicting records are counted and reported, not resolved.
+- **Availability first:** when the peer is unreachable, writes are still acknowledged and replicated once it's back.
+- **Split brain** (both nodes accepted writes): `REPLICATION_MODE` decides. **single-writer**: the standby defers to the current active, and the other side's records are discarded and reported. **islands**: records are numbered per origin and merged by version vector, so nothing is lost. See [Islands and split brain](user-docs/HLD.md#44-islands-and-split-brain).
 
 ```mermaid
 sequenceDiagram
@@ -135,7 +146,8 @@ sequenceDiagram
 `apps/opcua-plc/` runs a simulated PLC on each node (Python `asyncua` 2.1.0 on **Red Hat Hardened Images** ([images.redhat.com](https://images.redhat.com/), pulled from `registry.access.redhat.com/hi/`): the `hi/python:3.15-builder` init container installs the pinned library, the distroless `hi/python:3.15` runtime runs it with a read-only root filesystem). The active PLC runs the process (a production counter at 10 Hz) and accepts setpoints through the `WriteSetpoint` OPC-UA method. **All replication between the two PLCs uses OPC-UA:**
 - **Data:** the active PLC calls `Replicate(...)` on its peer every 100 ms (state) and synchronously for each acknowledged setpoint (journal entry). Both are persisted on each node's LVMS PVC.
 - **Status:** each server publishes its role and the standard **ServiceLevel** (255 active, 100 standby, 1 catching up), plus the peer's status learned over the link (`Peer.Role`, `Peer.ServiceLevel`, `Peer.LastSync`).
-- **Catch-up and conflicts:** a PLC becoming active first calls `GetJournal(since)` on its peer. If the journals diverged (node loss), the entry from the **higher epoch wins**; the loser discards its unreplicated tail and reports it.
+- **Catch-up and conflicts:** a PLC becoming active first calls `GetJournal(since)` on its peer. In **single-writer** mode, if the journals diverged, a standby defers to the active, otherwise the **higher epoch wins**; the loser discards its unreplicated tail and reports it. In **islands** mode both PLCs merge: every setpoint write is kept, the production counter adds up both islands (G-counter), and the setpoint is last-write-wins with conflicts logged (`Status/SetpointConflicts`).
+- **Endpoint:** the server advertises the VIP (`OPCUA_ENDPOINT`) rather than `0.0.0.0`, so discovery hands clients an address that survives a failover.
 - **Role** comes from keepalived (the notify/sync hooks also call the PLC on port 30485).
 
 `tools/opcua_client.py` acts as SCADA/MES on the bastion: a 100 ms subscription through the VIP, a setpoint write every second, automatic reconnect. It measures, per scenario:
@@ -144,7 +156,7 @@ sequenceDiagram
 - **session recovery:** time to re-establish the OPC-UA session;
 - **RPO:** counter increments and acknowledged writes lost.
 
-OPC-UA sessions are long-lived, so RTO includes noticing the broken session and reconnecting (the gate is 10 s, `OPCUA_RTO_LIMIT_S`). Limits: security mode None, simulated process values, sessions aren't migrated (clients reconnect, as with any transparent-redundancy setup behind a VIP).
+OPC-UA sessions are long-lived, so RTO includes noticing the broken session and reconnecting (the gate is 10 s, `OPCUA_RTO_LIMIT_S`; usually 1.7–2.4 s, up to about 6 s when the old PLC keeps serving its open sessions, see the doc findings). Limits: security mode None, simulated process values, sessions aren't migrated (clients reconnect, as with any transparent-redundancy setup behind a VIP).
 
 ## Layout
 
@@ -160,6 +172,8 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | `tools/opcua_client.py` | OPC-UA client: subscription, setpoint writes, reconnect; RTO/RPO metrics and journal verification |
 | `tools/store_client.py` | Store client: steady writes through the VIP with retries, verification of both nodes |
 | `tools/run_tests.py` | Test runner. Writes redacted `results/results.json`, `results/junit.xml`, the job summary and evidence. |
+| `tools/node_sampler.py`, `tools/resources.py` | Resource sampler run on each node during the tests (cgroups, `/proc`), and its runner-side collection and summaries |
+| `tests/` | Unit tests (pytest): replication rules and a localhost split brain in both modes; run in the lint job |
 | `tools/publish.py` | Adds a run to the Pages site |
 | `tools/findings.json` | Review notes on the guidance, shown on the dashboard |
 | `dashboard/` | Static dashboard (no external dependencies) |
@@ -188,10 +202,13 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T19 | OPC-UA: failback catches up over OPC-UA | outage ≤ 10 s, RPO 0, journals converged |
 | T20 | OPC-UA: node loss (crash-like) | VIP NIC down plus VRRP/replication cut for 20 s; RTO ≤ 10 s, RPO reported |
 | T21 | OPC-UA: replication link cut | journal lag and convergence; informational |
+| T22 | OPC-UA: PLC state survives a pod restart | delete the standby PLC pod; its first log line shows what it loaded from the PVC |
+| T23 | OPC-UA: PLC failure on the active node | kill the PLC pod on Node 01; keepalived doesn't notice, the VIP stays; outage reported (informational) |
+| T24 | Split brain | all traffic between the nodes dropped for 30 s; clients for segment A (Node 01), segment B (Node 02) and the VIP. Islands: nothing lost, journals identical, conflicts logged. Single-writer: converged, discarded writes reported |
 
 ## Schedule
 
-- **Continuously:** each run queues the next one when it finishes (job `next`), giving about 4 runs per hour back to back, since a run takes ~13 minutes. This stops when a run is cancelled or lint fails, or when the repo variable `CONTINUOUS_RUNS` is `false`.
+- **Continuously:** each run queues the next one when it finishes (job `next`), giving about 3 runs per hour back to back. Runs alternate between the single-writer and islands replication modes. This stops when a run is cancelled or lint fails, or when the repo variable `CONTINUOUS_RUNS` is `false`.
 - Every 20 minutes (`*/20 * * * *`) as a safety net. GitHub doesn't reliably fire frequent cron schedules.
 - Nightly at 03:10 UTC: the same plus the disruptive extras (T12, T17).
 - Also on pushes to `main` and on manual dispatch. Runs never overlap (concurrency group `ushift-lab`); while one runs, at most one more waits.
@@ -219,7 +236,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 ## Reports
 
 Each run produces, all from the redacted results:
-- `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs).
+- `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs, replication mode, split-brain metrics, resource usage per layer).
 - `results/junit.xml`: JUnit XML with one suite per test group and one testcase per test ID. Measured values are in `<properties>`, details and evidence in `<system-out>`. It's also uploaded on its own as the `junit-<run_id>` artifact.
 - A job summary table on the GitHub Actions run page.
 - Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.
@@ -238,6 +255,7 @@ Real values (pull secret, hosts, VIPs) live only in the gitignored `.env` and in
 cp .env.example .env   # fill in
 set -a; . ./.env; set +a
 (cd ansible && ansible-playbook storage.yml && ansible-playbook site.yml)
-python3 tools/run_tests.py --results-dir results          # add --extras for T12
+python3 -m pytest -q tests                                # unit tests, no lab needed
+python3 tools/run_tests.py --results-dir results          # add --extras for T12; REPLICATION_MODE=islands for that mode
 python3 tools/publish.py results/results.json site && python3 -m http.server -d site
 ```

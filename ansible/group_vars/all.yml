@@ -74,3 +74,7 @@ store_nodeport: 30500
 plc_namespace: opcua-plc
 plc_nodeport: 30484
 plc_role_nodeport: 30485
+# How the store and the PLC reconcile after a split brain: single-writer
+# (higher epoch / current active wins, the other side's writes are discarded)
+# or islands (both sides keep serving their own segment; union merge on heal).
+replication_mode: "{{ lookup('ansible.builtin.env', 'REPLICATION_MODE') | default('single-writer', true) }}"

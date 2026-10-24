@@ -9,6 +9,7 @@ Commands assume the `gh` CLI is logged in with access to the repository. `R=arth
 | See recent runs | `gh run list -R $R --workflow validate.yml --limit 10` |
 | Start one run now | `gh workflow run validate.yml -R $R` (add `-f teardown_before=true` if a previous run left an install behind) |
 | Nightly-style run with the extras | `gh workflow run validate.yml -R $R -f run_extras=true` |
+| Run with a given replication mode | `gh workflow run validate.yml -R $R -f replication_mode=islands` (or `single-writer`; default `auto` alternates by run number) |
 | **Pause** continuous runs | `gh variable set CONTINUOUS_RUNS -R $R -b false` (the run in progress finishes and doesn't chain) |
 | **Resume** continuous runs | `gh variable delete CONTINUOUS_RUNS -R $R`, then start one run |
 | Stop right now | `gh run cancel <id> -R $R` (teardown still runs; the chain stops) |
@@ -21,11 +22,16 @@ Runs never overlap (concurrency group `ushift-lab`). At most one run waits in th
 ```bash
 set -a; . ./.env; set +a              # NODE0_HOST, NODE1_HOST, VIP_ADDRESS, PULL_SECRET, NTP_SERVERS, ARGOCD_REPO_SSH_KEY_FILE …
 (cd ansible && ansible-playbook site.yml)
-.venv/bin/python tools/run_tests.py --results-dir results   # --only static,opcua … ; --extras
+REPLICATION_MODE=islands (cd ansible && ansible-playbook site.yml)   # optional: pick the mode (default single-writer)
+REPLICATION_MODE=islands .venv/bin/python tools/run_tests.py --results-dir results   # --only static,opcua,splitbrain … ; --extras
 (cd ansible && ansible-playbook teardown.yml)
 ```
 
 **Pause CI before running locally**, otherwise the next CI run tears down what you deployed.
+
+**Unit tests** (no lab needed, ~20 s): `.venv/bin/python -m pytest -q tests`. They also run in the lint job, so a broken replication rule stops the run before deploy.
+
+Pass the same `REPLICATION_MODE` to the deploy and to `run_tests.py`: the apps read the mode from their ConfigMaps at start, and the tests read it to decide T24's pass criteria.
 
 ## 2. Dashboard
 
@@ -79,6 +85,10 @@ Never paste secrets into `.env.example`, chat tools or tickets. The pre-commit h
 | Deploy fails pulling images after a while | Pull secret revoked or rotated | Update `PULL_SECRET` (section 3); pause runs until then |
 | Both store/PLC instances report ACTIVE | Role signal not from keepalived | Roles must come only from keepalived; check `/run/keepalived-app-role` and the hooks on both nodes |
 | A run fails at lint and nothing chains | Intentional (no failure loops) | Fix the commit; start one run to resume |
+| T24 fails in single-writer mode with "every loss reported: False" | A write was lost without being listed as discarded | A replication bug: check `discarded` in the store `/stats` and PLC `/status` on both nodes |
+| T24 in islands: "both islands served: False" | Node 02 didn't promote during the split (VRRP adverts still arrived) | Check that the split rules were applied on both nodes (`journalctl -u ci-split-*`); a third path between the nodes bypasses them |
+| No resource data for a run | The sampler unit didn't start (no `python3` on the node, or `/run` not writable) | `systemctl status 'ci-sampler-*'` on the node; it falls back to `/usr/libexec/platform-python` |
+| A `ci-sampler-*` unit or split rules left behind after a cancelled run | The runner was stopped mid-test | `systemctl stop 'ci-sampler-*'`. Let `ci-split-*` units finish: they remove their iptables rules after 30 s. If one was stopped early, remove the rules by hand: `iptables -S \| grep <peer-ip>` and `iptables -t raw -S \| grep <peer-ip>`, then `-D` each |
 
 **Where to look:**
 - the GitHub run page: job summary, collapsible keepalived and client log groups;

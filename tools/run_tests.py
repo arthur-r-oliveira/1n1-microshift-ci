@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import probe  # noqa: E402
+import resources  # noqa: E402
 import store_client  # noqa: E402
 
 try:
@@ -77,6 +78,9 @@ class Ctx:
         self.event_hook = None  # optional: t_client -> (summary lines, transition lines)
         self.store = {}  # stateful use case summary for the dashboard
         self.opcua = {}  # OPC-UA scenarios: RTO/RPO per scenario
+        self.mode = env("REPLICATION_MODE", "single-writer")  # split-brain reconciliation under test
+        self.splitbrain = {}  # T24 summary
+        self.events = []  # (name, t_client) of every disruption, for the resource charts
 
 
 # ---------------------------------------------------------------- helpers
@@ -266,6 +270,7 @@ def record_event(ctx, prober, name, t_client, t_node, summary=None):
     disruption; save them as evidence, print them to the workflow log and keep
     them for the dashboard. Returns the raw journals keyed by host."""
     journals, kl = {}, {}
+    ctx.events.append({"name": name, "t": t_client})
     for i, h in enumerate((ctx.node0, ctx.node1), 1):
         label = f"node{i:02d}"
         try:
@@ -658,7 +663,12 @@ def stateful_tests(ctx, prober):
         v = store_client.verify(acked_all, store_hosts(ctx))
         st0 = store_client.stats(ctx.node_ip[ctx.node0]) or {}
         caught_up = False
-        if first:
+        if first and ctx.mode == "islands":
+            # Islands logs are ordered by timestamp, not by arrival: check the
+            # catch-up completed and that node01 holds every earlier write.
+            log0 = store_client.fetch_all(ctx.node_ip[ctx.node0])
+            caught_up = bool(st0.get("last_catchup_ok")) and w.acked_ids(before=first["t"]) <= {r["id"] for r in log0}
+        elif first:
             before = w.acked_ids(before=first["t"])
             log0 = store_client.fetch_all(ctx.node_ip[ctx.node0])
             caught_up = before <= {r["id"] for r in log0[:first["seq"] - 1]}
@@ -894,10 +904,207 @@ def opcua_tests(ctx, prober):
                           f"max journal lag {max_lag} writes, converged {took}s after the link returned: {converged}, "
                           f"writes lost {v['writes_lost']}, conflicts {v['conflicts']}", max_lag, "writes",
                           extra={"opcua": m}))
+
+        res.append(t22_plc_restart(ctx))
+        res.append(t23_plc_app_failure(ctx, prober, w))
     finally:
         w.stop()
         ctx.event_hook = None
     return res
+
+
+def plc_pod(h):
+    return out(h, f"{OC} -n opcua-plc get pods -l app=opcua-plc -o jsonpath='{{.items[0].metadata.name}}'")
+
+
+def wait_new_plc_pod(ctx, h, old, timeout=240):
+    """Wait for a replacement PLC pod that is running and answering; return its name."""
+    found = {}
+
+    def ok():
+        rc, so, _ = ssh(h, f"{OC} -n opcua-plc get pods -l app=opcua-plc -o jsonpath="
+                           "'{range .items[*]}{.metadata.name} {.status.containerStatuses[0].ready}{\"\\n\"}{end}'")
+        for ln in so.splitlines():
+            name, _, ready = ln.partition(" ")
+            if name and name != old and ready == "true" and plc_status(ctx, h):
+                found["pod"] = name
+                return True
+        return False
+    return found["pod"] if wait_until(ok, timeout, 2) else None
+
+
+def t22_plc_restart(ctx):
+    """The standby PLC's pod is deleted; its replacement must start from the PVC.
+    Its first log line is written after reading the PVC and before any contact
+    with the peer, so it shows what the volume held (not what replication refilled)."""
+    h = ctx.node1
+    before = plc_status(ctx, h) or {}
+    old = plc_pod(h)
+    out(h, f"{OC} -n opcua-plc delete pod {old} --wait=false")
+    new = wait_new_plc_pod(ctx, h, old)
+    line = ""
+    if new:
+        logs = out(h, f"{OC} -n opcua-plc logs {new} -c plc")
+        line = next((ln for ln in logs.splitlines() if " start" in ln), "")
+    m = re.search(r"counter (\d+), journal (\d+)", line)
+    counter, entries = (int(m.group(1)), int(m.group(2))) if m else (None, None)
+    ok = bool(m) and entries >= (before.get("last_seq") or 0) and counter >= (before.get("counter") or 0) * 0.9
+    wait_plc_roles(ctx, ctx.node0, 60)
+    return result("T22", "OPC-UA: PLC state survives a pod restart (LVMS PVC)",
+                  "applications keep their own state on node-local storage", "-", "pass" if ok else "fail",
+                  f"standby before restart: counter {before.get('counter')}, journal {before.get('last_seq')}; "
+                  f"replacement pod loaded from its PVC: counter {counter}, journal {entries}",
+                  entries, "entries")
+
+
+def t23_plc_app_failure(ctx, prober, w):
+    """Kill the PLC pod on the active node. keepalived's check looks at MicroShift
+    and the router, not the PLC, so the VIP stays and clients wait for the pod
+    to come back on the same node: an application failure the guidance's health
+    check does not cover."""
+    n0 = ctx.names[ctx.node0]
+    wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
+    old = plc_pod(ctx.node0)
+    t0 = time.time()
+    out(ctx.node0, f"{OC} -n opcua-plc delete pod {old} --grace-period=0 --force --wait=false")
+    new = wait_new_plc_pod(ctx, ctx.node0, old)
+    served = wait_until(lambda: w.served_by(n0, 3), 120, 0.5)
+    gap = w.longest_gap(t0, time.time())
+    holders = [ctx.names[x] for x in vip_holders(ctx)]
+    ctx.timelines.setdefault("opcua-appfail", {})["opcua-data"] = w.timeline(t0 - 3, time.time())
+    ctx.opcua["application failure"] = {"outage_s": gap, "vip_moved": holders != [n0]}
+    return result("T23", "OPC-UA: PLC failure on the active node is not detected by keepalived",
+                  "the health check script (MicroShift_keepalived_check) decides the failover", KCS, "info",
+                  f"PLC pod killed on node01; VIP stayed on {', '.join(holders) or 'none'}; clients without data for "
+                  f"{gap}s until the replacement pod ({'up' if new else 'not up'}) served again "
+                  f"(served again: {served}). A check that also probes the application would fail over instead.",
+                  gap, "s", extra={"opcua": ctx.opcua["application failure"]})
+
+
+# ---------------------------------------------------------- split brain
+
+def split_cmd(peer_ip, seconds):
+    """Timed full cut of all traffic with the peer, on one node: host INPUT/OUTPUT
+    (VRRP, SSH, everything) plus raw PREROUTING both ways (pod traffic to and from
+    the peer's NodePorts)."""
+    rules = [f"INPUT -s {peer_ip} -j DROP", f"OUTPUT -d {peer_ip} -j DROP",
+             f"PREROUTING -t raw -s {peer_ip} -j DROP", f"PREROUTING -t raw -d {peer_ip} -j DROP"]
+    def ipt(op, r):
+        chain, rest = r.split(" ", 1)
+        table = "-t raw " if "-t raw" in rest else ""
+        return f"iptables {table}{op} {chain} {rest.replace('-t raw ', '')}"
+    add = "; ".join(ipt("-I", r) for r in rules)
+    dele = "; ".join(ipt("-D", r) for r in rules)
+    return f"systemd-run --unit=ci-split-{int(time.time())} /bin/sh -c '{add}; sleep {seconds}; {dele}'"
+
+
+def splitbrain_tests(ctx, prober):
+    """T24: network split between the nodes. Each plant segment keeps its own
+    client (segment A talks to node01, segment B to node02, both directly) plus
+    the usual client on the VIP. Islands mode must keep both segments served and
+    merge every write on heal; single-writer converges on node01's history and
+    reports what it discards."""
+    if opcua_client is None:
+        return [result("T24", "Split brain", "", "-", "skip", "asyncua not installed on the runner")]
+    seconds = int(env("SPLIT_SECONDS", "30"))
+    ensure_baseline(ctx, prober)
+    if not (wait_plc_roles(ctx, ctx.node0, 60) and wait_store_roles(ctx, ctx.node0, 60)):
+        raise RuntimeError("roles not settled before the split: " + "; ".join(plc_lines(ctx)))
+    ip0, ip1 = ctx.node_ip[ctx.node0], ctx.node_ip[ctx.node1]
+    n0, n1 = ctx.names[ctx.node0], ctx.names[ctx.node1]
+    vipc = opcua_client.Watcher(ctx.vip, first_value=300000).start()
+    seg_a = opcua_client.Watcher(ip0, first_value=100000).start()
+    seg_b = opcua_client.Watcher(ip1, first_value=200000).start()
+    st_vip, st_a, st_b = (store_client.Writer(x, rate=5, retry_s=5).start() for x in (ctx.vip, ip0, ip1))
+    writers = (vipc, seg_a, seg_b)
+    stores = (st_vip, st_a, st_b)
+    ctx.event_hook = lambda t0: (plc_lines(ctx) + store_stats_lines(ctx), seg_b.transitions(t0, t0 - 3))
+    m = {"mode": ctx.mode, "split_s": seconds}
+    try:
+        time.sleep(5)
+        t_node_split = node_now(ctx.node0)
+        t_split = time.time()
+        with concurrent.futures.ThreadPoolExecutor(2) as ex:  # both nodes at the same moment
+            list(ex.map(lambda hp: out(hp[0], split_cmd(hp[1], seconds)), ((ctx.node0, ip1), (ctx.node1, ip0))))
+        time.sleep(seconds / 2)
+        p0, p1 = plc_status(ctx, ctx.node0) or {}, plc_status(ctx, ctx.node1) or {}
+        s0, s1 = store_client.stats(ip0) or {}, store_client.stats(ip1) or {}
+        holders = [ctx.names[x] for x in vip_holders(ctx)]
+        m["both_active_plc"] = p0.get("role") == "ACTIVE" and p1.get("role") == "ACTIVE"
+        m["both_active_store"] = s0.get("role") == "ACTIVE" and s1.get("role") == "ACTIVE"
+        m["vip_holders_during_split"] = holders
+        time.sleep(max(0.0, t_split + seconds - time.time()))
+        t_heal = time.time()
+        b_first = seg_b.first_ack(t_split)
+        m["segment_b_serving_after_s"] = round(b_first - t_split, 2) if b_first else None
+        m["segment_a_writes"] = len(seg_a.acked_ids(t_split, t_heal))
+        m["segment_b_writes"] = len(seg_b.acked_ids(t_split, t_heal))
+        # After the heal node02 is a standby again; stop the writers so the
+        # comparison sees no in-flight writes.
+        single = wait_until(lambda: wait_plc_roles(ctx, ctx.node0, 1), 60, 0.5)
+        m["single_active_after_s"] = round(time.time() - t_heal, 2) if single else None
+        for x in writers:
+            x.pause_writes(0)
+        for x in stores:
+            x.pause()
+
+        def converged():
+            a, b = plc_status(ctx, ctx.node0) or {}, plc_status(ctx, ctx.node1) or {}
+            sa, sb = store_client.stats(ip0) or {}, store_client.stats(ip1) or {}
+            return (a.get("last_seq") == b.get("last_seq") and a.get("setpoint") == b.get("setpoint")
+                    and a.get("vv") == b.get("vv") and sa.get("ids_sha256") == sb.get("ids_sha256"))
+        conv = wait_until(converged, 60, 0.2)
+        m["reconverged_after_s"] = round(time.time() - t_heal, 2) if conv else None
+        acked = set().union(*(x.acked_ids() for x in writers))
+        v = opcua_client.verify_writes(acked, opcua_hosts(ctx))
+        p0, p1 = plc_status(ctx, ctx.node0) or {}, plc_status(ctx, ctx.node1) or {}
+        sacked = set().union(*(x.acked_ids() for x in stores))
+        sv = store_client.verify(sacked, store_hosts(ctx))
+        s1 = store_client.stats(ip1) or {}
+        m.update(plc_acked=len(acked), plc_writes_lost=v["writes_lost"], plc_identical=v["identical"],
+                 plc_discarded=(p0.get("discarded") or 0) + (p1.get("discarded") or 0),
+                 setpoint_equal=p0.get("setpoint") == p1.get("setpoint"),
+                 setpoint_conflicts=p0.get("setpoint_conflicts"),
+                 counter_node02_increments=(p0.get("counts") or {}).get(n1),
+                 store_acked=len(sacked), store_lost=sv["lost_acked"], store_identical=sv["identical"],
+                 store_discarded=(s1.get("discarded") or 0) + ((store_client.stats(ip0) or {}).get("discarded") or 0))
+        ctx.splitbrain = m
+        record_event(ctx, prober, "split-brain", t_split, t_node_split)  # journals cover split and heal
+        ctx.timelines.setdefault("split-brain", {})["opcua-segment-b"] = seg_b.timeline(t_split - 3, time.time())
+        ctx.timelines["split-brain"]["opcua-segment-a"] = seg_a.timeline(t_split - 3, time.time())
+    finally:
+        for x in writers + stores:
+            x.stop()
+        ctx.event_hook = None
+    contention = (f"VIP held by {', '.join(m['vip_holders_during_split']) or 'none'} during the split "
+                  "(both nodes claim it on a flat lab network; in a plant each segment only sees its own node)")
+    common = (f"segment A {m['segment_a_writes']} and segment B {m['segment_b_writes']} acked setpoint writes during "
+              f"the split (B served {m['segment_b_serving_after_s']}s after the cut); PLC both ACTIVE: "
+              f"{m['both_active_plc']}; single ACTIVE {m['single_active_after_s']}s after the heal; reconverged "
+              f"{m['reconverged_after_s']}s after the heal; {contention}")
+    claim = ("The guidance does not cover a split between the nodes: the application must merge or discard the "
+             "writes taken on both sides")
+    if ctx.mode == "islands":
+        ok = (m["both_active_plc"] and m["segment_b_writes"] > 0 and m["plc_writes_lost"] == 0 and m["plc_identical"]
+              and m["setpoint_equal"] and (m["setpoint_conflicts"] or 0) >= 1 and m["store_lost"] == 0
+              and m["store_identical"] and m["single_active_after_s"] is not None
+              and m["reconverged_after_s"] is not None)
+        details = (f"islands: PLC {m['plc_acked']} acked writes, lost {m['plc_writes_lost']}, journals identical "
+                   f"{m['plc_identical']}, setpoint equal {m['setpoint_equal']} ({m['setpoint_conflicts']} conflicts "
+                   f"logged, last write wins), node02 production counted {m['counter_node02_increments']} increments; "
+                   f"store {m['store_acked']} acked, lost {m['store_lost']}, identical {m['store_identical']}; "
+                   + common)
+        status = "pass" if ok else "fail"
+    else:
+        converged_ok = m["plc_identical"] and m["store_identical"] and m["single_active_after_s"] is not None
+        accounted = m["plc_writes_lost"] <= m["plc_discarded"] and m["store_lost"] <= m["store_discarded"]
+        details = (f"single-writer: converged on node01's history {converged_ok}; discarded writes: PLC "
+                   f"{m['plc_discarded']} ({m['plc_writes_lost']} acked writes lost), store {m['store_discarded']} "
+                   f"({m['store_lost']} lost); every loss reported: {accounted}; " + common)
+        status = "fail" if not (converged_ok and accounted) else ("warn" if m["plc_writes_lost"] or m["store_lost"]
+                                                                   else "pass")
+    return result("T24", f"Split brain for {seconds}s, both islands serve, heal ({ctx.mode})", claim, KCS, status,
+                  details, m["reconverged_after_s"], "s", extra={"splitbrain": m})
 
 
 # ------------------------------------------------------------------- main
@@ -958,7 +1165,8 @@ def write_step_summary(doc):
     icon = {"pass": "✅", "fail": "❌", "warn": "⚠️", "skip": "⏭️", "info": "ℹ️"}
     env_ = doc.get("environment", {})
     lines = [f"## 1+1 MicroShift failover: {icon.get(doc['verdict'], '')} {doc['verdict'].upper()}", "",
-             f"MicroShift `{env_.get('microshift')}` · keepalived `{env_.get('keepalived')}` · {env_.get('rhel', '')}",
+             f"MicroShift `{env_.get('microshift')}` · keepalived `{env_.get('keepalived')}` · {env_.get('rhel', '')}"
+             f" · replication mode `{doc.get('replication_mode')}`",
              "", "| Test | Result | Measured | Details |", "|---|---|---|---|"]
     for t in doc["tests"]:
         measured = f"{t['value']} {t.get('unit') or ''}".strip() if t.get("value") is not None else ""
@@ -1001,10 +1209,10 @@ def main():
     ap.add_argument("--results-dir", default="results")
     ap.add_argument("--extras", action="store_true", help="run disruptive scenarios beyond the docs (T12)")
     ap.add_argument("--only", help="comma-separated test groups: "
-                                   "static,failover,stateful,opcua,gitops,maintenance,links,extras")
+                                   "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links,extras")
     args = ap.parse_args()
     ctx = Ctx(args)
-    groups = set((args.only or "static,failover,stateful,opcua,gitops,maintenance,links"
+    groups = set((args.only or "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links"
                   + (",extras" if args.extras else ""))
                  .split(","))
 
@@ -1015,6 +1223,9 @@ def main():
     register_redactions(ctx)
 
     tests, errors = [], []
+    hosts = {"node01": ctx.node0, "node02": ctx.node1}
+    t_run = time.time()
+    sampler = resources.start(hosts, float(env("RESOURCE_SAMPLE_S", "5")))
     prober = probe.Prober(probe.default_targets(ctx.vip, ctx.route_host), ctx.interval).start()
 
     def run(group, fn, *a):
@@ -1035,18 +1246,20 @@ def main():
         run("failover", failover_tests, ctx, prober)
         run("stateful", stateful_tests, ctx, prober)
         run("opcua", opcua_tests, ctx, prober)
+        run("splitbrain", splitbrain_tests, ctx, prober)
         run("gitops", t09_gitops, ctx)
         run("maintenance", t10_simultaneous_maintenance, ctx, prober)
         run("links", t11_links, ctx)
         run("extras", t12_extras, ctx, prober)
         run("extras", t17_store_partition, ctx, prober)
-        if groups & {"failover", "stateful", "opcua", "maintenance", "extras"}:
+        if groups & {"failover", "stateful", "opcua", "splitbrain", "maintenance", "extras"}:
             try:
                 ensure_baseline(ctx, prober)
             except Exception as e:
                 errors.append(f"final baseline: {e}")
     finally:
         prober.stop()
+        usage = resources.collect(hosts, sampler, t_run) if sampler else {}
 
     gating = [t for t in tests if t["status"] in ("pass", "fail")]
     verdict = "fail" if any(t["status"] == "fail" for t in gating) else "pass"
@@ -1071,6 +1284,10 @@ def main():
         "logs": ctx.logs,
         "store": ctx.store,
         "opcua": ctx.opcua,
+        "replication_mode": ctx.mode,
+        "splitbrain": ctx.splitbrain,
+        "resources": {"t0": t_run, "nodes": usage,
+                      "events": [{"name": e["name"], "t": round(e["t"] - t_run, 1)} for e in ctx.events]},
         "errors": errors,
     }
     raw_json = json.dumps(doc, indent=1)

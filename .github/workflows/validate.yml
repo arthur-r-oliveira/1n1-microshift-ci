@@ -30,6 +30,11 @@ on:
         description: Render the blueprint's virtual_server/real_server block literally
         type: boolean
         default: false
+      replication_mode:
+        description: Split-brain reconciliation (auto alternates by run number, odd single-writer, even islands)
+        type: choice
+        options: [auto, single-writer, islands]
+        default: auto
 
 # One shared lab: never run two pipelines against the nodes at once.
 concurrency:
@@ -79,7 +84,11 @@ jobs:
         working-directory: ansible
         run: ansible-lint site.yml teardown.yml storage.yml
       - name: Python syntax
-        run: python -m py_compile tools/*.py
+        run: python -m py_compile tools/*.py apps/*/src/*.py
+      - name: Unit tests
+        # Replication rules (epoch, islands merge), redaction, metrics, publish;
+        # plus a two-instance split brain on localhost. No lab needed.
+        run: python -m pytest -q tests
 
   deploy:
     needs: lint
@@ -95,6 +104,17 @@ jobs:
             echo "::add-mask::${h#*.}"
             for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
           done
+      - name: Replication mode
+        # Odd run numbers test single-writer, even ones islands (unless chosen).
+        env:
+          MODE_INPUT: ${{ inputs.replication_mode || 'auto' }}
+        run: |
+          mode="$MODE_INPUT"
+          if [ "$mode" = auto ]; then
+            if [ $(( ${{ github.run_number }} % 2 )) -eq 1 ]; then mode=single-writer; else mode=islands; fi
+          fi
+          echo "REPLICATION_MODE=$mode" >> "$GITHUB_ENV"
+          echo "replication mode: $mode"
       - name: Teardown before deploy
         if: inputs.teardown_before
         working-directory: ansible
@@ -122,6 +142,17 @@ jobs:
             echo "::add-mask::${h#*.}"
             for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
           done
+      - name: Replication mode
+        # Odd run numbers test single-writer, even ones islands (unless chosen).
+        env:
+          MODE_INPUT: ${{ inputs.replication_mode || 'auto' }}
+        run: |
+          mode="$MODE_INPUT"
+          if [ "$mode" = auto ]; then
+            if [ $(( ${{ github.run_number }} % 2 )) -eq 1 ]; then mode=single-writer; else mode=islands; fi
+          fi
+          echo "REPLICATION_MODE=$mode" >> "$GITHUB_ENV"
+          echo "replication mode: $mode"
       - name: Run doc validation tests
         run: >-
           python -u tools/run_tests.py --results-dir results

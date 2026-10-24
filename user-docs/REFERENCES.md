@@ -17,7 +17,12 @@ Public references for the concepts used in this project. Citations in the [HLD](
 | **Gratuitous ARP** (ARP announcement) | Unsolicited ARP that tells the network which MAC now owns an IP; sent by the new VRRP master. [RFC5227], [RFC5798], [CN6 §Network layer] |
 | **Primary-backup replication** | One primary executes writes and forwards them to backups; on failure a backup is promoted. Our store and PLC use it. [DS4 §Consistency and replication] |
 | **Epoch** (term) | Number increased at each promotion, used to order histories and resolve divergence: the higher epoch wins. Same idea as terms and view numbers in replication and consensus protocols. [DS4 §Fault tolerance], [RAFT] |
-| **Split brain** | Both nodes believe they're active (e.g. the VRRP link is cut). Prevented only partially by VRRP; detected and resolved by the application (epoch rule). [DS4 §Fault tolerance], [CAP] |
+| **Split brain** | Both nodes believe they're active (e.g. the VRRP link is cut). VRRP doesn't prevent it; the application resolves it on heal, by discarding one side's writes (single-writer) or merging both (islands). Tested by T24. [DS4 §Fault tolerance], [CAP] |
+| **Islands** | Operating mode where, during a split, each node keeps serving its own plant segment and accepts writes; the two histories are merged when the link returns. [DYNAMO], [CRDT] |
+| **Version vector** | One counter per origin node ("I hold entries 1..n from node01, 1..m from node02"). Two vectors tell what each side lacks and whether two writes were concurrent. [VV], [DS4 §Consistency and replication] |
+| **Anti-entropy** | Replicas periodically exchange what the other lacks until they hold the same data. Here, both directions in one `Replicate` call, whatever the role. [DYNAMO] |
+| **G-counter** | Grow-only counter replicated as one count per node; the value is the sum, merged by taking each node's maximum. Used for the production counter in islands mode. [CRDT] |
+| **Last write wins (LWW)** | A register resolved by the latest timestamp (node ID as tie-break). Simple and convergent; the losing concurrent write is logged, not kept. Needs synchronized clocks. [CRDT], [RFC5905] |
 | **RTO** (recovery time objective) | Here, measured from the client: fault → service usable again. [NIST-800-34] |
 | **RPO** (recovery point objective) | Here, measured from the client: how much acknowledged data is lost across a failure (writes, counter increments, seconds of process data). [NIST-800-34] |
 | **Availability-first** | Keep accepting writes when the peer is unreachable, reconcile later: availability over consistency during a partition. [CAP], [DS4 §Consistency and replication] |
@@ -32,7 +37,9 @@ Public references for the concepts used in this project. Citations in the [HLD](
 | Fault models, failure detection, process resilience | Health check every 2 s, FAULT state, failover tests T04–T08 | [DS4 §Fault tolerance] |
 | Primary-backup and replication protocols | replicated-store and PLC: synchronous push, background re-send, catch-up | [DS4 §Consistency and replication] |
 | Consistency vs availability under partition | Availability-first writes, link-cut tests T17/T21 | [CAP], [DS4 §Consistency and replication] |
-| Recovery, divergent histories | Epoch rule, discarded entries reported as RPO (T20) | [DS4 §Fault tolerance], [RAFT] |
+| Recovery, divergent histories | Single-writer: standby defers to the active, else the epoch rule; discarded entries reported (T20, T24) | [DS4 §Fault tolerance], [RAFT] |
+| Optimistic replication, merge on heal | Islands mode: per-origin sequence numbers, version vectors, anti-entropy, G-counter, LWW setpoint (T24) | [VV], [DYNAMO], [CRDT] |
+| Resource accounting | Per-layer CPU, memory and IO from cgroup v2 (`tools/node_sampler.py`) | [CGROUPV2] |
 | Election by priority | VRRP master election (100 vs 99), preemption on failback | [RFC3768], [DS4 §Coordination] |
 | Clock synchronization | `timesync` role; cross-node logs on one timeline | [DS4 §Coordination], [RFC5905] |
 | ARP, IP addressing, routing | VIP on a dedicated NIC, gratuitous ARPs (T07), source policy routing | [CN6 §Network layer], [RFC5227] |
@@ -75,6 +82,9 @@ Our setup gives clients **one endpoint** (the VIP) and a **hot standby with mirr
 
 - **[CAP]** S. Gilbert, N. Lynch. *Brewer's conjecture and the feasibility of consistent, available, partition-tolerant web services*. ACM SIGACT News 33(2), 2002.
 - **[RAFT]** D. Ongaro, J. Ousterhout. *In Search of an Understandable Consensus Algorithm* (Raft; terms as epochs). USENIX ATC 2014. https://raft.github.io/
+- **[VV]** D. S. Parker et al. *Detection of Mutual Inconsistency in Distributed Systems*. IEEE Transactions on Software Engineering SE-9(3), 1983 (version vectors).
+- **[DYNAMO]** G. DeCandia et al. *Dynamo: Amazon's Highly Available Key-value Store*. SOSP 2007 (always-writable replicas, vector clocks, anti-entropy, reconciliation on read).
+- **[CRDT]** M. Shapiro, N. Preguiça, C. Baquero, M. Zawirski. *Conflict-free Replicated Data Types*. SSS 2011, LNCS 6976 (G-counter, LWW register).
 
 ### Red Hat and project documentation
 
@@ -85,3 +95,4 @@ Our setup gives clients **one endpoint** (the VIP) and a **hot standby with mirr
 - **[RHHI]** Red Hat Hardened Images catalog (pulled from `registry.access.redhat.com/hi/`). https://images.redhat.com/
 - **[KEEPALIVED]** keepalived documentation. https://keepalived.readthedocs.io/
 - **[ASYNCUA]** FreeOpcUa, *opcua-asyncio* (Python `asyncua`). https://github.com/FreeOpcUa/opcua-asyncio
+- **[CGROUPV2]** Linux kernel documentation, *Control Group v2* (`cpu.stat`, `memory.current`, `memory.stat`, `io.stat`). https://docs.kernel.org/admin-guide/cgroup-v2.html

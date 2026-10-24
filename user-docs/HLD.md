@@ -6,8 +6,8 @@
 
 This project checks that guidance **continuously on real hardware**:
 - it installs the pattern from scratch;
-- it injects failures (planned failover/failback, maintenance, node loss, link cuts);
-- it measures what clients see;
+- it injects failures (planned failover/failback, maintenance, node loss, link cuts, application failure, split brain);
+- it measures what clients see, and the resources each layer uses;
 - it publishes the results.
 
 That turns the article's statements ("~3 seconds of failover", "transparent failback", "the application's responsibility") into numbers that are re-checked on every run.
@@ -15,8 +15,11 @@ That turns the article's statements ("~3 seconds of failover", "transparent fail
 **In scope:**
 - the 1+1 pattern on RHEL 9 with MicroShift 4.22, keepalived from RHEL AppStream, and microshift-gitops;
 - three workloads: stateless, a replicated store, and a simulated OPC-UA PLC;
-- the client-side measurements;
+- two ways for the stateful workloads to reconcile after a split brain (**single-writer** and **islands**), alternated per run;
+- the client-side measurements, and resource usage per layer (OS, keepalived, MicroShift, applications);
 - reporting (dashboard, JUnit, logs).
+
+The current scope is an MVP for the **HA and replication behaviour** of the 1+1 pattern. OPC UA security and compliance, and workload hardening beyond the image defaults, come later.
 
 **Out of scope:** OpenShift multi-node topologies (TNA, TNF, 3-node), shared storage, and production hardening of the sample workloads.
 
@@ -45,23 +48,27 @@ flowchart LR
 ```mermaid
 flowchart TB
   subgraph bastion["Bastion VM"]
-    runner["Actions runner<br/>Ansible · run_tests.py"]
+    runner["Actions runner<br/>Ansible · run_tests.py · resources.py"]
     clients["Clients<br/>probe.py · store_client.py · opcua_client.py"]
+    seg["Segment clients (T24)<br/>A → Node 01 · B → Node 02"]
   end
   vip(("VIP1<br/>(dedicated NIC)"))
   subgraph n1["Node 01 · priority 100"]
     ka1["keepalived"]
     w1["failover-probe · replicated-store · opcua-plc"]
     pv1[("LVMS PVCs")]
+    s1["node_sampler<br/>(transient unit)"]
   end
   subgraph n2["Node 02 · priority 99"]
     ka2["keepalived"]
     w2["failover-probe · replicated-store · opcua-plc"]
     pv2[("LVMS PVCs")]
+    s2["node_sampler<br/>(transient unit)"]
   end
   clients --> vip
   vip == "MASTER" ==> w1
   vip -. "after failover" .-> w2
+  seg -. "node IP" .-> w1 & w2
   ka1 <-- "VRRP (unicast)" --> ka2
   w1 <-- "store replication (HTTP)<br/>PLC replication (OPC-UA)" --> w2
   w1 --- pv1
@@ -78,6 +85,8 @@ flowchart TB
 | **replicated-store** | Stateful example: an append-only log on an LVMS PVC, replicated to the peer over HTTP, with catch-up on failback |
 | **opcua-plc** | Industrial example: a simulated PLC on OPC-UA. State, setpoint journal and status are replicated **over OPC-UA**. |
 | **Test runner** (`tools/run_tests.py`) | Injects failures, measures with the client tools, and writes redacted results, JUnit and evidence |
+| **Resource sampler** (`tools/node_sampler.py`, `tools/resources.py`) | Runs on each node during the tests as a transient systemd unit; reads cgroups and `/proc` every 5 s; summarized per layer |
+| **Unit tests** (`tests/`) | Replication rules and a two-instance split brain on localhost; run in the lint job, before anything is deployed |
 | **Dashboard** (`dashboard/`) | Static site: a cross-run overview and per-run deep dive. Published to `gh-pages`, the lab httpd and an artifact. |
 | **CI workflow** | lint → deploy (fresh install) → test → publish → teardown → queue the next run |
 
@@ -87,10 +96,10 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  t["dispatch · push · cron"] --> lint --> deploy["deploy<br/>fresh install"] --> test["test<br/>T01–T21"] --> publish --> teardown["teardown<br/>(always)"] --> next["next<br/>queue the next run"]
+  t["dispatch · push · cron"] --> lint["lint<br/>+ unit tests"] --> deploy["deploy<br/>fresh install"] --> test["test<br/>T01–T24"] --> publish --> teardown["teardown<br/>(always)"] --> next["next<br/>queue the next run"]
 ```
 
-Each run installs everything from scratch and removes it at the end, so every run proves a clean install. Runs are serialized by a concurrency group. The `next` job keeps them coming back to back, about 4 per hour.
+Each run installs everything from scratch and removes it at the end, so every run proves a clean install. Runs are serialized by a concurrency group. The `next` job keeps them coming back to back, about 3 per hour. Odd run numbers test the **single-writer** replication mode, even ones **islands** (section 4.4).
 
 ### 4.2 Failover and failback (VRRP)
 
@@ -102,7 +111,7 @@ VRRP elects the master by priority [RFC3768] (keepalived defaults to VRRPv2; cur
 
 ### 4.3 Application-level replication
 
-Both stateful workloads use **primary-backup replication** [DS4 §Consistency and replication]. The **active** instance (behind the VIP) persists every write to its PVC, replicates it to the peer synchronously (with a short budget), and re-sends anything unacknowledged in the background. An instance that **becomes active** first catches up from its peer. When journals diverge after a node loss, the **higher epoch wins** [DS4 §Fault tolerance], [RAFT]: the loser discards its unreplicated tail, and that discard is reported as RPO. Writes keep being accepted while the peer is unreachable (availability over consistency during a partition [CAP]).
+Both stateful workloads use **primary-backup replication** [DS4 §Consistency and replication]. The **active** instance (behind the VIP) persists every write to its PVC, replicates it to the peer synchronously (with a short budget), and re-sends anything unacknowledged in the background. An instance that **becomes active** first catches up from its peer. Writes keep being accepted while the peer is unreachable (availability over consistency during a partition [CAP]). What happens to diverged histories depends on the replication mode (section 4.4).
 
 | | replicated-store | opcua-plc |
 |---|---|---|
@@ -110,6 +119,52 @@ Both stateful workloads use **primary-backup replication** [DS4 §Consistency an
 | Replication between instances | HTTP `POST /replicate`, `GET /records` | OPC-UA method calls `Replicate`, `GetJournal` |
 | Status exposed | `/stats` | `ServiceLevel` (255 Healthy/active, 100 Degraded/standby, 1 NoData/catching up [OPCUA-P4-SL]), `Peer.*` nodes |
 | Role source | keepalived notify and sync hooks | keepalived notify and sync hooks (port 30485) |
+
+### 4.4 Islands and split brain
+
+A **split brain** happens when the nodes can't reach each other but both keep running. VRRP adverts are lost in both directions, so both nodes become MASTER, and both applications become active [DS4 §Fault tolerance]. KCS 7127121 doesn't cover this case. On the flat lab network both nodes then claim the VIP. In a plant, the usual layout is that each node serves its own **physical segment** (a production line, a cell), and the segment can only reach its own node. Each node then keeps running its part of the plant as an **island**.
+
+When the link comes back, the application has to decide what happens to the writes each side took. The CI tests two answers, chosen with `REPLICATION_MODE` and alternated per run:
+
+| | single-writer | islands |
+|---|---|---|
+| During the split | Both sides accept writes | Both sides accept writes, each from its own segment |
+| History model | One log ordered by sequence number; an epoch per promotion | Entries numbered per origin; a version vector per node [VV], [DYNAMO] |
+| On heal | The standby **defers to the current active** (node01, which preempts); the epoch rule applies only while both are active or during catch-up. The other side's split-time writes are **discarded and reported** | **Union merge**: nothing is lost. Both sides exchange what the other lacks, in both directions, whatever their role (anti-entropy) |
+| Production counter | Continues from the higher value | **G-counter**: per-node increments, summed, so both islands' production counts [CRDT] |
+| Setpoint (one value) | Node01's latest | **Last write wins** on (timestamp, node); concurrent writes are logged as conflicts (`SetpointConflicts`) |
+| Fits | One writer at a time is a hard requirement (e.g. one controller per actuator) | Each segment must keep running on its own; data is merged afterwards |
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Segment A client
+  participant N1 as Node 01
+  participant N2 as Node 02
+  participant B as Segment B client
+  Note over N1,N2: link cut: VRRP lost both ways, both MASTER
+  A->>N1: writes (origin node01, oseq 1..n)
+  B->>N2: writes (origin node02, oseq 1..m)
+  Note over N1,N2: link back: Node 01 preempts, Node 02 BACKUP
+  N1->>N2: Replicate(vv, entries Node 02 lacks)
+  N2-->>N1: entries Node 01 lacks
+  Note over N1,N2: islands: both hold n+m entries, counter = sum, setpoint LWW<br/>single-writer: Node 02 discards its m entries and reports them
+```
+
+Test T24 creates the split by dropping all traffic between the nodes on both nodes at once for 30 s. Two segment-local clients (one per node, addressing the node directly) plus the VIP client keep writing. The test then checks what each mode promises. A finding for the article: the application must merge or discard, and the guidance should say so.
+
+### 4.5 Resource usage
+
+Every run records how much CPU, memory, disk IO and network each layer uses on each node:
+- the whole node;
+- the OS (everything not attributed below);
+- keepalived;
+- MicroShift (with etcd);
+- CRI-O and Open vSwitch;
+- the platform pods;
+- each test workload.
+
+A stdlib sampler runs on each node as a transient systemd unit at low CPU weight, so nothing is installed. Every 5 s it reads the cgroup v2 counters of the systemd units and pod slices, plus `/proc` for the node totals, NICs and disks. The dashboard shows the per-layer stack over the run, with the disruptions marked, and per-layer medians across runs.
 
 ## 5. Non-functional design
 
@@ -127,6 +182,7 @@ Both stateful workloads use **primary-backup replication** [DS4 §Consistency an
   - fork PRs are ignored;
   - Argo CD gets read-only access through a deploy key;
   - workloads run non-root, with dropped capabilities, seccomp and a read-only root filesystem.
+- **Testing in layers:** unit tests (replication rules, a localhost split brain) gate every run in seconds, before the lab is touched; the lab tests validate the behaviour on real nodes.
 - **Availability of results:** every run publishes, including failed ones. The dashboard keeps 500 runs; artifacts are kept for 30 days.
 
 ## 6. Environment and constraints
@@ -144,14 +200,17 @@ Both stateful workloads use **primary-backup replication** [DS4 §Consistency an
 | 2 | LVS `virtual_server` / `real_server` **off by default** | Not needed for VRRP failover. Measured: it delayed switch-over by about 1.5–4 s (likely source of the article's "~3 s") |
 | 3 | keepalived applies config by **reload**, not restart | A restart with scripts in flight once made keepalived send SIGTERM to PID 1 (systemd re-exec, D-Bus dropped) |
 | 4 | Application role comes **only from keepalived** (notify plus a 2 s re-send) | Asking the VIP "who is serving" from a pod is unreliable: OVN can answer locally, which made both nodes active |
-| 5 | **Higher epoch wins** on journal divergence | Journals converge after a node loss; discarded writes are reported, never silently merged |
+| 5 | Single-writer: **the standby defers to the active**, otherwise the **higher epoch wins** | Journals converge after a node loss and after a split, even when the side that kept the VIP holds the lower epoch; discarded writes are reported, never silently dropped |
 | 6 | **Read-only deploy key** for Argo CD (SSH) | Works for private and public repos; access is limited to this repository |
 | 7 | **Fresh install per run** with an always-on teardown | Every run validates the full install path, not only an idempotent re-apply |
 | 8 | **Chained `workflow_dispatch`** plus cron fallback | GitHub doesn't reliably fire frequent cron schedules |
 | 9 | **Red Hat Hardened Images** (images.redhat.com, `registry.access.redhat.com/hi/`) for every workload: distroless runtimes, a builder variant for pip | Hardened, minimal, signed images with SBOMs; read-only root filesystems; no custom image build or registry needed |
 | 10 | IPv6 disabled via **sysctl**, not the kernel argument | OVN-Kubernetes needs `/proc/sys/net/ipv6` |
 | 11 | LVMS space by **dropping the `/home` LV** (`storage.yml`) | The root VG had no free space; homes move to `/var/home` |
+| 12 | **Switchable replication mode**, alternated per run | Single-writer and islands are both valid designs with different trade-offs; testing both on the same lab shows each one's cost |
+| 13 | Resource sampling from **cgroups via a transient unit**, no agent | Attributes usage to keepalived, MicroShift and each workload without installing anything that teardown would have to remove |
+| 14 | The PLC **advertises the VIP** as its endpoint and listens on all addresses | Clients that read the endpoint from discovery get an address that survives a failover |
 
 ## 8. References
 
-Keys in brackets (e.g. [DS4 §Fault tolerance]) refer to [REFERENCES.md](REFERENCES.md), which also holds the glossary: industrial edge, PLC, SCADA/MES, OPC UA, ServiceLevel, VRRP, epoch, RTO/RPO.
+Keys in brackets (e.g. [DS4 §Fault tolerance]) refer to [REFERENCES.md](REFERENCES.md), which also holds the glossary: industrial edge, PLC, SCADA/MES, OPC UA, ServiceLevel, VRRP, epoch, split brain, islands, version vector, G-counter, last write wins, RTO/RPO.

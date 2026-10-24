@@ -5,7 +5,7 @@
 # Always exits 0, so it can never affect the VRRP state itself.
 if [ -r /run/keepalived-app-role ]; then
   state=$(cat /run/keepalived-app-role)
-  for port in {{ store_nodeport }} {{ plc_role_nodeport }}; do
+  for port in {{ plc_role_nodeport }} {{ store_nodeport }}; do  # PLC first: its role lease needs timely renewals
     curl -s --connect-timeout 0.3 -m 0.5 -X PUT --data "$state" \
       "http://{{ ansible_default_ipv4.address }}:$port/role?source=sync" >/dev/null 2>&1
   done

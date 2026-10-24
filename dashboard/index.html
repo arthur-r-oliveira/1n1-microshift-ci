@@ -29,6 +29,11 @@
         <option value="168" selected>Last 7 days</option>
         <option value="0">All runs</option>
       </select></label>
+      <label>Replication mode <select id="mode-select">
+        <option value="">Both</option>
+        <option value="single-writer">single-writer</option>
+        <option value="islands">islands</option>
+      </select></label>
       <span id="ov-meta" class="muted"></span>
     </section>
 
@@ -45,6 +50,22 @@
       <p class="muted">Results per test across the runs in range. Sorted by failures, then by test ID.</p>
       <div class="table-wrap"><table id="ov-tests"><thead><tr>
         <th>Test</th><th class="num">Runs</th><th class="num">Pass rate</th><th class="num">Failures</th><th class="num">Median</th><th class="num">p95</th><th>Last failure</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <section class="card">
+      <h2>Results per replication mode</h2>
+      <p class="muted">Runs alternate between the two ways the store and the PLC reconcile after a split brain: <b>single-writer</b> (node01's history wins, the other side's writes are discarded and reported) and <b>islands</b> (both sides keep serving their own plant segment; every write is merged on heal). Ignores the mode filter.</p>
+      <div class="table-wrap"><table id="ov-modes"><thead><tr>
+        <th>Mode</th><th class="num">Runs</th><th class="num">Pass rate</th><th>Split brain (T24)</th><th class="num">Reconverged, median</th><th class="num">Writes lost</th><th class="num">Writes discarded</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <section class="card">
+      <h2>Resource usage per layer</h2>
+      <p class="muted">Median across runs of each run's average, sampled every 5 s on each node during the tests. CPU in millicores (1000 = one core), memory as working set.</p>
+      <div class="table-wrap"><table id="ov-res"><thead><tr>
+        <th>Layer</th><th class="num">Node 01 CPU</th><th class="num">Node 01 memory</th><th class="num">Node 02 CPU</th><th class="num">Node 02 memory</th><th class="num">Runs</th>
       </tr></thead><tbody></tbody></table></div>
     </section>
 
@@ -66,7 +87,7 @@
     <section class="card">
       <h2>Run history</h2>
       <div class="table-wrap"><table id="history"><thead><tr>
-        <th>Run</th><th>Started (UTC)</th><th>Result</th><th class="num">Web (s)</th><th class="num">NodePort HTTP (s)</th><th class="num">NodePort TCP (s)</th><th class="num">Failback (s)</th><th class="num">Store lost</th><th>MicroShift</th><th>Commit</th>
+        <th>Run</th><th>Started (UTC)</th><th>Result</th><th>Mode</th><th class="num">Web (s)</th><th class="num">NodePort HTTP (s)</th><th class="num">NodePort TCP (s)</th><th class="num">Failback (s)</th><th class="num">Store lost</th><th>MicroShift</th><th>Commit</th>
       </tr></thead><tbody></tbody></table></div>
     </section>
   </div>
@@ -102,6 +123,34 @@
       <div class="table-wrap"><table id="opcua-table"><thead><tr>
         <th>Scenario</th><th class="num">RTO</th><th class="num">Outage</th><th class="num">Session recovery</th><th class="num">RPO (process)</th><th class="num">Writes lost</th><th class="num">Conflicts</th>
       </tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <section class="card" id="split-card" hidden>
+      <h2>Split brain (T24)</h2>
+      <p class="muted">All traffic between the nodes is dropped on both nodes for 30 s. Segment A's client talks to Node 01 directly, segment B's to Node 02, and a third client uses the VIP. Then the link returns and Node 01 takes the VIP back.</p>
+      <div class="tiles" id="split-tiles"></div>
+    </section>
+
+    <section class="card" id="res-card" hidden>
+      <h2>Resource usage</h2>
+      <p class="muted">Per layer on each node during the tests, sampled every 5 s from cgroups and /proc. The layers stack up to the node's total. Dashed lines mark the disruptions (hover for names). The table below gives the same data as numbers.</p>
+      <div class="chart-controls">
+        <label>Node <select id="res-node"></select></label>
+        <label>Metric <select id="res-metric">
+          <option value="cpu_m">CPU (millicores)</option>
+          <option value="mem_mb">Memory (MB)</option>
+          <option value="io">Disk IO (KB/s, read + write)</option>
+        </select></label>
+      </div>
+      <div id="res-chart" class="chart"></div>
+      <div class="table-wrap"><table id="res-table"><thead><tr>
+        <th>Layer</th><th class="num">CPU avg</th><th class="num">CPU p95</th><th class="num">CPU max</th><th class="num">Memory avg</th><th class="num">Memory max</th><th class="num">Disk read avg</th><th class="num">Disk write avg</th>
+      </tr></thead><tbody></tbody></table></div>
+      <h3>Network and storage</h3>
+      <div class="table-wrap"><table id="res-net"><thead><tr>
+        <th>Interface</th><th class="num">Receive avg</th><th class="num">Receive p95</th><th class="num">Transmit avg</th><th class="num">Transmit p95</th>
+      </tr></thead><tbody></tbody></table></div>
+      <p id="res-disk" class="muted"></p>
     </section>
 
     <section class="card">

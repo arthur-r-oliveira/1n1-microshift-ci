@@ -16,6 +16,18 @@ method. All replication between the two instances happens over OPC-UA:
 
 State and the setpoint journal are persisted on the instance's PVC.
 The role comes from keepalived (notify/sync hooks -> HTTP PUT /role on 8081).
+
+REPLICATION_MODE selects how the two instances reconcile after a split:
+
+* single-writer (default): one journal ordered by seq; on a divergence the
+  higher epoch wins and the other side's tail is discarded (and reported);
+* islands: during a network split each node serves its own plant segment and
+  keeps accepting writes. Entries are numbered per origin (oseq) and tracked
+  with version vectors, so a merge is a union and loses nothing; the counter
+  is a per-node G-counter (sum of increments made on each node); the setpoint
+  is last-write-wins on (ts, origin), and concurrent writes are logged as
+  setpoint conflicts. Both instances run anti-entropy continuously, whatever
+  their role, so they reconverge as soon as they can talk again.
 """
 import asyncio
 import json
@@ -31,6 +43,15 @@ NODE = os.environ.get("NODE_NAME", "unknown")
 PEER = os.environ.get("PEER_OPCUA", "")          # opc.tcp://<peer>:30484/
 DATA = os.environ.get("DATA_DIR", "/data")
 ROLE_PORT = int(os.environ.get("ROLE_PORT", "8081"))
+OPCUA_PORT = int(os.environ.get("OPCUA_PORT", "4840"))
+# ACTIVE is a lease renewed by keepalived's MASTER messages (notify, and the sync
+# hook every 2 s). Without a renewal the PLC steps down by itself: during a
+# MicroShift stop the hooks can no longer reach it, while its OPC-UA sessions
+# can keep running for seconds. 0 disables the lease.
+ROLE_LEASE_S = float(os.environ.get("ROLE_LEASE_S", "3"))
+MODE = os.environ.get("REPLICATION_MODE", "single-writer")
+ISLANDS = MODE == "islands"
+ENDPOINT = os.environ.get("OPCUA_ENDPOINT", "")  # advertised URL (the VIP); binds 0.0.0.0:4840
 NS = "urn:1n1:plc"
 STATE_PATH = os.path.join(DATA, "state.json")
 JOURNAL_PATH = os.path.join(DATA, "journal.jsonl")
@@ -38,10 +59,13 @@ SL = {"ACTIVE": 255, "STANDBY": 100, "CATCHING_UP": 1}
 
 st = {"role": "STANDBY", "epoch": 0, "counter": 0, "setpoint": 0.0, "catching_up": False,
       "last_notify": 0.0, "peer_role": "UNKNOWN", "peer_sl": 0, "peer_last_sync": 0.0,
-      "peer_acked_seq": 0, "conflicts": 0, "discarded": [], "last_catchup_s": None, "last_catchup_ok": None}
+      "peer_acked_seq": 0, "backoff": 50, "lease": 0.0, "conflicts": 0, "discarded": [], "last_catchup_s": None, "last_catchup_ok": None}
 OVERLAP = 50  # recent entries re-sent on push/catch-up so a divergence behind the acked seq is found
 journal = []          # journal[i]["seq"] == i + 1
 journal_ids = set()
+counts = {}           # islands: G-counter, node -> increments made on that node
+by_origin = {}        # islands: origin -> entries, by_origin[o][i]["oseq"] == i + 1
+isl = {"peer_vv": {}, "sp": None, "sp_conflicts": [], "sp_conflict_count": 0}
 nodes = {}            # name -> asyncua Node
 peer = {"client": None}
 
@@ -58,6 +82,20 @@ def load():
         with open(STATE_PATH) as f:
             s = json.load(f)
         st.update(counter=s.get("counter", 0), setpoint=s.get("setpoint", 0.0), epoch=s.get("epoch", 0))
+        counts.update(s.get("counts", {}))
+        isl["sp_conflict_count"] = s.get("setpoint_conflicts", 0)
+    if ISLANDS:
+        if os.path.exists(JOURNAL_PATH):
+            with open(JOURNAL_PATH) as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        break
+                    if "oseq" in e:
+                        i_add(e, persist=False)
+        st["counter"] = sum(counts.values())
+        return
     if os.path.exists(JOURNAL_PATH):
         with open(JOURNAL_PATH) as f:
             for line in f:
@@ -65,8 +103,10 @@ def load():
                     e = json.loads(line)
                 except ValueError:
                     break
+                if "seq" not in e:
+                    continue  # an islands-mode entry left on the PVC by a mode switch
                 if e["seq"] != len(journal) + 1:
-                    break
+                    break  # torn tail
                 journal.append(e)
                 journal_ids.add(e["id"])
 
@@ -74,7 +114,8 @@ def load():
 def save_state():
     tmp = STATE_PATH + ".tmp"
     with open(tmp, "w") as f:
-        json.dump({"counter": st["counter"], "setpoint": st["setpoint"], "epoch": st["epoch"]}, f)
+        json.dump({"counter": st["counter"], "setpoint": st["setpoint"], "epoch": st["epoch"], "counts": counts,
+                   "setpoint_conflicts": isl["sp_conflict_count"]}, f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, STATE_PATH)
@@ -106,16 +147,19 @@ def truncate(seq):
     log(f"journal diverged at seq {seq}: discarded {len(dropped)} entries from epoch {dropped[0]['epoch']}")
 
 
-def apply_entries(entries):
+def apply_entries(entries, from_active=False):
     """Apply replicated entries. On a divergence the entry from the higher epoch
-    wins: the loser's tail is discarded (and reported), so journals converge."""
+    wins: the loser's tail is discarded (and reported), so journals converge.
+    A standby always defers to the current ACTIVE (from_active): after a split
+    the side that kept the VIP may hold the lower epoch, and only it pushes."""
+    defer = from_active and st["role"] != "ACTIVE"
     for e in sorted(entries, key=lambda x: x["seq"]):
         if e["seq"] <= len(journal):
             mine = journal[e["seq"] - 1]
             if mine["id"] == e["id"]:
                 continue
             st["conflicts"] += 1
-            if e["epoch"] > mine["epoch"]:
+            if defer or e["epoch"] > mine["epoch"]:
                 truncate(e["seq"])
             else:
                 continue  # ours wins; the peer truncates when it gets our entries
@@ -125,7 +169,7 @@ def apply_entries(entries):
             # Same value already accepted at another position (client retry
             # across the switch): keep one copy, the later epoch's position wins.
             old = next(j for j in journal if j["id"] == e["id"])
-            if e["epoch"] > old["epoch"]:
+            if defer or e["epoch"] > old["epoch"]:
                 truncate(old["seq"])
                 if e["seq"] != len(journal) + 1:
                     return False
@@ -134,6 +178,88 @@ def apply_entries(entries):
         append_entry(e)
         st["setpoint"] = e["value"]
     return True
+
+
+# ---------------------------------------------------------- islands mode
+
+def vv():
+    """Version vector: how many entries we hold from each origin."""
+    return {o: len(es) for o, es in by_origin.items()}
+
+
+def lww_newer(a, b):
+    return (a["ts"], a["origin"]) > (b["ts"], b["origin"])
+
+
+def i_setpoint(e, record):
+    """Last-write-wins register. Two writes are concurrent (a conflict) when
+    neither writer had seen the other's entry, e.g. one per island."""
+    cur = isl["sp"]
+    if cur is not None and cur["origin"] != e["origin"]:
+        e_saw_cur = e["vv"].get(cur["origin"], 0) >= cur["oseq"]
+        cur_saw_e = cur["vv"].get(e["origin"], 0) >= e["oseq"]
+        if record and not e_saw_cur and not cur_saw_e:
+            win, lose = (e, cur) if lww_newer(e, cur) else (cur, e)
+            isl["sp_conflict_count"] += 1
+            isl["sp_conflicts"] = (isl["sp_conflicts"] + [{
+                "winner": {k: win[k] for k in ("origin", "id", "ts")},
+                "loser": {k: lose[k] for k in ("origin", "id", "ts")}, "at": round(time.time(), 3)}])[-100:]
+    if cur is None or lww_newer(e, cur):
+        isl["sp"] = e
+        st["setpoint"] = e["value"]
+
+
+def i_add(e, persist=True):
+    """Add one entry if it is the next from its origin. Returns True if added."""
+    es = by_origin.setdefault(e["origin"], [])
+    if e["oseq"] != len(es) + 1:
+        return False  # duplicate (already held) or gap (resent later)
+    if persist:
+        with open(JOURNAL_PATH, "a") as f:
+            f.write(json.dumps(e, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    es.append(e)
+    journal.append(e)
+    journal_ids.add(e["id"])
+    i_setpoint(e, record=persist)
+    return True
+
+
+def i_missing(their_vv, limit=500):
+    """Entries the holder of `their_vv` lacks (contiguous per origin)."""
+    out = []
+    for o, es in sorted(by_origin.items()):
+        out += es[their_vv.get(o, 0):]
+    return out[:limit]
+
+
+def i_merge(body):
+    """Union of entries plus per-node maximum of the G-counter."""
+    added = sum(i_add(e) for e in sorted(body.get("entries", []), key=lambda x: (x["origin"], x["oseq"])))
+    for o, n in body.get("counts", {}).items():
+        if n > counts.get(o, 0):
+            counts[o] = n
+    st["counter"] = sum(counts.values())
+    return added
+
+
+async def exchange(timeout):
+    """One anti-entropy round with the peer, both directions in one call."""
+    payload = {"mode": MODE, "status": status(), "vv": vv(), "counts": counts,
+               "entries": i_missing(isl["peer_vv"])}
+    try:
+        reply = json.loads(await peer_call("Replicate", json.dumps(payload), timeout))
+    except Exception:
+        st["peer_role"], st["peer_sl"] = "UNREACHABLE", 0
+        return None
+    i_merge(reply)
+    isl["peer_vv"] = reply.get("vv", {})
+    st["peer_role"], st["peer_sl"] = reply["role"], reply["sl"]
+    st["peer_last_sync"] = time.time()
+    st["epoch"] = max(st["epoch"], reply.get("epoch", 0))
+    save_state()
+    return reply
 
 
 # ------------------------------------------------------------ OPC-UA nodes
@@ -151,15 +277,24 @@ async def publish():
     await nodes["PeerServiceLevel"].write_value(ua.Variant(st["peer_sl"], ua.VariantType.Byte))
     await nodes["PeerLastSync"].write_value(ua.Variant(st["peer_last_sync"], ua.VariantType.Double))
     await nodes["Conflicts"].write_value(ua.Variant(st["conflicts"], ua.VariantType.Int64))
+    await nodes["SetpointConflicts"].write_value(ua.Variant(isl["sp_conflict_count"], ua.VariantType.Int64))
 
 
 def status():
     role = "CATCHING_UP" if st["catching_up"] else st["role"]
-    return {"node": NODE, "role": role, "sl": SL[role], "epoch": st["epoch"], "counter": st["counter"],
-            "setpoint": st["setpoint"], "last_seq": len(journal), "conflicts": st["conflicts"],
-            "peer_acked_seq": st["peer_acked_seq"], "discarded": len(st["discarded"]),
-            "discarded_ids": [d["id"] for d in st["discarded"][-50:]], "last_catchup_s": st["last_catchup_s"],
-            "last_catchup_ok": st["last_catchup_ok"]}
+    out = {"node": NODE, "mode": MODE, "role": role, "sl": SL[role], "epoch": st["epoch"],
+           "counter": st["counter"], "setpoint": st["setpoint"], "last_seq": len(journal),
+           "conflicts": st["conflicts"], "peer_acked_seq": st["peer_acked_seq"], "discarded": len(st["discarded"]),
+           "discarded_ids": [d["id"] for d in st["discarded"][-50:]], "last_catchup_s": st["last_catchup_s"],
+           "last_catchup_ok": st["last_catchup_ok"], "peer_role": st["peer_role"],
+           "peer_last_sync": st["peer_last_sync"]}
+    if ISLANDS:
+        pv = isl["peer_vv"]
+        out.update(counts=dict(counts), vv=vv(), setpoint_conflicts=isl["sp_conflict_count"],
+                   setpoint_conflict_log=isl["sp_conflicts"][-20:],
+                   peer_acked_seq=sum(min(pv.get(o, 0), n) for o, n in vv().items()),
+                   setpoint_origin=isl["sp"]["origin"] if isl["sp"] else None)
+    return out
 
 
 # -------------------------------------------------------- peer (OPC-UA)
@@ -203,8 +338,13 @@ async def peer_call(method, arg, timeout):
 
 
 async def push(entries, timeout):
-    """Replicate state (+ journal entries) to the peer over OPC-UA."""
-    payload = {"status": status(), "entries": entries}
+    """Replicate state (+ journal entries) to the peer over OPC-UA. `prev` names
+    the entry just before the batch; if the peer holds a different one there,
+    the histories diverged further back and the sender backs off (doubling)
+    until it finds the common prefix."""
+    first = entries[0]["seq"] if entries else len(journal) + 1
+    prev = {"seq": first - 1, "id": journal[first - 2]["id"] if first >= 2 else None}
+    payload = {"status": status(), "entries": entries, "prev": prev}
     try:
         reply = json.loads(await peer_call("Replicate", json.dumps(payload), timeout))
     except Exception:
@@ -212,14 +352,26 @@ async def push(entries, timeout):
         return False
     st["peer_role"], st["peer_sl"] = reply["role"], reply["sl"]
     st["peer_last_sync"] = time.time()
+    if reply.get("diverged"):
+        st["peer_acked_seq"] = max(0, prev["seq"] - st["backoff"])
+        st["backoff"] = min(st["backoff"] * 2, len(journal) + 1)
+        return False
+    st["backoff"] = OVERLAP
     st["peer_acked_seq"] = min(reply["last_seq"], len(journal))
     return reply.get("ok", False) and st["peer_acked_seq"] >= (entries[-1]["seq"] if entries else 0)
 
 
 async def replicator():
-    """Active: push state every 100 ms plus any journal tail the peer lacks."""
+    """Active: push state every 100 ms plus any journal tail the peer lacks.
+    Islands: anti-entropy in any role (100 ms when active, 1 s otherwise)."""
+    t = 0
     while True:
         await asyncio.sleep(0.1)
+        t += 1
+        if ISLANDS:
+            if not st["catching_up"] and (st["role"] == "ACTIVE" or t % 10 == 0):
+                await exchange(0.5)
+            continue
         if st["role"] == "ACTIVE" and not st["catching_up"]:
             start = max(0, st["peer_acked_seq"] - OVERLAP)
             await push(journal[start:st["peer_acked_seq"] + 200], 0.5)
@@ -227,8 +379,16 @@ async def replicator():
 
 async def catch_up():
     t0, ok = time.time(), False
-    try:
+    if ISLANDS:
         for _ in range(50):
+            reply = await exchange(1.0)
+            if reply is None:
+                break
+            if len(reply.get("entries", [])) < 500 and not i_missing(isl["peer_vv"]):
+                ok = True
+                break
+    try:
+        for _ in range(50 if not ISLANDS else 0):
             since = max(0, len(journal) - OVERLAP)  # overlap: find a diverged tail too
             body = json.loads(await peer_call("GetJournal", ua.Variant(since, ua.VariantType.Int64), 1.0))
             st["peer_role"], st["peer_sl"] = body["status"]["role"], body["status"]["sl"]
@@ -269,6 +429,15 @@ async def set_role(role, source):
 async def m_write_setpoint(parent, value):
     if st["role"] != "ACTIVE" or st["catching_up"]:
         raise BadInvalidState()  # not the active server
+    if ISLANDS:
+        sid = f"{float(value):.3f}"
+        if sid not in journal_ids:  # a retried write of the same value is idempotent
+            i_add({"origin": NODE, "oseq": len(by_origin.get(NODE, [])) + 1, "id": sid, "value": float(value),
+                   "ts": round(time.time(), 3), "epoch": st["epoch"], "vv": vv()})
+            save_state()
+            await exchange(0.3)  # synchronous replication when the peer is reachable
+            await publish()
+        return ua.Variant(len(journal), ua.VariantType.Int64)
     e = {"seq": len(journal) + 1, "id": f"{float(value):.3f}", "value": float(value), "epoch": st["epoch"],
          "origin": NODE, "ts": round(time.time(), 3)}
     if e["id"] in journal_ids:  # retried write of the same value: idempotent
@@ -284,8 +453,25 @@ async def m_write_setpoint(parent, value):
 @uamethod
 async def m_replicate(parent, payload):
     body = json.loads(payload)
-    ok = apply_entries(body.get("entries", []))
+    if ISLANDS:
+        i_merge(body)
+        s = body.get("status", {})
+        st["peer_role"], st["peer_sl"], st["peer_last_sync"] = s.get("role", "?"), s.get("sl", 0), time.time()
+        st["epoch"] = max(st["epoch"], s.get("epoch", 0))
+        isl["peer_vv"] = body.get("vv", {})
+        save_state()
+        await publish()
+        return json.dumps({"ok": True, **status(), "vv": vv(), "counts": counts,
+                           "entries": i_missing(body.get("vv", {}))})
     s = body.get("status", {})
+    from_active = s.get("role") == "ACTIVE"
+    prev = body.get("prev") or {}
+    if 0 < prev.get("seq", 0) <= len(journal) and journal[prev["seq"] - 1]["id"] != prev["id"]:
+        st["peer_role"], st["peer_sl"], st["peer_last_sync"] = s.get("role", "?"), s.get("sl", 0), time.time()
+        return json.dumps({"ok": False, "diverged": True, **status()})
+    ok = apply_entries(body.get("entries", []), from_active=from_active)
+    if ok and from_active and st["role"] != "ACTIVE" and len(journal) > s.get("last_seq", len(journal)):
+        truncate(s["last_seq"] + 1)  # a tail the active never had (written here during a split)
     st["peer_role"], st["peer_sl"], st["peer_last_sync"] = s.get("role", "?"), s.get("sl", 0), time.time()
     if st["role"] != "ACTIVE" and "counter" in s:
         st["counter"] = s["counter"]  # hot standby mirrors the process value
@@ -298,7 +484,8 @@ async def m_replicate(parent, payload):
 
 @uamethod
 async def m_get_journal(parent, since):
-    return json.dumps({"status": status(), "entries": journal[int(since):int(since) + 500]})
+    j = sorted(journal, key=lambda e: (e["ts"], e["origin"], e["oseq"])) if ISLANDS else journal
+    return json.dumps({"status": status(), "entries": j[int(since):int(since) + 500]})
 
 
 # ------------------------------------------------------- role endpoint
@@ -313,6 +500,8 @@ async def role_http(reader, writer):
         method, path = line.split(" ")[:2]
         if method == "PUT" and path.startswith("/role"):
             source = "sync" if "source=sync" in path else "notify"
+            if body == "MASTER":
+                st["lease"] = time.time() + ROLE_LEASE_S
             if not (source == "sync" and time.time() - st["last_notify"] < 3):
                 if source == "notify":
                     st["last_notify"] = time.time()
@@ -339,8 +528,14 @@ async def process():
     while True:
         await asyncio.sleep(0.1)
         t += 1
+        if ROLE_LEASE_S and st["role"] == "ACTIVE" and time.time() > st["lease"]:
+            await set_role("STANDBY", "lease expired: no MASTER from keepalived")
         if st["role"] == "ACTIVE" and not st["catching_up"]:
-            st["counter"] += 1
+            if ISLANDS:
+                counts[NODE] = counts.get(NODE, 0) + 1
+                st["counter"] = sum(counts.values())
+            else:
+                st["counter"] += 1
             if t % 10 == 0:
                 save_state()
         await nodes["Temperature"].write_value(ua.Variant(60 + 5 * math.sin(time.time() / 10), ua.VariantType.Double))
@@ -352,7 +547,9 @@ async def main():
     load()
     srv = Server()
     await srv.init()
-    srv.set_endpoint("opc.tcp://0.0.0.0:4840/")
+    # Advertise the VIP (clients connect there) while listening on all addresses.
+    srv.set_endpoint(ENDPOINT or f"opc.tcp://0.0.0.0:{OPCUA_PORT}/")
+    srv.socket_address = ("0.0.0.0", OPCUA_PORT)
     srv.set_server_name(f"1n1 simulated PLC ({NODE})")
     ns = await srv.register_namespace(NS)
     nodes["ns"] = ns
@@ -364,6 +561,7 @@ async def main():
         ("Setpoint", line, 0.0, ua.VariantType.Double), ("Sequence", line, 0, ua.VariantType.Int64),
         ("Node", srvobj, NODE, ua.VariantType.String), ("Role", srvobj, "STANDBY", ua.VariantType.String),
         ("Epoch", srvobj, 0, ua.VariantType.Int64), ("Conflicts", srvobj, 0, ua.VariantType.Int64),
+        ("SetpointConflicts", srvobj, 0, ua.VariantType.Int64),
         ("PeerRole", srvobj, "UNKNOWN", ua.VariantType.String), ("PeerServiceLevel", srvobj, 0, ua.VariantType.Byte),
         ("PeerLastSync", srvobj, 0.0, ua.VariantType.Double)]:
         nodes[name] = await parent.add_variable(ua.NodeId(f"PLC.{name}", ns), ua.QualifiedName(name, ns),
@@ -385,7 +583,7 @@ async def main():
         await plc.add_method(ua.NodeId(f"PLC.{name}", ns), ua.QualifiedName(name, ns), fn, ins, outs)
     await publish()
     await asyncio.start_server(role_http, "0.0.0.0", ROLE_PORT)
-    log(f"start: counter {st['counter']}, journal {len(journal)}, epoch {st['epoch']}, peer {PEER or '-'}")
+    log(f"start ({MODE}): counter {st['counter']}, journal {len(journal)}, epoch {st['epoch']}, peer {PEER or '-'}")
     async with srv:
         await asyncio.gather(process(), replicator())
 

@@ -7,13 +7,27 @@ const SERIES = [
 ];
 // Timeline rows: the probe targets plus the stateful store's writes.
 const TIMELINE_ROWS = [...SERIES, { key: "store-write", label: "Store writes :30500" },
-  { key: "opcua-data", label: "OPC-UA data :30484" }];
+  { key: "opcua-data", label: "OPC-UA data :30484" },
+  { key: "opcua-segment-a", label: "OPC-UA segment A (Node 01)" },
+  { key: "opcua-segment-b", label: "OPC-UA segment B (Node 02)" }];
+// Resource layers, stacked bottom to top; together they make up the node total.
+const LAYERS = [
+  { key: "os", label: "OS (kernel, systemd, other services)", color: "--layer-1", parts: ["os"] },
+  { key: "keepalived", label: "keepalived", color: "--layer-2", parts: ["keepalived"] },
+  { key: "microshift", label: "MicroShift (with etcd)", color: "--layer-3", parts: ["microshift"] },
+  { key: "runtime", label: "CRI-O and Open vSwitch", color: "--layer-4", parts: ["crio", "ovs"] },
+  { key: "platform", label: "Platform pods", color: "--layer-5", parts: ["platform-pods"] },
+  { key: "apps", label: "Test workloads", color: "--layer-6", prefix: "app:" },
+];
+const RES_UNIT = { cpu_m: "m", mem_mb: "MB", io: "KB/s" };
 const EVENTS = {
   "opcua-failover": "OPC-UA: planned failover",
   "opcua-failback": "OPC-UA: planned failback",
   "opcua-nodeloss": "OPC-UA: node loss (crash-like)",
   "store-failover": "Stateful: failover while writing",
   "store-failback": "Stateful: failback (catch-up)",
+  "opcua-appfail": "OPC-UA: PLC pod killed on Node 01",
+  "split-brain": "Split brain: all traffic between the nodes dropped",
   failover: "Failover: stop MicroShift on Node 01",
   failback: "Failback: start MicroShift on Node 01",
   maintenance: "Both nodes restarted at once",
@@ -114,6 +128,8 @@ function renderRunMeta() {
   m.replaceChildren();
   if (!RUN) return;
   m.append(document.createTextNode(`${RUN.started.replace("T", " ").replace("+00:00", "")} UTC · ${RUN.event} · commit ${shortSha(RUN.sha)} · `));
+  m.append(el("span", { class: "mode-tag", title: "replication mode" }, RUN.replication_mode || "single-writer"));
+  m.append(document.createTextNode(" · "));
   if (RUN.run_url) m.append(el("a", { href: RUN.run_url }, "workflow run & artifacts"));
 }
 
@@ -198,6 +214,174 @@ function renderOpcua() {
     tr.append(el("td", { class: "num" }, m.conflicts === undefined ? "—" : String(m.conflicts)));
     body.append(tr);
   }
+}
+
+function renderSplit() {
+  const card = $("#split-card");
+  const box = $("#split-tiles");
+  box.replaceChildren();
+  const m = RUN?.splitbrain;
+  card.hidden = !m || !Object.keys(m).length;
+  if (card.hidden) return;
+  const t24 = RUN.tests.find((t) => t.id === "T24");
+  const sec = (v) => (v === null || v === undefined ? null : Number(v).toFixed(2));
+  const islands = m.mode === "islands";
+  box.append(
+    statTile("Mode", m.mode, "", t24 ? `T24 ${STATUS_LABEL[t24.status]}` : "", t24?.status),
+    statTile("Both islands served", m.both_active_plc ? "yes" : "no", "",
+      `segment A ${m.segment_a_writes} · segment B ${m.segment_b_writes} writes during the split`,
+      m.both_active_plc ? "pass" : "fail"),
+    statTile("Segment B served after", sec(m.segment_b_serving_after_s), "s", "Node 02 promoted itself (VRRP)"),
+    statTile("Writes lost after heal", (m.plc_writes_lost ?? 0) + (m.store_lost ?? 0), "",
+      `PLC ${m.plc_writes_lost} · store ${m.store_lost}`, islands ? ((m.plc_writes_lost || m.store_lost) ? "fail" : "pass") : null),
+    statTile("Writes discarded", (m.plc_discarded ?? 0) + (m.store_discarded ?? 0), "",
+      islands ? "islands merge instead of discarding" : "reported by the losing side"),
+    statTile("Setpoint conflicts", m.setpoint_conflicts ?? (islands ? 0 : null), "", islands ? "last write wins, logged" : "n/a in single-writer"),
+    statTile("Single ACTIVE after heal", sec(m.single_active_after_s), "s", "Node 01 preempts"),
+    statTile("Reconverged after heal", sec(m.reconverged_after_s), "s",
+      `PLC identical ${m.plc_identical} · store identical ${m.store_identical}`),
+  );
+}
+
+// Sum of a display layer at sample i (a layer may group several raw layers).
+function layerAt(layers, L, metric, i) {
+  const keys = L.prefix ? Object.keys(layers).filter((k) => k.startsWith(L.prefix)) : L.parts;
+  let sum = 0;
+  for (const k of keys) {
+    const d = layers[k];
+    if (!d) continue;
+    sum += metric === "io" ? (d.io_r?.[i] ?? 0) + (d.io_w?.[i] ?? 0) : (d[metric]?.[i] ?? 0);
+  }
+  return sum;
+}
+
+function renderResources() {
+  const card = $("#res-card");
+  const res = RUN?.resources?.nodes || {};
+  const nodes = Object.keys(res).sort();
+  card.hidden = !nodes.length;
+  if (card.hidden) return;
+  const nsel = $("#res-node");
+  const prev = nsel.value;
+  nsel.replaceChildren(...nodes.map((n) => el("option", { value: n }, n)));
+  nsel.value = nodes.includes(prev) ? prev : nodes[0];
+  const d = res[nsel.value];
+  renderResChart(d, $("#res-metric").value);
+  renderResTable(d);
+}
+
+function renderResChart(d, metric) {
+  const box = $("#res-chart");
+  box.replaceChildren();
+  const t = d.series?.t || [];
+  if (t.length < 2) {
+    box.append(el("div", { class: "empty" }, "Not enough samples."));
+    return;
+  }
+  const legend = el("div", { class: "legend" });
+  for (const L of LAYERS) {
+    const item = el("span");
+    item.append(el("span", { class: "sw", style: `background:var(${L.color})` }), document.createTextNode(L.label));
+    legend.append(item);
+  }
+  box.append(legend);
+  const W = Math.max(box.clientWidth, 480);
+  const H = 260;
+  const M = { t: 12, r: 16, b: 34, l: 56 };
+  const iw = W - M.l - M.r;
+  const ih = H - M.t - M.b;
+  const stack = t.map((_, i) => {
+    let acc = 0;
+    return LAYERS.map((L) => { const lo = acc; acc += layerAt(d.series.layers, L, metric, i); return [lo, acc]; });
+  });
+  const top = Math.max(...stack.map((s) => s[s.length - 1][1]), 1);
+  const capacity = metric === "cpu_m" ? (d.ncpu || 0) * 1000 : metric === "mem_mb" ? d.mem_total_mb : null;
+  const yMax = niceMax(top * 1.1);
+  const x = (v) => M.l + ((v - t[0]) / (t[t.length - 1] - t[0])) * iw;
+  const y = (v) => M.t + ih - (v / yMax) * ih;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img",
+    "aria-label": `${$("#res-metric").selectedOptions[0].text} per layer over the run` });
+  for (let i = 0; i <= 4; i++) {
+    const v = (yMax / 4) * i;
+    svg.append(el("line", { class: i === 0 ? "baseline" : "grid", x1: M.l, x2: M.l + iw, y1: y(v), y2: y(v) }));
+    svg.append(el("text", { x: M.l - 8, y: y(v) + 4, "text-anchor": "end" }, `${Math.round(v)}${RES_UNIT[metric] === "m" ? "m" : ""}`));
+  }
+  const span = t[t.length - 1] - t[0];
+  const stepMin = Math.max(1, Math.ceil(span / 60 / 8));
+  for (let m = Math.ceil(t[0] / 60); m * 60 <= t[t.length - 1]; m += stepMin) {
+    svg.append(el("text", { x: x(m * 60), y: H - 12, "text-anchor": "middle", class: "axis-label" }, `${m} min`));
+  }
+  LAYERS.forEach((L, k) => {
+    const upper = t.map((v, i) => `${x(v)},${y(stack[i][k][1])}`);
+    const lower = t.map((v, i) => `${x(v)},${y(stack[i][k][0])}`).reverse();
+    svg.append(el("path", { d: `M${upper.join("L")}L${lower.join("L")}Z`, fill: `var(${L.color})` }));
+    svg.append(el("polyline", { class: "area-top", points: upper.join(" ") }));
+  });
+  const events = (RUN.resources.events || []).filter((e) => e.t >= t[0] && e.t <= t[t.length - 1]);
+  for (const e of events) svg.append(el("line", { class: "event-mark", x1: x(e.t), x2: x(e.t), y1: M.t, y2: M.t + ih }));
+  const cross = el("line", { class: "crosshair", y1: M.t, y2: M.t + ih, visibility: "hidden" });
+  svg.append(cross);
+  const hit = el("rect", { x: M.l, y: M.t, width: iw, height: ih, fill: "transparent", tabindex: 0 });
+  hit.addEventListener("pointermove", (evt) => {
+    const rect = svg.getBoundingClientRect();
+    const tv = t[0] + (((evt.clientX - rect.left) / rect.width) * W - M.l) / iw * span;
+    let i = 0;
+    while (i < t.length - 1 && t[i + 1] <= tv) i++;
+    if (i < t.length - 1 && tv - t[i] > t[i + 1] - tv) i++;
+    cross.setAttribute("x1", x(t[i]));
+    cross.setAttribute("x2", x(t[i]));
+    cross.setAttribute("visibility", "visible");
+    const near = events.filter((e) => Math.abs(e.t - t[i]) <= 15).map((e) => EVENTS[e.name] || e.name);
+    const unit = RES_UNIT[metric];
+    const total = stack[i][stack[i].length - 1][1];
+    const rows = [...LAYERS].reverse().map((L) => ({ color: `var(${L.color})`,
+      value: `${Math.round(layerAt(d.series.layers, L, metric, i))} ${unit}`, label: L.label }));
+    rows.push({ value: `${Math.round(total)} ${unit}`, label: capacity ? `node total (of ${capacity} ${unit})` : "node total" });
+    showTip(evt, `${(t[i] / 60).toFixed(1)} min into the run${near.length ? ` · ${near.join(", ")}` : ""}`, rows);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+  svg.append(hit);
+  box.append(svg);
+}
+
+function niceMax(v) {
+  const p = 10 ** Math.floor(Math.log10(v));
+  for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p;
+  return 10 * p;
+}
+
+function renderResTable(d) {
+  const body = $("#res-table tbody");
+  body.replaceChildren();
+  const s = d.summary || {};
+  const order = ["os", "keepalived", "microshift", "crio", "ovs", "platform-pods",
+    ...Object.keys(s).filter((k) => k.startsWith("app:")).sort(), "node"];
+  const n = (v, dp = 0) => (v === null || v === undefined ? "—" : Number(v).toFixed(dp));
+  for (const k of order.filter((x) => s[x])) {
+    const m = s[k];
+    const L = LAYERS.find((x) => (x.prefix ? k.startsWith(x.prefix) : x.parts.includes(k)));
+    const tr = el("tr", k === "node" ? { class: "total" } : {});
+    const name = el("td");
+    if (L) name.append(el("span", { class: "key", style: `background:var(${L.color})` }));
+    name.append(document.createTextNode(k === "node" ? `Node total (${d.ncpu} CPUs, ${d.mem_total_mb} MB)` : k.replace("app:", "app: ")));
+    tr.append(name);
+    tr.append(el("td", { class: "num" }, `${n(m.cpu_m?.avg)} m`), el("td", { class: "num" }, `${n(m.cpu_m?.p95)} m`),
+      el("td", { class: "num" }, `${n(m.cpu_m?.max)} m`), el("td", { class: "num" }, `${n(m.mem_mb?.avg)} MB`),
+      el("td", { class: "num" }, `${n(m.mem_mb?.max)} MB`), el("td", { class: "num" }, `${n(m.io_r?.avg, 1)} KB/s`),
+      el("td", { class: "num" }, `${n(m.io_w?.avg, 1)} KB/s`));
+    body.append(tr);
+  }
+  const net = $("#res-net tbody");
+  net.replaceChildren();
+  for (const [nic, v] of Object.entries(d.net || {})) {
+    const tr = el("tr");
+    tr.append(el("td", {}, nic));
+    for (const q of [v.rx?.avg, v.rx?.p95, v.tx?.avg, v.tx?.p95]) tr.append(el("td", { class: "num" }, `${n(q, 1)} KB/s`));
+    net.append(tr);
+  }
+  const fs = Object.entries(d.fs || {}).map(([mnt, [used, size]]) => `${mnt} ${used} of ${size} GB used`);
+  const vg = d.vg_end ? `volume group ${d.vg_end.name}: ${n(d.vg_start?.free_gb, 1)} GB free at the start, ${n(d.vg_end.free_gb, 1)} GB at the end, of ${n(d.vg_end.size_gb, 1)} GB` : "";
+  $("#res-disk").textContent = [...fs, vg].filter(Boolean).join(" · ");
 }
 
 function renderClaims() {
@@ -458,6 +642,9 @@ function renderHistory() {
     const st = el("td");
     st.append(badge(r.verdict));
     tr.append(st);
+    const mode = el("td");
+    mode.append(el("span", { class: "mode-tag" }, r.replication_mode || "single-writer"));
+    tr.append(mode);
     for (const s of SERIES) tr.append(el("td", { class: "num" }, fmt(r.downtime_s?.[s.key], "")));
     tr.append(el("td", { class: "num" }, fmt(r.failback_s, "")));
     tr.append(el("td", { class: "num" }, r.store_lost === undefined || r.store_lost === null ? "—" : String(r.store_lost)));
@@ -470,11 +657,18 @@ function renderHistory() {
 // ------------------------------------------------------------- overview
 
 let RANGE_H = 168;  // hours; 0 = all runs
+let MODE = "";  // replication mode filter; "" = both
 
-function inRange() {
+const runMode = (r) => r.replication_mode || "single-writer";
+
+function inTime() {
   if (!RANGE_H) return INDEX.runs;
   const cut = Date.now() - RANGE_H * 3600e3;
   return INDEX.runs.filter((r) => Date.parse(r.started) >= cut);
+}
+
+function inRange() {
+  return inTime().filter((r) => !MODE || runMode(r) === MODE);
 }
 
 function quantile(values, q) {
@@ -634,9 +828,73 @@ function renderDowntimeTable() {
   }
 }
 
+function renderModeTable() {
+  const body = $("#ov-modes tbody");
+  body.replaceChildren();
+  for (const mode of ["single-writer", "islands"]) {
+    const runs = inTime().filter((r) => runMode(r) === mode);
+    const pass = runs.filter((r) => r.verdict === "pass").length;
+    const t24 = {};
+    runs.forEach((r) => { const s = r.tests?.T24?.s; if (s) t24[s] = (t24[s] || 0) + 1; });
+    const sb = runs.map((r) => r.splitbrain || {});
+    const sum = (f) => sb.reduce((n, m) => n + (f(m) || 0), 0);
+    const tr = el("tr");
+    tr.append(el("td", {}, mode), el("td", { class: "num" }, String(runs.length)));
+    const rate = el("td", { class: "num" });
+    if (runs.length) rate.append(badge(pass === runs.length ? "pass" : "fail"), document.createTextNode(` ${pct(pass, runs.length)}`));
+    else rate.append(document.createTextNode("—"));
+    tr.append(rate);
+    const t = el("td");
+    for (const [s, n] of Object.entries(t24)) { t.append(badge(s), document.createTextNode(` ${n}  `)); }
+    if (!Object.keys(t24).length) t.append(document.createTextNode("—"));
+    tr.append(t);
+    tr.append(el("td", { class: "num" }, fmt(quantile(sb.map((m) => m.reconverged_after_s), 0.5))));
+    tr.append(el("td", { class: "num" }, runs.length ? String(sum((m) => (m.plc_writes_lost || 0) + (m.store_lost || 0))) : "—"));
+    tr.append(el("td", { class: "num" }, runs.length ? String(sum((m) => (m.plc_discarded || 0) + (m.store_discarded || 0))) : "—"));
+    body.append(tr);
+  }
+}
+
+function renderResOverview() {
+  const body = $("#ov-res tbody");
+  body.replaceChildren();
+  const runs = inRange().filter((r) => r.resources && Object.keys(r.resources).length);
+  if (!runs.length) {
+    const tr = el("tr");
+    tr.append(el("td", { colspan: 6, class: "empty" }, "No resource samples in this range (recorded from the next run on)."));
+    body.append(tr);
+    return;
+  }
+  const rows = [...LAYERS, { key: "node", label: "Node total", parts: ["node"] }];
+  for (const L of rows) {
+    const tr = el("tr", L.key === "node" ? { class: "total" } : {});
+    const name = el("td");
+    if (L.color) name.append(el("span", { class: "key", style: `background:var(${L.color})` }));
+    name.append(document.createTextNode(L.label));
+    tr.append(name);
+    for (const node of ["node01", "node02"]) {
+      const per = (f) => runs.map((r) => {
+        const lay = r.resources[node];
+        if (!lay) return null;
+        const keys = L.prefix ? Object.keys(lay).filter((k) => k.startsWith(L.prefix)) : L.parts;
+        const vals = keys.map((k) => lay[k]?.[f]).filter((v) => typeof v === "number");
+        return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+      });
+      const cpu = quantile(per("cpu"), 0.5);
+      const mem = quantile(per("mem"), 0.5);
+      tr.append(el("td", { class: "num" }, cpu === null ? "—" : `${Math.round(cpu)} m`));
+      tr.append(el("td", { class: "num" }, mem === null ? "—" : `${Math.round(mem)} MB`));
+    }
+    tr.append(el("td", { class: "num" }, String(runs.length)));
+    body.append(tr);
+  }
+}
+
 function renderOverview() {
   renderOvTiles();
   renderStrip();
+  renderModeTable();
+  renderResOverview();
   renderTestTable();
   renderDowntimeTable();
   renderTrend();
@@ -656,7 +914,7 @@ function showView(view) {
     $(`#view-${v}`).hidden = v !== view;
     $(`#tab-${v}`).setAttribute("aria-selected", String(v === view));
   }
-  if (view === "details") renderTimeline();  // needs a visible box to size the chart
+  if (view === "details") { renderTimeline(); renderResources(); }  // needs a visible box to size the chart
   else renderTrend();
 }
 
@@ -678,6 +936,8 @@ function renderDetails() {
   renderTiles();
   renderStore();
   renderOpcua();
+  renderSplit();
+  renderResources();
   renderClaims();
   renderTimeline();
   renderHistory();
@@ -705,9 +965,12 @@ async function init() {
     showView("details");
   });
   $("#range-select").addEventListener("change", (e) => { RANGE_H = Number(e.target.value); renderOverview(); });
+  $("#mode-select").addEventListener("change", (e) => { MODE = e.target.value; renderOverview(); });
+  $("#res-node").addEventListener("change", renderResources);
+  $("#res-metric").addEventListener("change", renderResources);
   $("#event-select").addEventListener("change", renderTimeline);
   $("#run-select").addEventListener("change", (e) => openRun(e.target.value));
-  window.addEventListener("resize", () => { renderTrend(); renderTimeline(); });
+  window.addEventListener("resize", () => { renderTrend(); renderTimeline(); renderResources(); });
 
   try {
     INDEX = await getJSON("data/index.json");

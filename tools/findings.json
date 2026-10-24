@@ -72,6 +72,30 @@
    "severity": "major",
    "text": "Observed once in CI: while systemd was restarting keepalived (2.2.8-6.el9) and its notify/track scripts were in flight, keepalived's VRRP process sent SIGTERM to PID 1. systemd re-executed and dropped D-Bus connections, so the restart failed. Mitigations used here: apply config changes with 'systemctl reload keepalived' (SIGHUP, no shutdown), and keep scripts far inside their vrrp_script timeout. Worth a Red Hat bug report and a note in the article.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "major",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "Split brain isn't covered. When the nodes can't reach each other (VRRP adverts lost both ways), both become MASTER and both applications keep serving. Measured in T24: on a flat network both nodes claim the VIP; in a plant each segment keeps talking to its own node. The article should state that the application must decide what happens on heal: discard one side's writes (single writer, e.g. the node that holds the VIP afterwards wins) or merge both (per-origin sequence numbers, version vectors, a policy for conflicting values). The CI tests both, alternating per run."
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "An application failure on the active node doesn't trigger a failover: the check script tests MicroShift and the router, not the workload. Measured in T23: when the PLC pod on Node 01 is killed, the VIP stays and clients wait until the pod restarts on the same node. Worth a sentence and an example of a check that also probes the application's port (with the trade-off: a failing app on both nodes then drops both to FAULT)."
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "Higher epoch wins isn't enough for a primary-backup application after a split. The node that kept the VIP can hold the lower epoch (the other side promoted itself during the split), and only the active pushes, so the histories stay diverged. The standby must defer to the current active; the epoch rule only applies while both are active or during catch-up. Found by the T24 split-brain test and fixed in the test workloads."
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "After a planned failover, a server with long-lived client sessions (OPC-UA) can keep serving on the old node for a few seconds. Measured in T18: when the health check fails late in MicroShift's shutdown, the old PLC did not get the FAULT notification and kept its sessions and accepted writes for about 3.7 s, until its 3 s role lease expired, while Node 02 was already active. The client-visible outage stayed at about 1.9 s, but RTO (trigger to first data from Node 02) rose to about 6 s, against 1.7–2.4 s otherwise. The root cause of the missed notification is still open; the RTO gate is 10 s until it is found. Worth a note: applications must not rely on the notify hook alone to stop serving."
   }
  ]
 }

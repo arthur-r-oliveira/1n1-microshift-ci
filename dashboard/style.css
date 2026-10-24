@@ -11,6 +11,13 @@
   --series-1: #2a78d6;
   --series-2: #eb6834;
   --series-3: #1baf7a;
+  /* Resource layers: categorical slots 1-5 and 7 (slot 6 green sits next to status green). */
+  --layer-1: #2a78d6;
+  --layer-2: #eb6834;
+  --layer-3: #1baf7a;
+  --layer-4: #eda100;
+  --layer-5: #e87ba4;
+  --layer-6: #6250d6;
   --good: #0ca30c;
   --warning: #fab219;
   --serious: #ec835a;
@@ -30,6 +37,12 @@
     --series-1: #3987e5;
     --series-2: #d95926;
     --series-3: #199e70;
+    --layer-1: #3987e5;
+    --layer-2: #d95926;
+    --layer-3: #199e70;
+    --layer-4: #c98500;
+    --layer-5: #d55181;
+    --layer-6: #9085e9;
     --neutral: #52514e;
   }
 }
@@ -45,6 +58,12 @@
   --series-1: #3987e5;
   --series-2: #d95926;
   --series-3: #199e70;
+  --layer-1: #3987e5;
+  --layer-2: #d95926;
+  --layer-3: #199e70;
+  --layer-4: #c98500;
+  --layer-5: #d55181;
+  --layer-6: #9085e9;
   --neutral: #52514e;
 }
 
@@ -140,3 +159,11 @@ h3 { font-size: 14px; margin: 20px 0 2px; font-weight: 600; }
 .cell-fail { background: var(--critical); }
 .cell-other { background: var(--muted); }
 td .key { display: inline-block; width: 14px; height: 2px; vertical-align: middle; margin-right: 6px; border-radius: 1px; }
+
+.mode-tag { display: inline-block; padding: 1px 6px; border: 1px solid var(--border); border-radius: 4px;
+  font-size: 12px; color: var(--text-secondary); white-space: nowrap; }
+.chart-controls { display: flex; gap: 16px; flex-wrap: wrap; margin: 8px 0; }
+.area-top { fill: none; stroke: var(--surface-1); stroke-width: 1.5; }
+.event-mark { stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
+#res-table td .key, #ov-res td .key { width: 10px; height: 10px; border-radius: 2px; }
+tr.total td { font-weight: 600; }

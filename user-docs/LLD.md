@@ -23,7 +23,7 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 | `microshift` | IPv6 via sysctl (removes the `ipv6.disable=1` kernel argument, reboots only if it was set); enables the rhocp/fast-datapath repos; installs `microshift` and `openshift-clients`; pull secret (`no_log`); `/etc/microshift/config.yaml`; `lvmd.yaml` with a free-space check; waits for the API, router and DNS | `MICROSHIFT_STORAGE_DRIVER=none` disables LVMS |
 | `keepalived` | Refreshes network facts; installs `keepalived` and `tcpdump`; the check script plus the app hooks in `/usr/libexec/keepalived/` (SELinux type `keepalived_unconfined_script_exec_t`); renders `keepalived.conf`; the handler **reloads** keepalived (with retries) | See section 2 |
 | `gitops` | Enables `gitops-1.21` and installs `microshift-gitops` (a MicroShift restart when newly installed); waits for the Argo CD application controller | |
-| `app` | Applies the per-node ConfigMaps (`store-peer`, `plc-peer`); the Argo CD repository secret from the deploy key (`no_log`); the AppProject `failover-ci` and the Applications (failover-probe, replicated-store, opcua-plc); waits for all three rollouts | `APP_DEPLOY_METHOD=direct` applies `apps/*` with `oc apply -k` instead |
+| `app` | Applies the per-node ConfigMaps (`store-peer`: `PEER_URL`, `REPLICATION_MODE`; `plc-peer`: `PEER_OPCUA`, `REPLICATION_MODE`, `OPCUA_ENDPOINT` = `opc.tcp://<VIP1>:30484/`); the Argo CD repository secret from the deploy key (`no_log`); the AppProject `failover-ci` and the Applications (failover-probe, replicated-store, opcua-plc); waits for all three rollouts | `APP_DEPLOY_METHOD=direct` applies `apps/*` with `oc apply -k` instead |
 
 ### 1.3 Inputs
 
@@ -39,6 +39,7 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 | `APP_REPO_URL`, `APP_REVISION` | Argo CD source (SSH URL; the run's commit SHA, so a push mid-run doesn't roll the workloads) | workflow env |
 | `KEEPALIVED_VIRTUAL_SERVER` | Renders the article's LVS block literally (default off) | dispatch input |
 | `TEARDOWN_KEEP_IMAGES` | Keep the CRI-O image cache on teardown (default true) | variable |
+| `REPLICATION_MODE` | `single-writer` (default) or `islands`; written into the `store-peer` and `plc-peer` ConfigMaps | workflow step: odd run numbers single-writer, even islands; dispatch input `replication_mode` overrides |
 
 ### 1.4 Teardown: what is removed and what is kept
 
@@ -80,24 +81,28 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 
 ### 3.2 replicated-store (`apps/replicated-store/src/server.py`, stdlib, `hi/python:3.15`)
 
-- **Data:** `/data/log.jsonl` (append-only, fsync per write) and `/data/meta.json` (epoch). A record is `{seq, id, epoch, origin, ts, value}`.
+- **Data:** `/data/log.jsonl` (append-only, fsync per write) and `/data/meta.json` (epoch). A record is `{seq, id, epoch, origin, ts, value}` in single-writer mode, `{origin, oseq, id, epoch, ts, value}` in islands mode.
 - **API (port 8080, NodePort 30500):**
 
 | Method | Behaviour |
 |---|---|
 | `POST /records {id, value}` | ACTIVE and not catching up only (otherwise 503). Idempotent on `id`. Append, then a synchronous push to the peer (300 ms); acknowledged even if the peer is down |
-| `POST /replicate {records}` | Applies in order; a gap returns 409 with `last_seq`; the same `seq` with a different `id` counts as a conflict |
-| `GET /records?since=&limit=` | Catch-up and verification |
-| `GET /stats` | Role, epoch, `last_seq`, `ids_sha256`, `peer_acked_seq`, lag, conflicts, catch-up info |
+| `POST /replicate {role, records}` | Single-writer: applies in order; a gap returns 409 with `last_seq`. On a divergence (same `seq`, different `id`) a standby defers to an ACTIVE sender, otherwise the higher epoch wins; the losing tail is truncated and listed in `discarded` |
+| `POST /replicate {vv, records}` (islands) | Adds the records it lacks (contiguous per origin) and replies with its own `vv` and the records the sender lacks |
+| `GET /records?since=&limit=` | Catch-up and verification. In islands mode the log is served ordered by `(ts, origin, oseq)` with a derived `seq`, so converged nodes return identical lists |
+| `GET /stats` | Mode, role, epoch, `last_seq`, `ids_sha256`, `peer_acked_seq`, lag, conflicts, `discarded`, `vv` (islands), catch-up info |
 | `PUT /role?source=notify\|sync` | VRRP state from keepalived; a `sync` arriving within 3 s of a `notify` is ignored |
 
-- **Background replicator:** pushes the unacknowledged tail every 500 ms. **Promotion:** epoch + 1, then catch-up from the peer (gives up after two failed connections).
+- **Background replicator:** single-writer: the ACTIVE pushes the unacknowledged tail every 500 ms (a standby never pushes). Islands: an anti-entropy exchange every 500 ms in any role.
+- **Promotion:** epoch + 1, then catch-up from the peer (gives up after two failed connections). In islands mode, catch-up is the same exchange.
+- **Divergence detection (single-writer):** every push carries `prev` (seq and id of the record before the batch) and the sender's `last_seq`. If the receiver holds a different record at `prev`, it answers 409 `diverged` and the sender backs off (50, 100, 200 … records) until the prefix matches. A standby also truncates any tail beyond the active's `last_seq`. The active pushes every 500 ms even with nothing new, so a divergence is found without new writes.
+- **Mode switch:** records of the other mode on the PVC are skipped on load.
 
 ### 3.3 opcua-plc (`apps/opcua-plc/src/plc.py`, asyncua 2.1.0)
 
 - **Images:** the `registry.access.redhat.com/hi/python:3.15-builder` init container runs `pip install --target /deps asyncua==2.1.0`; `registry.access.redhat.com/hi/python:3.15` (distroless) runs the PLC with `PYTHONPATH=/deps`.
-- **Ports:** OPC-UA 4840 (NodePort 30484); role endpoint 8081 (NodePort 30485, `PUT /role`, `GET /status`).
-- **State:** `/data/state.json` (counter, setpoint, epoch) and `/data/journal.jsonl` (setpoint journal), on an LVMS PVC.
+- **Ports:** OPC-UA 4840 (NodePort 30484), listening on all addresses and **advertising `OPCUA_ENDPOINT`** (the VIP) in its endpoint descriptions; role endpoint 8081 (NodePort 30485, `PUT /role`, `GET /status`).
+- **State:** `/data/state.json` (counter, setpoint, epoch; in islands mode also the per-node `counts` and the conflict count) and `/data/journal.jsonl` (setpoint journal), on an LVMS PVC.
 - **Address space** (namespace `urn:1n1:plc`, string node IDs `PLC.<name>`):
 
 | Node | Meaning |
@@ -106,6 +111,7 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 | `Line1/Temperature` (Double) | Simulated sine |
 | `Line1/Setpoint` (Double), `Line1/Sequence` (Int64) | Last setpoint, journal length |
 | `Status/Node`, `Status/Role`, `Status/Epoch`, `Status/Conflicts` | Own status |
+| `Status/SetpointConflicts` (Int64) | Islands: concurrent setpoint writes resolved by last write wins |
 | `Status/PeerRole`, `Status/PeerServiceLevel`, `Status/PeerLastSync` | Peer status, learned over OPC-UA |
 | `Server/ServiceLevel` (standard, i=2267) | 255 active (Healthy), 100 standby (Degraded), 1 catching up (NoData) [OPCUA-P4-SL] |
 | `Server/ServerRedundancy/RedundancySupport` | None (one VIP endpoint plus mirrored state is not OPC UA transparent redundancy; see [REFERENCES](REFERENCES.md#conformance-note-opc-ua-redundancy)) |
@@ -114,19 +120,26 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 
 | Method | Behaviour |
 |---|---|
-| `WriteSetpoint(Double) → Int64 seq` | ACTIVE only (otherwise `BadInvalidState`). Journal append (fsync), then a synchronous `Replicate` to the peer (300 ms). Idempotent on the value |
-| `Replicate(String json) → String json` | Peer-facing: applies journal entries (epoch rule); a standby mirrors the counter, setpoint and epoch |
+| `WriteSetpoint(Double) → Int64 seq` | ACTIVE only (otherwise `BadInvalidState`). Journal append (fsync), then a synchronous `Replicate` to the peer (300 ms). Idempotent on the value. In islands mode the entry carries `origin`, `oseq` and the writer's version vector |
+| `Replicate(String json) → String json` | Peer-facing. Single-writer: applies journal entries (standby-defers and epoch rules); a standby mirrors the counter, setpoint and epoch. Islands: merges entries and counts, and replies with what the caller lacks |
 | `GetJournal(Int64 since) → String json` | Status plus up to 500 entries from `since` |
 
-- **Replication loop:** the active PLC pushes every 100 ms, re-sending a 50-entry overlap behind the peer's acknowledged position.
-- **Promotion:** catch-up through `GetJournal(len - 50)`; counter = max(own, peer).
-- **Epoch rule:** on a divergence the higher epoch wins and the loser truncates its tail. Discarded entries show up in `status.discarded`. The same idea as terms or view numbers in replication protocols [DS4 §Fault tolerance], [RAFT].
+- **Replication loop:** single-writer: the active PLC pushes every 100 ms, re-sending a 50-entry overlap behind the peer's acknowledged position. Islands: anti-entropy every 100 ms when active, every 1 s otherwise.
+- **Promotion:** catch-up through `GetJournal(len - 50)`; counter = max(own, peer). Islands: one or more exchanges until nothing is missing.
+- **Divergence detection (single-writer):** like the store, a push carries `prev`; a mismatch returns `diverged` and the sender backs off until the prefix matches, so a divergence deeper than the 50-entry overlap is found. A standby truncates any tail beyond the active's `last_seq`.
+- **Role lease:** ACTIVE lasts `ROLE_LEASE_S` (3 s) after the last MASTER message from keepalived (notify, or the sync hook every 2 s; the hooks call the PLC first). Without a renewal the PLC steps down by itself. Set to 0 to disable (the localhost tests do).
+- **Single-writer divergence rules:** a standby receiving entries from the current ACTIVE always defers to it (after a split the side that kept the VIP can hold the lower epoch, and only the active pushes). Otherwise the higher epoch wins and the loser truncates its tail. Discarded entries show up in `status.discarded`. Epochs are the same idea as terms or view numbers in replication protocols [DS4 §Fault tolerance], [RAFT].
+- **Islands merge rules:**
+  - entries are added only when they are the next `oseq` from their origin, so a merge is idempotent and order-independent;
+  - the counter is the sum of the per-node maxima (G-counter) [CRDT];
+  - the setpoint is the entry with the highest `(ts, origin)`;
+  - two entries are concurrent when neither writer's version vector covers the other, and each concurrent pair is logged in `setpoint_conflict_log` [VV].
 
 ## 4. Tests (`tools/run_tests.py`)
 
 ### 4.1 Groups
 
-`static`, `failover`, `stateful`, `opcua`, `gitops`, `maintenance` and `links` run every time. `extras` runs nightly or with `--extras` (T12, T17). Each group catches its own exceptions and reports them as `ERR-<group>`.
+`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `gitops`, `maintenance` and `links` run every time. `extras` runs nightly or with `--extras` (T12, T17). Each group catches its own exceptions and reports them as `ERR-<group>`.
 
 ### 4.2 Metrics
 
@@ -139,6 +152,11 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 | Session recovery | Client detects the broken session (0.5 s without data) → new session established |
 | RPO (process) | Last counter value seen from the old server − (first value from the new server − 1); in increments, and in seconds at 10 Hz |
 | RPO (writes) | Acknowledged writes (store records, PLC setpoints) missing on the surviving or recovered node |
+| Application outage (T23) | Longest gap in the client's data changes after the PLC pod is killed |
+| Segment B served after (T24) | Split → first write acknowledged by Node 02 for its segment's client |
+| Single ACTIVE after heal (T24) | Link back → Node 01 ACTIVE and Node 02 STANDBY |
+| Reconverged after heal (T24) | Link back → both PLCs hold the same journal, setpoint and version vector, and both stores the same `ids_sha256` (writers paused at the heal) |
+| Resources | Per layer and node, every 5 s: CPU in millicores, working-set memory in MB, block IO in KB/s; per NIC KB/s; file system and VG usage every 30 s |
 
 RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the client's side. Reference keys in brackets point to [REFERENCES.md](REFERENCES.md).
 
@@ -163,18 +181,54 @@ RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the
 | T19 | OPC-UA planned failback | start MicroShift | Outage ≤ 10 s, RPO 0, journals converged |
 | T20 | OPC-UA node loss (crash-like) | on Node 01, atomically: VIP NIC down plus VRRP and replication cut, 20 s | RTO ≤ 10 s; RPO reported |
 | T21 | OPC-UA replication link cut | port 30484 dropped between the nodes for 20 s | Informational: lag, convergence |
+| T22 | PLC state survives a pod restart | delete the standby PLC pod | The replacement's first log line (written after reading the PVC, before any peer contact) shows the journal and counter it had |
+| T23 | PLC failure on the active node isn't seen by keepalived | force-delete the PLC pod on Node 01 | Informational: VIP holder and the client's outage until the pod is back |
+| T24 | Split brain | all traffic between the nodes dropped on both nodes at once (`INPUT`/`OUTPUT` plus raw `PREROUTING`), 30 s (`SPLIT_SECONDS`); clients for segment A (Node 01), segment B (Node 02) and the VIP | Islands: both islands served, 0 acked writes lost (PLC and store), journals identical, setpoints equal, ≥ 1 conflict logged, single ACTIVE and reconvergence measured. Single-writer: converged on Node 01's history and every lost write reported as discarded (warning when writes were discarded, fail otherwise). VIP contention on the flat lab network is reported, not gated |
 
 Every disruption goes through `disruption()` and `record_event()`, which collect the probe samples, both nodes' keepalived journals and the store/PLC status lines.
+
+### 4.4 Unit tests (`tests/`, pytest, run in the lint job)
+
+| File | Covers |
+|---|---|
+| `test_plc_replication.py` | Single-writer: epoch rule, the standby-defers rule after a split, persistence. Islands: union merge, LWW and conflict logging, causal writes aren't conflicts, tie-break, idempotent and out-of-order merges, G-counter, persistence |
+| `test_store_replication.py` | Gaps, standby-defers, an active keeping its log, islands union with identical order, persistence |
+| `test_split_local.py` | Two real store and PLC processes on localhost with a TCP proxy that cuts the link (`split_proxy.py`): a split with both sides active, then a heal, in both modes |
+
+Each test loads its own copy of the app module with its own data directory (`conftest.py`), so no state leaks between tests.
+
+### 4.5 Resource sampling
+
+- `tools/node_sampler.py` runs on each node (`/run/ci-sampler.py`, transient unit `ci-sampler-<t>`, `CPUWeight=10`). It uses the system Python 3.9 and the stdlib only.
+- Every `RESOURCE_SAMPLE_S` (default 5 s) it reads:
+  - per cgroup: `cpu.stat` `usage_usec`, `io.stat` bytes, `memory.current` − `inactive_file`;
+  - node totals: `/proc/stat`, `/proc/meminfo`, `/proc/diskstats`;
+  - per NIC: `/proc/net/dev`;
+  - every 6th sample: `statvfs` and `vgs`.
+- **Attribution:**
+
+| Layer | cgroups |
+|---|---|
+| keepalived | `system.slice/keepalived*` |
+| microshift | `system.slice/microshift*` (with etcd) |
+| crio | `system.slice/crio*` (CRI-O and conmon scopes) |
+| ovs | `system.slice/ovs*`, `openvswitch*` |
+| `app:<ns>` | pod slices under `kubepods.slice` whose pod (looked up with `crictl pods`) is in `failover-probe`, `replicated-store` or `opcua-plc` |
+| platform-pods | every other pod |
+| os | node total − all of the above |
+
+- It writes rates since the previous sample, so a cgroup that restarts doesn't produce negative values (a new cgroup counts from its second sample).
+- `tools/resources.py` starts it before the first test and stops it at the end. It fetches the JSONL and builds the per-layer series and summaries (avg, p95, max) plus NIC and storage figures.
 
 ## 5. Reports
 
 | Output | Content |
 |---|---|
-| `results/results.json` (redacted) | Run metadata, environment versions, `tests[]` (`id, title, claim, doc, doc_url, status, value, unit, threshold, details, evidence, group, duration_s`), `timelines`, `logs`, `store`, `opcua` |
+| `results/results.json` (redacted) | Run metadata, environment versions, `tests[]` (`id, title, claim, doc, doc_url, status, value, unit, threshold, details, evidence, group, duration_s`), `timelines`, `logs`, `store`, `opcua`, `replication_mode`, `splitbrain` (T24 metrics), `resources` (per node: series, summaries, NICs, storage; disruption times) |
 | `results/junit.xml` | One suite per group, one testcase per ID; values in `<properties>`, details and evidence in `<system-out>` |
 | Job summary | Markdown table on the Actions run page |
 | Evidence files | Probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf` |
-| `site/data/index.json` | One summary per run (verdict, counts, per-target downtime, per-test status and value, store/OPC-UA metrics) plus test titles; last 500 runs |
+| `site/data/index.json` | One summary per run (verdict, counts, per-target downtime, per-test status and value, store/OPC-UA metrics, replication mode, split-brain metrics, per-layer CPU and memory averages) plus test titles; last 500 runs |
 | `site/data/runs/<id>.json` | Full results per run (the deep dive) |
 
 Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
@@ -183,14 +237,14 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 
 | Job | Condition | What it does |
 |---|---|---|
-| `lint` | Not a fork PR | Secret scan, toolchain, yamllint, ansible-lint, Python syntax |
-| `deploy` | after lint | Masks identifiers; optional `teardown_before`; `site.yml` with per-task timing |
-| `test` | after deploy | `run_tests.py` (`--extras` nightly or on request); uploads results and JUnit |
+| `lint` | Not a fork PR | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
+| `deploy` | after lint | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
+| `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` nightly or on request); uploads results and JUnit |
 | `publish` | not a PR | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory, uploads `dashboard-<run_id>` |
 | `teardown` | always, unless a dispatch sets `teardown_after=false` | `teardown.yml` |
 | `next` | not cancelled; lint passed; `main`; `CONTINUOUS_RUNS` ≠ `false` | Dispatches the next run with `GITHUB_TOKEN` |
 
-**Triggers:** push to `main` (paths filter), same-repo PRs, `*/20 * * * *` (fallback), `10 3 * * *` (nightly extras), manual dispatch (inputs: `microshift_version`, `teardown_before`, `teardown_after`, `run_extras`, `keepalived_virtual_server`). Concurrency group `ushift-lab`, never cancelling a run in progress.
+**Triggers:** push to `main` (paths filter), same-repo PRs, `*/20 * * * *` (fallback), `10 3 * * *` (nightly extras), manual dispatch (inputs: `microshift_version`, `teardown_before`, `teardown_after`, `run_extras`, `keepalived_virtual_server`, `replication_mode` = auto, single-writer or islands). Concurrency group `ushift-lab`, never cancelling a run in progress.
 
 ## 7. Redaction and secrets
 
