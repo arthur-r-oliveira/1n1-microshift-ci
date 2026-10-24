@@ -46,7 +46,23 @@ def summary(r):
                                 "plc_writes_lost", "plc_discarded", "store_lost", "store_discarded",
                                 "setpoint_conflicts", "both_active_plc")},
         "resources": resource_summary(r),
+        "app": app_summary(r),
     }
+
+
+def app_summary(r):
+    """Per run: client latency p95 and node01's (normally active) replication figures."""
+    a = r.get("app_metrics") or {}
+    c, srv = a.get("client") or {}, a.get("server") or {}
+    p95 = lambda d: (d or {}).get("p95")  # noqa: E731
+    mx = lambda d: (d or {}).get("max")  # noqa: E731
+    out = {"store_write_p95_ms": p95(c.get("store_write")), "plc_write_p95_ms": p95(c.get("plc_write")),
+           "probe_web_p95_ms": p95(c.get("probe:route-http"))}
+    for app in ("store", "plc"):
+        s = srv.get(f"node01/{app}") or {}
+        out[f"{app}_lag_max"] = mx(s.get("lag"))
+        out[f"{app}_repl_rtt_p95_ms"] = p95(s.get("repl_rtt_ms"))
+    return {k: v for k, v in out.items() if v is not None}
 
 
 def resource_summary(r):

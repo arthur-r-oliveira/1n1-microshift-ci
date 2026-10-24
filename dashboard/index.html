@@ -62,6 +62,14 @@
     </section>
 
     <section class="card">
+      <h2>Application metrics per replication mode</h2>
+      <p class="muted">Median across runs of each run's figure. Latencies are client round trips of acknowledged writes; lag and replication round trip are reported by the applications on Node 01 (normally the active node).</p>
+      <div class="table-wrap"><table id="ov-app"><thead><tr>
+        <th>Mode</th><th class="num">Runs</th><th class="num">Store write p95</th><th class="num">PLC write p95</th><th class="num">Web request p95</th><th class="num">Store lag max</th><th class="num">PLC lag max</th><th class="num">Store repl. RTT p95</th><th class="num">PLC repl. RTT p95</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+
+    <section class="card">
       <h2>Resource usage per layer</h2>
       <p class="muted">Median across runs of each run's average, sampled every 5 s on each node during the tests. CPU in millicores (1000 = one core), memory as working set.</p>
       <div class="table-wrap"><table id="ov-res"><thead><tr>
@@ -129,6 +137,29 @@
       <h2>Split brain (T24)</h2>
       <p class="muted">All traffic between the nodes is dropped on both nodes for 30 s. Segment A's client talks to Node 01 directly, segment B's to Node 02, and a third client uses the VIP. Then the link returns and Node 01 takes the VIP back.</p>
       <div class="tiles" id="split-tiles"></div>
+    </section>
+
+    <section class="card" id="app-card" hidden>
+      <h2>Application metrics</h2>
+      <p class="muted">What the clients measured (round trips of acknowledged writes and probe requests) and what the store and the PLC report about themselves, polled on both nodes every 2 s. Dashed lines mark the disruptions (hover for names).</p>
+      <div class="chart-controls">
+        <label>Metric <select id="app-metric">
+          <option value="lag">Replication lag (records / journal entries)</option>
+          <option value="peer_sync_age_s">Time since the last peer sync (s)</option>
+          <option value="repl_rtt_ms">Replication round trip (ms)</option>
+          <option value="writes_per_s">Writes accepted per second</option>
+          <option value="active">Active (1) or standby (0)</option>
+        </select></label>
+      </div>
+      <div id="app-chart" class="chart"></div>
+      <h3>Client-side latency</h3>
+      <div class="table-wrap"><table id="app-client"><thead><tr>
+        <th>Client</th><th class="num">Samples</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th><th class="num">Max</th>
+      </tr></thead><tbody></tbody></table></div>
+      <h3>Reported by the applications</h3>
+      <div class="table-wrap"><table id="app-server"><thead><tr>
+        <th>Node / app</th><th class="num">Lag p95 / max</th><th class="num">Peer sync age p95 / max</th><th class="num">Replication RTT p50 / p95</th><th class="num">Writes/s avg</th><th class="num">Writes</th><th class="num">Replication calls</th><th class="num">Conflicts / discarded</th>
+      </tr></thead><tbody></tbody></table></div>
     </section>
 
     <section class="card" id="res-card" hidden>

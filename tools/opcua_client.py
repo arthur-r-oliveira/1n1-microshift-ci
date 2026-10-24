@@ -70,6 +70,7 @@ class Watcher:
         self.samples = []    # (t, counter, node, epoch, service_level)
         self.events = []     # (t, kind, detail): connected / lost / write-ok / write-fail
         self.acked = {}      # setpoint value id -> (t, node, seq)
+        self.write_ms = []   # WriteSetpoint round trip (ms) of each acknowledged write
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=lambda: asyncio.run(self._main()), daemon=True)
@@ -125,11 +126,13 @@ class Watcher:
                     raise TimeoutError("no data change")
                 if time.time() >= next_write and not self._paused.is_set():
                     v = self._next_value
+                    t_w = time.time()
                     try:
                         seq = await asyncio.wait_for(
                             _call(c, ns, "WriteSetpoint", ua.Variant(v, ua.VariantType.Double)), 1.0)
                         with self._lock:
                             self.acked[f"{v:.3f}"] = (time.time(), self._cur["node"], seq)
+                            self.write_ms.append(round((time.time() - t_w) * 1000, 1))
                         self._next_value += 1.0
                         self._event("write-ok", f"{v:.0f}")
                     except asyncio.TimeoutError:

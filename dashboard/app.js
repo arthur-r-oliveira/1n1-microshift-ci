@@ -20,6 +20,21 @@ const LAYERS = [
   { key: "apps", label: "Test workloads", color: "--layer-6", prefix: "app:" },
 ];
 const RES_UNIT = { cpu_m: "m", mem_mb: "MB", io: "KB/s" };
+// Application metrics: one series per node and app (same validated slots as the layers, in order).
+const APP_SERIES = [
+  { key: "node01/store", label: "Node 01 store", color: "--layer-1" },
+  { key: "node02/store", label: "Node 02 store", color: "--layer-2" },
+  { key: "node01/plc", label: "Node 01 PLC", color: "--layer-3" },
+  { key: "node02/plc", label: "Node 02 PLC", color: "--layer-4" },
+];
+const APP_UNIT = { lag: "", peer_sync_age_s: "s", repl_rtt_ms: "ms", writes_per_s: "/s", active: "" };
+const CLIENT_LABEL = {
+  store_write: "Store write (HTTP, through the VIP and segment clients)",
+  plc_write: "PLC WriteSetpoint (OPC-UA method call)",
+  "probe:route-http": "Web request (Route :80)",
+  "probe:nodeport-http": "NodePort HTTP :30080",
+  "probe:nodeport-tcp": "NodePort TCP :30400",
+};
 const EVENTS = {
   "opcua-failover": "OPC-UA: planned failover",
   "opcua-failback": "OPC-UA: planned failback",
@@ -382,6 +397,140 @@ function renderResTable(d) {
   const fs = Object.entries(d.fs || {}).map(([mnt, [used, size]]) => `${mnt} ${used} of ${size} GB used`);
   const vg = d.vg_end ? `volume group ${d.vg_end.name}: ${n(d.vg_start?.free_gb, 1)} GB free at the start, ${n(d.vg_end.free_gb, 1)} GB at the end, of ${n(d.vg_end.size_gb, 1)} GB` : "";
   $("#res-disk").textContent = [...fs, vg].filter(Boolean).join(" · ");
+}
+
+function renderApp() {
+  const card = $("#app-card");
+  const a = RUN?.app_metrics;
+  card.hidden = !a || !a.series;
+  if (card.hidden) return;
+  renderAppChart(a, $("#app-metric").value);
+  const n = (v, dp = 1) => (v === null || v === undefined ? "—" : Number(v).toFixed(dp));
+  const cb = $("#app-client tbody");
+  cb.replaceChildren();
+  for (const [k, v] of Object.entries(a.client || {}).sort()) {
+    if (!v) continue;
+    const tr = el("tr");
+    tr.append(el("td", {}, CLIENT_LABEL[k] || k), el("td", { class: "num" }, String(v.n)));
+    for (const q of [v.p50, v.p95, v.p99, v.max]) tr.append(el("td", { class: "num" }, `${n(q)} ms`));
+    cb.append(tr);
+  }
+  const sb = $("#app-server tbody");
+  sb.replaceChildren();
+  for (const S of APP_SERIES) {
+    const m = a.server?.[S.key];
+    if (!m) continue;
+    const f = a.final?.[S.key] || {};
+    const tr = el("tr");
+    const name = el("td");
+    name.append(el("span", { class: "key", style: `background:var(${S.color})` }), document.createTextNode(S.label));
+    tr.append(name,
+      el("td", { class: "num" }, `${n(m.lag?.p95, 0)} / ${n(m.lag?.max, 0)}`),
+      el("td", { class: "num" }, `${n(m.peer_sync_age_s?.p95)} / ${n(m.peer_sync_age_s?.max)} s`),
+      el("td", { class: "num" }, `${n(m.repl_rtt_ms?.p50)} / ${n(m.repl_rtt_ms?.p95)} ms`),
+      el("td", { class: "num" }, n(m.writes_per_s?.avg, 2)),
+      el("td", { class: "num" }, f.writes ?? "—"),
+      el("td", { class: "num" }, f.repl_calls ?? "—"),
+      el("td", { class: "num" }, `${f.conflicts ?? 0} / ${f.discarded ?? 0}${f.setpoint_conflicts ? ` (${f.setpoint_conflicts} setpoint)` : ""}`));
+    sb.append(tr);
+  }
+}
+
+function renderAppChart(a, metric) {
+  const box = $("#app-chart");
+  box.replaceChildren();
+  const series = APP_SERIES.filter((S) => a.series[S.key]?.t?.length > 1);
+  if (!series.length) {
+    box.append(el("div", { class: "empty" }, "Not enough samples."));
+    return;
+  }
+  const legend = el("div", { class: "legend" });
+  for (const S of series) {
+    const item = el("span");
+    item.append(el("span", { class: "sw", style: `background:var(${S.color})` }), document.createTextNode(S.label));
+    legend.append(item);
+  }
+  box.append(legend);
+  const all = series.flatMap((S) => a.series[S.key].t);
+  const t0 = Math.min(...all);
+  const t1 = Math.max(...all);
+  const lanes = metric === "active";
+  const W = Math.max(box.clientWidth, 480);
+  const H = lanes ? 40 + series.length * 26 : 240;
+  const M = { t: 12, r: 16, b: 34, l: lanes ? 110 : 56 };
+  const iw = W - M.l - M.r;
+  const ih = H - M.t - M.b;
+  const x = (v) => M.l + ((v - t0) / Math.max(1, t1 - t0)) * iw;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `${$("#app-metric").selectedOptions[0].text} over the run` });
+  const stepMin = Math.max(1, Math.ceil((t1 - t0) / 60 / 8));
+  for (let m = Math.ceil(t0 / 60); m * 60 <= t1; m += stepMin) {
+    svg.append(el("text", { x: x(m * 60), y: H - 12, "text-anchor": "middle", class: "axis-label" }, `${m} min`));
+  }
+  let y = null;
+  if (lanes) {
+    const lh = ih / series.length;
+    series.forEach((S, k) => {
+      const d = a.series[S.key];
+      const yy = M.t + k * lh;
+      svg.append(el("text", { x: M.l - 8, y: yy + lh / 2 + 4, "text-anchor": "end" }, S.label));
+      svg.append(el("line", { class: "grid", x1: M.l, x2: M.l + iw, y1: yy + lh - 2, y2: yy + lh - 2 }));
+      for (let i = 0; i < d.t.length - 1; i++) {
+        if (d.active[i] !== 1) continue;
+        svg.append(el("rect", { x: x(d.t[i]), y: yy + 4, width: Math.max(1, x(d.t[i + 1]) - x(d.t[i])), height: lh - 10,
+          fill: `var(${S.color})` }));
+      }
+    });
+  } else {
+    const vals = series.flatMap((S) => a.series[S.key][metric]).filter((v) => typeof v === "number");
+    const yMax = niceMax(Math.max(1, ...vals) * 1.1);
+    y = (v) => M.t + ih - (v / yMax) * ih;
+    for (let i = 0; i <= 4; i++) {
+      const v = (yMax / 4) * i;
+      svg.append(el("line", { class: i === 0 ? "baseline" : "grid", x1: M.l, x2: M.l + iw, y1: y(v), y2: y(v) }));
+      svg.append(el("text", { x: M.l - 8, y: y(v) + 4, "text-anchor": "end" }, `${+v.toFixed(2)}${APP_UNIT[metric]}`));
+    }
+    for (const S of series) {
+      const d = a.series[S.key];
+      let seg = [];
+      const flush = () => {
+        if (seg.length > 1) svg.append(el("polyline", { points: seg.join(" "), fill: "none", stroke: `var(${S.color})`,
+          "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+        seg = [];
+      };
+      d.t.forEach((tv, i) => {
+        const v = d[metric][i];
+        if (typeof v === "number") seg.push(`${x(tv)},${y(v)}`);
+        else flush();  // unreachable or not reported: a gap, not a zero
+      });
+      flush();
+    }
+  }
+  const events = (RUN.resources?.events || []).filter((e) => e.t >= t0 && e.t <= t1);
+  for (const e of events) svg.append(el("line", { class: "event-mark", x1: x(e.t), x2: x(e.t), y1: M.t, y2: M.t + ih }));
+  const cross = el("line", { class: "crosshair", y1: M.t, y2: M.t + ih, visibility: "hidden" });
+  svg.append(cross);
+  const hit = el("rect", { x: M.l, y: M.t, width: iw, height: ih, fill: "transparent", tabindex: 0 });
+  hit.addEventListener("pointermove", (evt) => {
+    const rect = svg.getBoundingClientRect();
+    const tv = t0 + (((evt.clientX - rect.left) / rect.width) * W - M.l) / iw * (t1 - t0);
+    cross.setAttribute("x1", x(tv));
+    cross.setAttribute("x2", x(tv));
+    cross.setAttribute("visibility", "visible");
+    const rows = series.map((S) => {
+      const d = a.series[S.key];
+      let i = 0;
+      while (i < d.t.length - 1 && Math.abs(d.t[i + 1] - tv) < Math.abs(d.t[i] - tv)) i++;
+      const v = d[metric][i];
+      const shown = v === null || v === undefined ? "unreachable"
+        : metric === "active" ? (v ? "active" : "standby") : `${+Number(v).toFixed(2)} ${APP_UNIT[metric]}`.trim();
+      return { color: `var(${S.color})`, value: shown, label: S.label };
+    });
+    const near = events.filter((e) => Math.abs(e.t - tv) <= 15).map((e) => EVENTS[e.name] || e.name);
+    showTip(evt, `${(tv / 60).toFixed(1)} min into the run${near.length ? ` · ${near.join(", ")}` : ""}`, rows);
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); hideTip(); });
+  svg.append(hit);
+  box.append(svg);
 }
 
 function renderClaims() {
@@ -890,10 +1039,29 @@ function renderResOverview() {
   }
 }
 
+function renderAppOverview() {
+  const body = $("#ov-app tbody");
+  body.replaceChildren();
+  const ms = (v) => (v === null ? "—" : `${Number(v).toFixed(1)} ms`);
+  const cnt = (v) => (v === null ? "—" : String(Math.round(v)));
+  for (const mode of ["single-writer", "islands"]) {
+    const runs = inTime().filter((r) => runMode(r) === mode && r.app && Object.keys(r.app).length);
+    const med = (k) => quantile(runs.map((r) => r.app[k]), 0.5);
+    const tr = el("tr");
+    tr.append(el("td", {}, mode), el("td", { class: "num" }, String(runs.length)),
+      el("td", { class: "num" }, ms(med("store_write_p95_ms"))), el("td", { class: "num" }, ms(med("plc_write_p95_ms"))),
+      el("td", { class: "num" }, ms(med("probe_web_p95_ms"))), el("td", { class: "num" }, cnt(med("store_lag_max"))),
+      el("td", { class: "num" }, cnt(med("plc_lag_max"))), el("td", { class: "num" }, ms(med("store_repl_rtt_p95_ms"))),
+      el("td", { class: "num" }, ms(med("plc_repl_rtt_p95_ms"))));
+    body.append(tr);
+  }
+}
+
 function renderOverview() {
   renderOvTiles();
   renderStrip();
   renderModeTable();
+  renderAppOverview();
   renderResOverview();
   renderTestTable();
   renderDowntimeTable();
@@ -914,7 +1082,7 @@ function showView(view) {
     $(`#view-${v}`).hidden = v !== view;
     $(`#tab-${v}`).setAttribute("aria-selected", String(v === view));
   }
-  if (view === "details") { renderTimeline(); renderResources(); }  // needs a visible box to size the chart
+  if (view === "details") { renderTimeline(); renderApp(); renderResources(); }  // needs a visible box to size the chart
   else renderTrend();
 }
 
@@ -937,6 +1105,7 @@ function renderDetails() {
   renderStore();
   renderOpcua();
   renderSplit();
+  renderApp();
   renderResources();
   renderClaims();
   renderTimeline();
@@ -968,9 +1137,10 @@ async function init() {
   $("#mode-select").addEventListener("change", (e) => { MODE = e.target.value; renderOverview(); });
   $("#res-node").addEventListener("change", renderResources);
   $("#res-metric").addEventListener("change", renderResources);
+  $("#app-metric").addEventListener("change", renderApp);
   $("#event-select").addEventListener("change", renderTimeline);
   $("#run-select").addEventListener("change", (e) => openRun(e.target.value));
-  window.addEventListener("resize", () => { renderTrend(); renderTimeline(); renderResources(); });
+  window.addEventListener("resize", () => { renderTrend(); renderTimeline(); renderApp(); renderResources(); });
 
   try {
     INDEX = await getJSON("data/index.json");

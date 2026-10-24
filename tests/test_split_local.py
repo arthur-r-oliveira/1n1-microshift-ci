@@ -131,6 +131,8 @@ def test_store_split_brain(lab, mode, a_writes, b_writes):
     time.sleep(4)
     v = store_client.verify(acked["node01"] | acked["node02"], {"node01": f"127.0.0.1:{a}", "node02": f"127.0.0.1:{b}"})
     assert v["identical"] and v["duplicates"] == 0
+    st = get(a, "/stats")  # application metrics are reported
+    assert st["writes"] >= a_writes + 10 and st["repl_calls"] > 0 and st["repl_rtt_ms"] is not None
     if mode == "islands":
         assert v["lost_acked"] == 0
     else:
@@ -198,6 +200,7 @@ def test_plc_split_brain(lab, mode, a_writes, b_writes):
     s1, s2 = get(ra, "/status"), get(rb, "/status")
     assert v["identical"]
     assert s1["setpoint"] == s2["setpoint"]
+    assert s1["writes"] >= 3 + a_writes and s1["repl_calls"] > 0 and s1["repl_rtt_ms"] is not None
     if mode == "islands":
         assert v["writes_lost"] == 0
         assert s1["setpoint_conflicts"] >= 1 and s2["setpoint_conflicts"] >= 1

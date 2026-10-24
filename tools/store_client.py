@@ -81,7 +81,8 @@ class Writer:
                 ok, err = code == 200, ("" if code == 200 else f"HTTP {code} {body.get('role', '')}".strip())
             except OSError as e:
                 code, body, ok, err = None, {}, False, type(e).__name__
-            a = {"t": t, "id": rid, "ok": ok, "node": body.get("node") if ok else None,
+            a = {"t": t, "lat_ms": round((time.time() - t) * 1000, 1), "id": rid, "ok": ok,
+                 "node": body.get("node") if ok else None,
                  "seq": body.get("seq"), "epoch": body.get("epoch"),
                  "replicated": body.get("replicated"), "error": err}
             with self._lock:
@@ -130,6 +131,11 @@ class Writer:
     def snapshot(self, since=0.0):
         with self._lock:
             return [a for a in self.attempts if a["t"] >= since]
+
+    def latencies(self):
+        """Round-trip times (ms) of acknowledged writes."""
+        with self._lock:
+            return [a["lat_ms"] for a in self.attempts if a["ok"]]
 
     def acked_ids(self, before=None):
         with self._lock:

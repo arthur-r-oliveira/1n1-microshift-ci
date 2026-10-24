@@ -59,7 +59,8 @@ SL = {"ACTIVE": 255, "STANDBY": 100, "CATCHING_UP": 1}
 
 st = {"role": "STANDBY", "epoch": 0, "counter": 0, "setpoint": 0.0, "catching_up": False,
       "last_notify": 0.0, "peer_role": "UNKNOWN", "peer_sl": 0, "peer_last_sync": 0.0,
-      "peer_acked_seq": 0, "backoff": 50, "lease": 0.0, "conflicts": 0, "discarded": [], "last_catchup_s": None, "last_catchup_ok": None}
+      "peer_acked_seq": 0, "backoff": 50, "lease": 0.0, "conflicts": 0,
+      "writes": 0, "repl_calls": 0, "repl_ms": None, "discarded": [], "last_catchup_s": None, "last_catchup_ok": None}
 OVERLAP = 50  # recent entries re-sent on push/catch-up so a divergence behind the acked seq is found
 journal = []          # journal[i]["seq"] == i + 1
 journal_ids = set()
@@ -287,7 +288,9 @@ def status():
            "conflicts": st["conflicts"], "peer_acked_seq": st["peer_acked_seq"], "discarded": len(st["discarded"]),
            "discarded_ids": [d["id"] for d in st["discarded"][-50:]], "last_catchup_s": st["last_catchup_s"],
            "last_catchup_ok": st["last_catchup_ok"], "peer_role": st["peer_role"],
-           "peer_last_sync": st["peer_last_sync"]}
+           "peer_last_sync": st["peer_last_sync"], "writes": st["writes"], "repl_calls": st["repl_calls"],
+           "repl_rtt_ms": round(st["repl_ms"], 2) if st["repl_ms"] is not None else None,
+           "peer_sync_age_s": round(time.time() - st["peer_last_sync"], 2) if st["peer_last_sync"] else None}
     if ISLANDS:
         pv = isl["peer_vv"]
         out.update(counts=dict(counts), vv=vv(), setpoint_conflicts=isl["sp_conflict_count"],
@@ -331,7 +334,12 @@ async def peer_call(method, arg, timeout):
     try:
         obj = c.get_node(f"ns={nodes['ns']};s=PLC")
         meth = c.get_node(f"ns={nodes['ns']};s=PLC.{method}")
-        return await asyncio.wait_for(obj.call_method(meth, arg), timeout)
+        t0 = time.time()
+        out = await asyncio.wait_for(obj.call_method(meth, arg), timeout)
+        ms = (time.time() - t0) * 1000  # replication round trip, as a moving average
+        st["repl_ms"] = ms if st["repl_ms"] is None else 0.8 * st["repl_ms"] + 0.2 * ms
+        st["repl_calls"] += 1
+        return out
     except Exception:
         await peer_drop()
         raise
@@ -429,6 +437,7 @@ async def set_role(role, source):
 async def m_write_setpoint(parent, value):
     if st["role"] != "ACTIVE" or st["catching_up"]:
         raise BadInvalidState()  # not the active server
+    st["writes"] += 1
     if ISLANDS:
         sid = f"{float(value):.3f}"
         if sid not in journal_ids:  # a retried write of the same value is idempotent

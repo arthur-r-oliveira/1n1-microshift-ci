@@ -83,8 +83,8 @@ flowchart TB
 ## What the pipeline does
 
 1. **Deploy**: Ansible installs MicroShift 4.22 with LVMS, Keepalived (RHEL AppStream), microshift-gitops, a probe app and the replicated store on two RHEL 9.8 nodes.
-2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, verifies that no acknowledged write is lost across failover and failback, splits the nodes apart (split brain) and records the resources each layer uses.
-3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs, results per replication mode, resource usage per layer and review notes on the guidance.
+2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, verifies that no acknowledged write is lost across failover and failback, splits the nodes apart (split brain), and records application metrics (write latency, replication lag and round trip) and the resources each layer uses.
+3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs, results per replication mode, application metrics, resource usage per layer and review notes on the guidance.
 4. **Teardown**: MicroShift, LVMS volumes, GitOps and keepalived are removed after every run (even failed ones), so each run proves a fresh install. One-time host preparation and, by default, the image cache are kept. Dispatch inputs `teardown_before` / `teardown_after` override this.
 
 ## CI pipeline
@@ -173,6 +173,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | `tools/opcua_client.py` | OPC-UA client: subscription, setpoint writes, reconnect; RTO/RPO metrics and journal verification |
 | `tools/store_client.py` | Store client: steady writes through the VIP with retries, verification of both nodes |
 | `tools/run_tests.py` | Test runner. Writes redacted `results/results.json`, `results/junit.xml`, the job summary and evidence. |
+| `tools/app_metrics.py` | Polls the store and PLC status on both nodes during the tests; series and percentiles together with the clients' latencies |
 | `tools/node_sampler.py`, `tools/resources.py` | Resource sampler run on each node during the tests (cgroups, `/proc`), and its runner-side collection and summaries |
 | `tests/` | Unit tests (pytest): replication rules and a localhost split brain in both modes; run in the lint job |
 | `tools/publish.py` | Adds a run to the Pages site |
@@ -237,7 +238,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 ## Reports
 
 Each run produces, all from the redacted results:
-- `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs, replication mode, split-brain metrics, resource usage per layer).
+- `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs, replication mode, split-brain metrics, application metrics, resource usage per layer).
 - `results/junit.xml`: JUnit XML with one suite per test group and one testcase per test ID. Measured values are in `<properties>`, details and evidence in `<system-out>`. It's also uploaded on its own as the `junit-<run_id>` artifact.
 - A job summary table on the GitHub Actions run page.
 - Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.

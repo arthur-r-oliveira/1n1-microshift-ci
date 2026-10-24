@@ -25,6 +25,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import app_metrics  # noqa: E402
 import probe  # noqa: E402
 import resources  # noqa: E402
 import store_client  # noqa: E402
@@ -81,6 +82,7 @@ class Ctx:
         self.mode = env("REPLICATION_MODE", "single-writer")  # split-brain reconciliation under test
         self.splitbrain = {}  # T24 summary
         self.events = []  # (name, t_client) of every disruption, for the resource charts
+        self.latency = {"store_write": [], "plc_write": []}  # client-side round trips (ms)
 
 
 # ---------------------------------------------------------------- helpers
@@ -688,6 +690,7 @@ def stateful_tests(ctx, prober):
                          unacked=len(w.unacked))
     finally:
         w.stop()
+        ctx.latency["store_write"] += w.latencies()
         ctx.event_hook = None
 
     # T16: data survives a pod restart (LVMS PVC)
@@ -730,6 +733,7 @@ def t17_store_partition(ctx, prober):
     took = round(time.time() - t0 - 20, 1)
     v = store_client.verify(w.acked_ids(), store_hosts(ctx))
     w.stop()
+    ctx.latency["store_write"] += w.latencies()
     conflicts = max((store_client.stats(h) or {}).get("conflicts", 0) for h in store_hosts(ctx).values())
     return result("T17", "Replication link loss for 20 s: writes continue, peers converge after (not in doc)",
                   "availability first: acknowledge while the peer is unreachable, replicate later", "-", "info",
@@ -909,6 +913,7 @@ def opcua_tests(ctx, prober):
         res.append(t23_plc_app_failure(ctx, prober, w))
     finally:
         w.stop()
+        ctx.latency["plc_write"] += w.write_ms
         ctx.event_hook = None
     return res
 
@@ -1075,6 +1080,10 @@ def splitbrain_tests(ctx, prober):
     finally:
         for x in writers + stores:
             x.stop()
+        for x in writers:
+            ctx.latency["plc_write"] += x.write_ms
+        for x in stores:
+            ctx.latency["store_write"] += x.latencies()
         ctx.event_hook = None
     contention = (f"VIP held by {', '.join(m['vip_holders_during_split']) or 'none'} during the split "
                   "(both nodes claim it on a flat lab network; in a plant each segment only sees its own node)")
@@ -1178,6 +1187,10 @@ def write_step_summary(doc):
         lines += ["", f"**Stateful store:** {store.get('acked')} acked writes, {store.get('lost')} lost, "
                   f"{store.get('duplicates')} duplicates, failover write gap {store.get('failover_unavailable_s')} s, "
                   f"failback catch-up {store.get('catchup_s')} s"]
+    lat = (doc.get("app_metrics") or {}).get("client") or {}
+    if lat:
+        lines += ["", "**Client latency p50 / p95 (ms):** " + " · ".join(
+            f"{k} {v['p50']} / {v['p95']}" for k, v in sorted(lat.items()) if v)]
     lines += ["", "Dashboard: https://arthur-r-oliveira.github.io/1n1-microshift-ci/"]
     with open(path, "a") as f:
         f.write("\n".join(lines) + "\n")
@@ -1226,6 +1239,8 @@ def main():
     hosts = {"node01": ctx.node0, "node02": ctx.node1}
     t_run = time.time()
     sampler = resources.start(hosts, float(env("RESOURCE_SAMPLE_S", "5")))
+    poll_s = float(env("APP_METRICS_S", "2"))
+    poller = app_metrics.Poller({"node01": ctx.node_ip[ctx.node0], "node02": ctx.node_ip[ctx.node1]}, poll_s).start()
     prober = probe.Prober(probe.default_targets(ctx.vip, ctx.route_host), ctx.interval).start()
 
     def run(group, fn, *a):
@@ -1260,6 +1275,10 @@ def main():
     finally:
         prober.stop()
         usage = resources.collect(hosts, sampler, t_run) if sampler else {}
+        poller.stop()
+        for target in {sm.target for sm in prober.snapshot()}:
+            ctx.latency[f"probe:{target}"] = [sm.latency_ms for sm in prober.snapshot(target) if sm.ok]
+        appm = app_metrics.summarize(poller.rows, t_run, ctx.latency, poll_s)
 
     gating = [t for t in tests if t["status"] in ("pass", "fail")]
     verdict = "fail" if any(t["status"] == "fail" for t in gating) else "pass"
@@ -1286,6 +1305,7 @@ def main():
         "opcua": ctx.opcua,
         "replication_mode": ctx.mode,
         "splitbrain": ctx.splitbrain,
+        "app_metrics": appm,
         "resources": {"t0": t_run, "nodes": usage,
                       "events": [{"name": e["name"], "t": round(e["t"] - t_run, 1)} for e in ctx.events]},
         "errors": errors,

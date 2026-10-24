@@ -16,7 +16,7 @@ That turns the article's statements ("~3 seconds of failover", "transparent fail
 - the 1+1 pattern on RHEL 9 with MicroShift 4.22, keepalived from RHEL AppStream, and microshift-gitops;
 - three workloads: stateless, a replicated store, and a simulated OPC-UA PLC;
 - two ways for the stateful workloads to reconcile after a split brain (**single-writer** and **islands**), alternated per run;
-- the client-side measurements, and resource usage per layer (OS, keepalived, MicroShift, applications);
+- the client-side measurements, application metrics (write latency, replication lag and round trip), and resource usage per layer (OS, keepalived, MicroShift, applications);
 - reporting (dashboard, JUnit, logs).
 
 The current scope is an MVP for the **HA and replication behaviour** of the 1+1 pattern. OPC UA security and compliance, and workload hardening beyond the image defaults, come later.
@@ -165,6 +165,19 @@ Every run records how much CPU, memory, disk IO and network each layer uses on e
 - each test workload.
 
 A stdlib sampler runs on each node as a transient systemd unit at low CPU weight, so nothing is installed. Every 5 s it reads the cgroup v2 counters of the systemd units and pod slices, plus `/proc` for the node totals, NICs and disks. The dashboard shows the per-layer stack over the run, with the disruptions marked, and per-layer medians across runs.
+
+### 4.6 Application metrics
+
+Two views of the same applications:
+- **Client side:** the test clients record the round trip of every acknowledged write (store HTTP writes, PLC `WriteSetpoint` calls) and of every probe request.
+- **Application side:** a poller on the runner reads the store's `/stats` and the PLC's `/status` on both nodes every 2 s. It records:
+  - replication lag;
+  - the time since the last successful peer sync;
+  - the replication round trip, as a moving average;
+  - writes accepted per second;
+  - whether each instance is active.
+
+The dashboard shows them as time series with the disruptions marked, as percentile tables per run, and per replication mode across runs, so the cost of each mode is visible. No metrics stack is installed on the nodes: the poller only reads endpoints the applications already serve.
 
 ## 5. Non-functional design
 

@@ -58,6 +58,8 @@ state = {
     "peer_acked_seq": 0, "peer_reachable": None, "conflicts": 0,
     "catching_up": False, "last_catchup_s": None, "last_catchup_ok": None,
     "started": time.time(), "last_notify": 0.0, "peer_vv": {}, "backoff": 50,
+    # application metrics (GET /stats)
+    "writes": 0, "repl_calls": 0, "repl_ms": None, "peer_ok_at": 0.0,
 }
 
 
@@ -205,12 +207,14 @@ def exchange(timeout):
         return None
     with lock:
         body = {"from": NODE, "mode": MODE, "vv": vv(), "records": i_missing(state["peer_vv"])}
+    t0 = time.time()
     try:
         code, reply = http("POST", f"{PEER_URL}/replicate", body, timeout)
     except (OSError, ValueError):
         state["peer_reachable"] = False
         return None
     state["peer_reachable"] = True
+    repl_ok(t0)
     if code != 200:
         return None
     i_merge(reply.get("records", []))
@@ -234,6 +238,14 @@ def http(method, url, body=None, timeout=1.0):
             return e.code, {}
 
 
+def repl_ok(t0):
+    """Record one successful replication call (round trip as a moving average)."""
+    ms = (time.time() - t0) * 1000
+    state["repl_ms"] = ms if state["repl_ms"] is None else 0.8 * state["repl_ms"] + 0.2 * ms
+    state["repl_calls"] += 1
+    state["peer_ok_at"] = time.time()
+
+
 def push(batch, timeout):
     """Send records to the peer; update peer_acked_seq. True if the peer has them."""
     if not PEER_URL:
@@ -248,6 +260,7 @@ def push(batch, timeout):
         first = batch[0]["seq"] if batch else len(records) + 1
         prev = {"seq": first - 1, "id": records[first - 2]["id"] if first >= 2 else None}
         mine = len(records)
+    t0 = time.time()
     try:
         code, body = http("POST", f"{PEER_URL}/replicate", {"from": NODE, "role": state["role"], "records": batch,
                                                              "prev": prev, "last_seq": mine}, timeout)
@@ -255,6 +268,7 @@ def push(batch, timeout):
         state["peer_reachable"] = False
         return False
     state["peer_reachable"] = True
+    repl_ok(t0)
     with lock:
         if body.get("diverged"):
             state["peer_acked_seq"] = max(0, prev["seq"] - state["backoff"])
@@ -364,6 +378,9 @@ def stats():
             "peer_reachable": state["peer_reachable"], "conflicts": state["conflicts"],
             "catching_up": state["catching_up"], "last_catchup_s": state["last_catchup_s"],
             "last_catchup_ok": state["last_catchup_ok"],
+            "writes": state["writes"], "repl_calls": state["repl_calls"],
+            "repl_rtt_ms": round(state["repl_ms"], 2) if state["repl_ms"] is not None else None,
+            "peer_sync_age_s": round(time.time() - state["peer_ok_at"], 2) if state["peer_ok_at"] else None,
         }
 
 
@@ -455,6 +472,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"seq": rec.get("seq", rec.get("oseq")), "node": NODE, "epoch": rec["epoch"],
                                         "replicated": rec.get("seq", 0) <= state["peer_acked_seq"],
                                         "duplicate": True})
+            state["writes"] += 1
             if ISLANDS:
                 rec = {"origin": NODE, "oseq": len(by_origin.get(NODE, [])) + 1, "id": rid,
                        "epoch": state["epoch"], "ts": round(time.time(), 3), "value": payload.get("value")}
