@@ -16,3 +16,31 @@ data:
     socketserver.ThreadingTCPServer.allow_reuse_address = True
     with socketserver.ThreadingTCPServer(("0.0.0.0", 9000), Handler) as srv:
         srv.serve_forever()
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-conf
+  namespace: failover-probe
+data:
+  nginx.conf: |
+    # failover-probe: serves /html/index.html ("node=<name>") on 8080.
+    # Everything writable lives in /tmp (read-only root filesystem).
+    worker_processes 1;
+    error_log /dev/stderr warn;
+    pid /tmp/nginx.pid;
+    events { worker_connections 256; }
+    http {
+        access_log off;
+        default_type text/plain;
+        client_body_temp_path /tmp/client_body;
+        proxy_temp_path /tmp/proxy;
+        fastcgi_temp_path /tmp/fastcgi;
+        uwsgi_temp_path /tmp/uwsgi;
+        scgi_temp_path /tmp/scgi;
+        server {
+            listen 8080;
+            root /html;
+            index index.html;
+        }
+    }

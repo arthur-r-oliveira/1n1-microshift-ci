@@ -51,7 +51,9 @@ env:
   MICROSHIFT_VERSION: ${{ inputs.microshift_version || '4.22' }}
   APP_DEPLOY_METHOD: ${{ vars.APP_DEPLOY_METHOD || 'argocd' }}
   APP_REPO_URL: git@github.com:${{ github.repository }}.git
-  APP_REVISION: ${{ github.event_name == 'pull_request' && github.head_ref || github.ref_name }}
+  # Argo CD follows this run's exact commit, so a push during a run can't
+  # roll the workloads mid-test.
+  APP_REVISION: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
   KEEPALIVED_VIRTUAL_SERVER: ${{ inputs.keepalived_virtual_server && 'true' || 'false' }}
   ANSIBLE_FORCE_COLOR: "1"
   TEARDOWN_KEEP_IMAGES: ${{ vars.TEARDOWN_KEEP_IMAGES || 'true' }}

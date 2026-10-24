@@ -20,9 +20,11 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        # Red Hat Hardened Images (images.redhat.com): distroless, so no shell;
+        # the index is written with Python.
         - name: write-index
-          image: registry.access.redhat.com/ubi9/ubi-minimal:latest
-          command: ["/bin/sh", "-c", "echo \"node=${NODE_NAME}\" > /html/index.html"]
+          image: registry.access.redhat.com/hi/python:3.15
+          command: ["python3.15", "-c", "import os; open('/html/index.html', 'w').write('node=%s\\n' % os.environ['NODE_NAME'])"]
           env:
             - name: NODE_NAME
               valueFrom:
@@ -33,13 +35,13 @@ spec:
               mountPath: /html
           securityContext: &restricted
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
       containers:
         - name: nginx
-          image: registry.access.redhat.com/ubi9/nginx-124:latest
-          # The S2I image's default command only prints usage; run nginx directly.
-          command: ["nginx", "-g", "daemon off;"]
+          # Image entrypoint: nginx -c /etc/nginx/nginx.conf (ours, mounted below).
+          image: registry.access.redhat.com/hi/nginx:1.30
           ports:
             - name: http
               containerPort: 8080
@@ -50,11 +52,17 @@ spec:
             periodSeconds: 2
           volumeMounts:
             - name: html
-              mountPath: /opt/app-root/src
+              mountPath: /html
+              readOnly: true
+            - name: nginx-conf
+              mountPath: /etc/nginx/nginx.conf
+              subPath: nginx.conf
+            - name: tmp
+              mountPath: /tmp
           securityContext: *restricted
         - name: tcp-responder
-          image: registry.access.redhat.com/ubi9/python-312:latest
-          command: ["python3", "/app/server.py"]
+          image: registry.access.redhat.com/hi/python:3.15
+          command: ["python3.15", "/app/server.py"]
           env:
             - name: NODE_NAME
               valueFrom:
@@ -74,6 +82,11 @@ spec:
       volumes:
         - name: html
           emptyDir: {}
+        - name: tmp
+          emptyDir: {}
         - name: app
           configMap:
             name: tcp-responder
+        - name: nginx-conf
+          configMap:
+            name: nginx-conf

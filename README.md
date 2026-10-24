@@ -131,7 +131,7 @@ sequenceDiagram
 
 ## OPC-UA use case: simulated PLC with server-to-server replication
 
-`apps/opcua-plc/` runs a simulated PLC on each node (Python `asyncua` 2.1.0 on Red Hat's hardened **Project Hummingbird** images: the `python:3.15-builder` init container installs the pinned library, the distroless `python:3.15` runtime runs it with a read-only root filesystem). The active PLC runs the process (a production counter at 10 Hz) and accepts setpoints through the `WriteSetpoint` OPC-UA method. **All replication between the two PLCs uses OPC-UA:**
+`apps/opcua-plc/` runs a simulated PLC on each node (Python `asyncua` 2.1.0 on **Red Hat Hardened Images** ([images.redhat.com](https://images.redhat.com/), pulled from `registry.access.redhat.com/hi/`): the `hi/python:3.15-builder` init container installs the pinned library, the distroless `hi/python:3.15` runtime runs it with a read-only root filesystem). The active PLC runs the process (a production counter at 10 Hz) and accepts setpoints through the `WriteSetpoint` OPC-UA method. **All replication between the two PLCs uses OPC-UA:**
 - **Data:** the active PLC calls `Replicate(...)` on its peer every 100 ms (state) and synchronously for each acknowledged setpoint (journal entry). Both are persisted on each node's LVMS PVC.
 - **Status:** each server publishes its role and the standard **ServiceLevel** (255 active, 100 standby, 1 catching up), plus the peer's status learned over the link (`Peer.Role`, `Peer.ServiceLevel`, `Peer.LastSync`).
 - **Catch-up and conflicts:** a PLC becoming active first calls `GetJournal(since)` on its peer. If the journals diverged (node loss), the entry from the **higher epoch wins**; the loser discards its unreplicated tail and reports it.
@@ -152,9 +152,9 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | `ansible/site.yml` | Roles: `vip_nic`, `microshift`, `keepalived`, `gitops`, `app` |
 | `ansible/storage.yml` | Helper: frees the root VG for LVMS by dropping the `/home` LV (homes move to `/var/home`, `/home` becomes a symlink) |
 | `ansible/teardown.yml` | Removes the MicroShift stack (data, LVMS LVs, packages, keepalived, configs); runs at the end of every CI run |
-| `apps/failover-probe/` | UBI nginx + TCP responder that answer `node=<name>`, exposed as Route :80, NodePort 30080 (HTTP) and 30400 (TCP). Synced by Argo CD on each node. |
-| `apps/opcua-plc/` | Simulated OPC-UA PLC (`src/plc.py`) on Hummingbird images, LVMS PVC, NodePorts 30484 (OPC-UA) and 30485 (role hook). Synced by Argo CD. |
-| `apps/replicated-store/` | Stateful use case: replicated record store (`src/server.py`, stdlib Python on UBI) with an LVMS PVC, NodePort 30500. Synced by Argo CD; per-node peer settings come from Ansible. |
+| `apps/failover-probe/` | nginx (`hi/nginx:1.30`) + Python TCP responder (`hi/python:3.15`) that answer `node=<name>`, exposed as Route :80, NodePort 30080 (HTTP) and 30400 (TCP). Synced by Argo CD on each node. |
+| `apps/opcua-plc/` | Simulated OPC-UA PLC (`src/plc.py`) on Red Hat Hardened Images, LVMS PVC, NodePorts 30484 (OPC-UA) and 30485 (role hook). Synced by Argo CD. |
+| `apps/replicated-store/` | Stateful use case: replicated record store (`src/server.py`, stdlib Python on `hi/python:3.15`) with an LVMS PVC, NodePort 30500. Synced by Argo CD; per-node peer settings come from Ansible. |
 | `tools/probe.py` | Client prober: one request per target every 100 ms, timestamped at send time |
 | `tools/opcua_client.py` | OPC-UA client: subscription, setpoint writes, reconnect; RTO/RPO metrics and journal verification |
 | `tools/store_client.py` | Store client: steady writes through the VIP with retries, verification of both nodes |

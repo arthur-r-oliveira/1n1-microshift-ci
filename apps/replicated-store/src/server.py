@@ -17,7 +17,7 @@ Role signal: keepalived only. Its notify hooks push state changes
 "who is serving" from inside the cluster is not reliable: OVN-Kubernetes can
 answer a pod's request to the VIP locally.)
 
-Stdlib only; runs on registry.access.redhat.com/ubi9/python-312.
+Stdlib only; runs on registry.access.redhat.com/hi/python:3.15 (Red Hat Hardened Images).
 """
 import hashlib
 import json

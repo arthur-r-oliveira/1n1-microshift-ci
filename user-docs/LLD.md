@@ -36,7 +36,7 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 | `ARGOCD_REPO_SSH_KEY` / `ARGOCD_REPO_SSH_KEY_FILE` | Argo CD repository secret (read-only deploy key) | secret / local file |
 | `NTP_SERVERS` | chrony servers | secret |
 | `MICROSHIFT_VERSION` | rhocp repo and package version (default 4.22) | dispatch input |
-| `APP_REPO_URL`, `APP_REVISION` | Argo CD source (SSH URL, branch) | workflow env |
+| `APP_REPO_URL`, `APP_REVISION` | Argo CD source (SSH URL; the run's commit SHA, so a push mid-run doesn't roll the workloads) | workflow env |
 | `KEEPALIVED_VIRTUAL_SERVER` | Renders the article's LVS block literally (default off) | dispatch input |
 | `TEARDOWN_KEEP_IMAGES` | Keep the CRI-O image cache on teardown (default true) | variable |
 
@@ -70,15 +70,15 @@ Rendered from `ansible/roles/keepalived/templates/keepalived.conf.j2`, per node:
 
 ## 3. Workloads (`apps/`, synced by Argo CD)
 
-All three run non-root with `allowPrivilegeEscalation: false`, all capabilities dropped and the RuntimeDefault seccomp profile. The PLC also uses a read-only root filesystem. Per-node settings come from ConfigMaps that Ansible creates outside the synced path.
+All images come from **Red Hat Hardened Images** ([images.redhat.com](https://images.redhat.com/), `registry.access.redhat.com/hi/`, distroless: no shell). Every container runs non-root with `allowPrivilegeEscalation: false`, all capabilities dropped, the RuntimeDefault seccomp profile and a **read-only root filesystem** (an emptyDir provides `/tmp`). Per-node settings come from ConfigMaps that Ansible creates outside the synced path.
 
 ### 3.1 failover-probe
 
-- nginx (`ubi9/nginx-124`): serves `node=<nodeName>`; an init container writes the index.
-- TCP responder (`ubi9/python-312`): port 9000, replies `node=<nodeName>`.
+- nginx (`hi/nginx:1.30`) with our `nginx.conf` (ConfigMap `nginx-conf`: port 8080, root `/html`, pid and temp files in `/tmp`): serves `node=<nodeName>`. The init container (`hi/python:3.15`) writes the index with a Python one-liner.
+- TCP responder (`hi/python:3.15`): port 9000, replies `node=<nodeName>`.
 - Service: NodePort 30080 (HTTP) and 30400 (TCP); Route `failover-probe.apps.ci.local` on port 80.
 
-### 3.2 replicated-store (`apps/replicated-store/src/server.py`, stdlib)
+### 3.2 replicated-store (`apps/replicated-store/src/server.py`, stdlib, `hi/python:3.15`)
 
 - **Data:** `/data/log.jsonl` (append-only, fsync per write) and `/data/meta.json` (epoch). A record is `{seq, id, epoch, origin, ts, value}`.
 - **API (port 8080, NodePort 30500):**
@@ -95,7 +95,7 @@ All three run non-root with `allowPrivilegeEscalation: false`, all capabilities 
 
 ### 3.3 opcua-plc (`apps/opcua-plc/src/plc.py`, asyncua 2.1.0)
 
-- **Images:** the `quay.io/hummingbird/python:3.15-builder` init container runs `pip install --target /deps asyncua==2.1.0`; `quay.io/hummingbird/python:3.15` (distroless) runs the PLC with `PYTHONPATH=/deps`.
+- **Images:** the `registry.access.redhat.com/hi/python:3.15-builder` init container runs `pip install --target /deps asyncua==2.1.0`; `registry.access.redhat.com/hi/python:3.15` (distroless) runs the PLC with `PYTHONPATH=/deps`.
 - **Ports:** OPC-UA 4840 (NodePort 30484); role endpoint 8081 (NodePort 30485, `PUT /role`, `GET /status`).
 - **State:** `/data/state.json` (counter, setpoint, epoch) and `/data/journal.jsonl` (setpoint journal), on an LVMS PVC.
 - **Address space** (namespace `urn:1n1:plc`, string node IDs `PLC.<name>`):

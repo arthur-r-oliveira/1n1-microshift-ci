@@ -24,8 +24,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: store
-          image: registry.access.redhat.com/ubi9/python-312:latest
-          command: ["python3", "-u", "/app/server.py"]
+          # Red Hat Hardened Images (images.redhat.com), distroless Python.
+          image: registry.access.redhat.com/hi/python:3.15
+          command: ["python3.15", "-u", "/app/server.py"]
           env:
             - name: NODE_NAME
               valueFrom:
@@ -50,8 +51,11 @@ spec:
               mountPath: /app
             - name: data
               mountPath: /data
+            - name: tmp
+              mountPath: /tmp
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
       volumes:
@@ -61,3 +65,5 @@ spec:
         - name: data
           persistentVolumeClaim:
             claimName: store-data
+        - name: tmp
+          emptyDir: {}

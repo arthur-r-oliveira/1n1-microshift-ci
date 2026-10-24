@@ -76,7 +76,7 @@ flowchart TB
 | **Argo CD** (microshift-gitops) | One per node; syncs `apps/` from this repository over SSH with a read-only deploy key |
 | **failover-probe** | Stateless: nginx and a TCP responder that answer with the serving node's name (Route :80, NodePorts 30080 and 30400) |
 | **replicated-store** | Stateful example: an append-only log on an LVMS PVC, replicated to the peer over HTTP, with catch-up on failback |
-| **opcua-plc** | Industrial example: a simulated PLC on OPC-UA (Hummingbird images). State, setpoint journal and status are replicated **over OPC-UA**. |
+| **opcua-plc** | Industrial example: a simulated PLC on OPC-UA. State, setpoint journal and status are replicated **over OPC-UA**. |
 | **Test runner** (`tools/run_tests.py`) | Injects failures, measures with the client tools, and writes redacted results, JUnit and evidence |
 | **Dashboard** (`dashboard/`) | Static site: a cross-run overview and per-run deep dive. Published to `gh-pages`, the lab httpd and an artifact. |
 | **CI workflow** | lint → deploy (fresh install) → test → publish → teardown → queue the next run |
@@ -146,6 +146,6 @@ Both stateful workloads follow the same model. The **active** instance (behind t
 | 6 | **Read-only deploy key** for Argo CD (SSH) | Works for private and public repos; access is limited to this repository |
 | 7 | **Fresh install per run** with an always-on teardown | Every run validates the full install path, not only an idempotent re-apply |
 | 8 | **Chained `workflow_dispatch`** plus cron fallback | GitHub doesn't reliably fire frequent cron schedules |
-| 9 | **Hummingbird** images for the PLC (builder for pip, distroless runtime) | Hardened, minimal and signed images; no custom image build or registry needed |
+| 9 | **Red Hat Hardened Images** (images.redhat.com, `registry.access.redhat.com/hi/`) for every workload: distroless runtimes, a builder variant for pip | Hardened, minimal, signed images with SBOMs; read-only root filesystems; no custom image build or registry needed |
 | 10 | IPv6 disabled via **sysctl**, not the kernel argument | OVN-Kubernetes needs `/proc/sys/net/ipv6` |
 | 11 | LVMS space by **dropping the `/home` LV** (`storage.yml`) | The root VG had no free space; homes move to `/var/home` |
