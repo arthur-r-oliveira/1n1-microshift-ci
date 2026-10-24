@@ -13,6 +13,7 @@ The guidance under test is [KCS 7127121](https://access.redhat.com/solutions/712
 - [High-level design (HLD)](user-docs/HLD.md): purpose, architecture, flows, design decisions.
 - [Low-level design (LLD)](user-docs/LLD.md): roles, configuration, workloads, tests, reports, CI.
 - [Operations runbook](user-docs/OPERATIONS.md): running, pausing, secrets, runner, troubleshooting.
+- [Failures observed](user-docs/FAILURES.md): every failure seen so far, its root cause, the fix and the test that guards it.
 - [Glossary and references](user-docs/REFERENCES.md): OPC UA, PLC, industrial edge, VRRP, replication, RTO/RPO, with public sources (Tanenbaum & van Steen, OPC Foundation, IETF, NIST).
 
 ## TL;DR of the guidance ([KCS 7127121](https://access.redhat.com/solutions/7127121))

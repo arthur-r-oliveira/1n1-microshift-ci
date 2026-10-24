@@ -1,0 +1,160 @@
+# Failures observed and how they were resolved
+
+Every failure seen while building and validating the 1+1 MicroShift CI, newest first within each group: what it looked like, how it was found, the root cause, the fix, and how a regression would be caught. Lab identifiers are left out. Review notes for the article itself live in `tools/findings.json` (shown on the dashboard under "Doc findings"); this page also covers the test workloads, the tooling and the lab.
+
+Status: **fixed** (with the guard that catches a regression), **open**, or **by design**.
+
+## Summary
+
+| # | Area | Failure | Status |
+|---|---|---|---|
+| 1 | OPC-UA PLC | Old PLC keeps serving after a planned failover; T18 RTO about 6 s | open (gate 10 s) |
+| 2 | Store | Logs stay diverged after a split (same length, different content) | fixed |
+| 3 | Store, PLC | A standby keeps a tail the active never had | fixed |
+| 4 | Store, PLC | Single-writer journals never converge when the VIP holder has the lower epoch | fixed |
+| 5 | Store, PLC | Loaders stop at the other mode's records after a mode switch | fixed |
+| 6 | Test runner | T24 crashed (`'list' object has no attribute 'items'`) | fixed |
+| 7 | CI | The `*/20` cron fallback still fires while continuous runs are paused | by design (documented) |
+| 8 | Local tooling | `pkill -f` matched its own shell during local tests | fixed (tooling) |
+| 9 | Store, PLC | Both instances ACTIVE at once | fixed |
+| 10 | Store, PLC | Journals diverged after a node loss | fixed |
+| 11 | Lab | Node clocks drifted 2 s apart | fixed |
+| 12 | keepalived | keepalived sent SIGTERM to PID 1 on restart | fixed (workaround) |
+| 13 | Ansible | `keepalived_virtual_server: "false"` rendered the LVS block | fixed |
+| 14 | Teardown | Logical volumes couldn't be removed | fixed |
+| 15 | CI | Teardown skipped on push-triggered runs | fixed |
+| 16 | MicroShift | OVN-Kubernetes crash-looped with IPv6 disabled by kernel argument | fixed |
+| 17 | GitOps | Argo CD couldn't read the private repository | fixed |
+| 18 | CI | GitHub cron didn't fire every 20 minutes | fixed (chaining) |
+| 19 | OPC-UA PLC | A PLC failure on the active node isn't detected | by design (finding) |
+| 20 | Split brain | Both nodes claim the VIP during a split | by design (lab artifact) |
+
+## Replication and application behaviour
+
+### 1. Old PLC keeps serving after a planned failover (open)
+
+- **Symptom:** T18 (planned failover) RTO 5.96–6.73 s on the lab, against 1.7–2.4 s in the earlier CI runs. The client-visible outage stayed at 1.6–1.9 s. Seen in both replication modes.
+- **Found by:** the lab runs of this MVP, with the RTO gate briefly tightened to 5 s.
+- **What happens:** after `systemctl stop microshift` on Node 01, the old PLC stays ACTIVE. It keeps its OPC-UA sessions and acknowledges setpoint writes for about 3.7 s after the trigger (4.8 s before the role lease existed). Meanwhile Node 02 is already active. The client only moves when the old session goes quiet.
+- **Root cause:** not found yet. The old PLC never got keepalived's FAULT notification. A controlled measurement during a MicroShift stop showed the role endpoint (NodePort 30485) answering throughout, and the PLC demoted within 0.1 s. In all 12 earlier CI runs FAULT came within 0.93 s of the trigger; in the failing lab runs it came at about 1.4 s.
+- **Mitigation in place:**
+  - a 3 s role lease, renewed by keepalived's MASTER messages; without a renewal the PLC steps down by itself;
+  - the hooks notify the PLC before the store.
+- **Gate:** `OPCUA_RTO_LIMIT_S` stays at 10 s until the root cause is known. Doc finding added.
+- **Next steps:**
+  - reproduce T18 while recording the PLC's own role log (`oc logs` of the old pod, or `crictl logs` once MicroShift is stopping);
+  - log the notify hook's curl result.
+
+### 2. Store logs stayed diverged after a split (fixed)
+
+- **Symptom:** T24 in single-writer mode: store logs not identical after the heal, 65 acknowledged records lost, 0 reported as discarded. Node 02 counted 65 conflicts but never resolved them.
+- **Root cause:** the active took the standby's `last_seq` as proof that both held the same records. After a split both logs had the same length and different content, so nothing was ever re-sent. The PLC was only saved by its 50-entry re-send overlap, which a longer split would also have defeated.
+- **Fix:**
+  - every push now carries `prev`, the seq and id of the record just before the batch;
+  - on a mismatch the receiver answers "diverged", and the sender backs off (50, 100, 200 …) until the prefix matches, where the standby-defers rule (item 4) resolves the conflict;
+  - the active pushes every 500 ms even when there is nothing new.
+- **Guard:** `tests/test_split_local.py`, case `single-writer` with 60 writes per side (store) and 55 per side (PLC), deeper than any fixed overlap; T24 on the lab.
+
+### 3. A standby kept a tail the active never had (fixed)
+
+- **Symptom:** found by reasoning about item 2, then reproduced on localhost. If only the standby wrote during a split, there is no conflicting sequence number, so its extra records survive the heal and the two logs differ.
+- **Fix:** pushes carry the active's `last_seq`; a standby truncates anything beyond it and reports those records as discarded.
+- **Guard:** `tests/test_split_local.py`, cases `single-writer` with 0 writes on Node 01 and 12 (store) or 6 (PLC) on Node 02.
+
+### 4. Single-writer journals never converged after a split (fixed)
+
+- **Symptom:** in a localhost split test, both PLCs ended with 11 entries each and different contents, and stayed that way.
+- **Root cause:**
+  - during the split Node 02 promotes itself and gets a higher epoch, while Node 01 stays ACTIVE at the lower epoch;
+  - after the heal Node 02 is a standby again, but its split-time entries still win by the "higher epoch wins" rule, and a standby never pushes;
+  - so Node 01 never truncated, and nobody moved.
+- **Fix:** a standby that receives entries from the current ACTIVE always defers to it. The epoch rule still applies while both are active, and during catch-up.
+- **Guard:**
+  - `test_single_writer_standby_defers_to_active_after_split` (PLC);
+  - `test_standby_defers_to_active_after_split` (store);
+  - the localhost split tests; T24.
+
+### 5. Loaders broke after a replication-mode switch (fixed)
+
+- **Symptom:** after switching the lab from islands to single-writer in place (same PVCs):
+  - the PLC crash-looped with `KeyError: 'seq'`;
+  - after the first fix, both stores started empty;
+  - one PLC came back with an empty journal (T22 failed).
+- **Root cause:** each loader stopped at the first record written in the other mode. A store that had loaded nothing then refilled itself through catch-up, which left a duplicated copy of its records in the file.
+- **Fix:** the loaders skip records of the other mode and stop only at a torn tail or a gap.
+- **Guard:**
+  - `test_mode_switch_ignores_the_other_modes_journal` (PLC);
+  - `test_mode_switch_ignores_the_other_modes_records` (store).
+
+CI installs fresh every run, so CI was never affected.
+
+### 9. Both stores (and PLCs) ACTIVE at once (fixed, earlier)
+
+- **Symptom:** both instances reported ACTIVE in steady state.
+- **Root cause:** the applications asked the VIP who was serving. OVN-Kubernetes answered a pod's request to the VIP locally, so each node saw itself.
+- **Fix:** the role comes only from keepalived: notify hooks plus a sync hook every 2 s (`weight 0`, always exits 0).
+- **Guard:** T14 and T24 check for a single ACTIVE.
+
+### 10. Journals diverged after a node loss (fixed, earlier)
+
+- **Symptom:** after T20 (node loss) the PLC journals differed.
+- **Fix:** epochs per promotion, "higher epoch wins" with the loser's tail discarded and reported; a 50-entry overlap on re-send; the convergence check pauses writes so in-flight entries don't count as divergence. Later refined by items 2 to 4.
+- **Guard:** T19, T20, T21.
+
+## Test runner and tooling
+
+### 6. T24 crashed (fixed)
+
+`record_event()` takes a summary dict, and T24 passed a list. The group crashed as `ERR-splitbrain`. The call now has no summary, and runs after the heal so the event's journals cover both the split and the heal.
+
+### 8. `pkill -f` matched its own shell (fixed, local tooling only)
+
+Local test scripts killed leftovers with `pkill -f "src/plc.py"`. The calling shell's command line contained the same text, so the shell killed itself (exit 144). Bracket patterns (`pkill -f "[s]rc/plc.py"`) avoid the self-match. The pytest suite now starts and stops its own processes instead.
+
+## CI and lab
+
+### 7. The cron fallback runs while continuous runs are paused (by design)
+
+`CONTINUOUS_RUNS=false` stops the chained `next` job only. The `*/20 * * * *` schedule still starts runs, and those tear the lab down at the end. A scheduled run did run while continuous runs were paused for the local lab tests of this MVP, and one can start in the middle of a local test. Before testing locally for a long time, also disable the workflow (`gh workflow disable validate.yml`) and enable it again afterwards. See [OPERATIONS.md](OPERATIONS.md).
+
+### 11. Node clocks drifted 2 s apart (fixed)
+
+Cross-node timings in the logs were off by seconds: the lab blocks the public NTP pool. The `timesync` role points chrony at `NTP_SERVERS`, and the deploy fails if the clock isn't synchronized.
+
+### 12. keepalived sent SIGTERM to PID 1 on restart (fixed, workaround)
+
+Once in CI, a keepalived restart with scripts in flight made it signal PID 1; systemd re-executed and dropped D-Bus. The handler now reloads (SIGHUP) instead of restarting, and the scripts use short curl timeouts. Doc finding filed.
+
+### 13. LVS block rendered although disabled (fixed)
+
+`keepalived_virtual_server` arrived as the string `"false"`, which is truthy in Jinja. Fixed with `| bool`.
+
+### 14. Teardown couldn't remove logical volumes (fixed)
+
+kubelet volume mounts were still active after `microshift-cleanup-data`. Teardown unmounts `/var/lib/kubelet/*` first.
+
+### 15. Teardown skipped on push-triggered runs (fixed)
+
+The job condition used a dispatch input, which is null on push and coerced to false. The condition now treats non-dispatch events as "always tear down".
+
+### 16. OVN-Kubernetes crash-looped (fixed)
+
+`ipv6.disable=1` on the kernel command line removes `/proc/sys/net/ipv6`, which OVN-Kubernetes needs. IPv6 is now disabled with sysctls, and the `microshift` role removes the kernel argument (rebooting if it was set).
+
+### 17. Argo CD couldn't read the private repository (fixed)
+
+Applications showed `Unknown`. Argo CD now uses a read-only deploy key over SSH.
+
+### 18. GitHub cron didn't fire every 20 minutes (fixed)
+
+Scheduled runs were skipped or late. Each run now dispatches the next one (`next` job, `GITHUB_TOKEN`); the cron stays as a fallback.
+
+## Behaviour by design, reported as findings
+
+### 19. A PLC failure on the active node isn't detected (finding)
+
+T23 kills the PLC pod on Node 01. keepalived's check looks at MicroShift and the router, not at the application, so the VIP stays and clients wait about 10–11 s for the pod to restart on the same node. A check that also probed the application would fail over instead, at the cost of both nodes going to FAULT if the application fails on both.
+
+### 20. Both nodes claim the VIP during a split (lab artifact)
+
+T24 drops all traffic between the nodes; both become VRRP MASTER and both add the VIP. On the flat lab network that's an address conflict. In a plant each segment only reaches its own node. T24 reports it as information and doesn't gate on it.

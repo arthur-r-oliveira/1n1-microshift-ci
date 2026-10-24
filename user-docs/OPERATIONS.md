@@ -27,7 +27,7 @@ REPLICATION_MODE=islands .venv/bin/python tools/run_tests.py --results-dir resul
 (cd ansible && ansible-playbook teardown.yml)
 ```
 
-**Pause CI before running locally**, otherwise the next CI run tears down what you deployed.
+**Pause CI before running locally**, otherwise the next CI run tears down what you deployed. `CONTINUOUS_RUNS=false` only stops the chaining; the `*/20` cron fallback can still start a run. For a long local session also run `gh workflow disable validate.yml -R $R`, and `gh workflow enable validate.yml -R $R` afterwards.
 
 **Unit tests** (no lab needed, ~20 s): `.venv/bin/python -m pytest -q tests`. They also run in the lint job, so a broken replication rule stops the run before deploy.
 
