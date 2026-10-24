@@ -1,0 +1,11 @@
+# User documentation
+
+Documentation for the 1+1 MicroShift failover CI, which continuously validates [KCS 7127121](https://access.redhat.com/solutions/7127121) on real hardware.
+
+| Document | Read it to… |
+|---|---|
+| [HLD.md](HLD.md) | understand what the system is for, its architecture, main flows and the design decisions behind it |
+| [LLD.md](LLD.md) | change or debug something: Ansible roles, keepalived configuration, the three workloads, the tests and their metrics, reports, the CI workflow |
+| [OPERATIONS.md](OPERATIONS.md) | run it day to day: start and pause runs, view the dashboard, rotate secrets, re-register the runner, troubleshoot known issues |
+
+Suggested order for newcomers: the top-level [README](../README.md) (why and TL;DR of the guidance), then the HLD, then the LLD for the parts you touch. Keep OPERATIONS.md at hand while running it.

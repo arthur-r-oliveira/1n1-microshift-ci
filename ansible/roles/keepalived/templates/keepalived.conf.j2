@@ -1,4 +1,4 @@
-# Managed by Ansible (1n1-microshift-ci). Mirrors docs/1n1-blueprint.md.
+# Managed by Ansible (1n1-microshift-ci). Mirrors KCS 7127121.
 {% set peers = groups['microshift_nodes'] | difference([inventory_hostname]) %}
 {% set subnet = ansible_default_ipv4.network ~ '/' ~ ansible_default_ipv4.prefix %}
 global_defs {

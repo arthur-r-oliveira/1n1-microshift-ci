@@ -6,6 +6,14 @@ Customers running Red Hat build of MicroShift at the edge often ask how to get r
 
 This repository turns that guidance into a pipeline that runs on real hardware. It deploys the pattern from scratch, checks each statement in the article against what actually happens, and publishes the measurements. That lets the article's numbers and steps be re-verified on every MicroShift and RHEL release.
 
+The guidance under test is [KCS 7127121](https://access.redhat.com/solutions/7127121). A local, uncommitted copy of the article (`docs/1n1-blueprint.md`, gitignored) is used only by the link check (T11).
+
+## Documentation
+
+- [High-level design (HLD)](user-docs/HLD.md): purpose, architecture, flows, design decisions.
+- [Low-level design (LLD)](user-docs/LLD.md): roles, configuration, workloads, tests, reports, CI.
+- [Operations runbook](user-docs/OPERATIONS.md): running, pausing, secrets, runner, troubleshooting.
+
 ## TL;DR of the guidance ([KCS 7127121](https://access.redhat.com/solutions/7127121))
 
 - **MicroShift does not natively cluster**: no multi-node clusters, no clustered etcd. For true HA at the edge, use OpenShift's 3-node, Two-Node with Arbiter (TNA) or Two-Node with Fencing (TNF) topologies. These need server-class nodes, and TNF also needs BMCs.
@@ -168,7 +176,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T08 | Transparent failback | start MicroShift on Node 01, measure |
 | T09 | GitOps keeps nodes consistent | Argo CD Synced/Healthy at the same revision; self-heal after drift |
 | T10 | Maintenance on both nodes = outage | simultaneous restart |
-| T11 | Links in the guidance resolve | local runs only |
+| T11 | Links in KCS 7127121 resolve | needs the local article copy, skipped in CI |
 | T12 | Extras (nightly): keepalived stop, 20 s VIP NIC link loss | informational |
 | T13 | Stateful: writes are replicated to the peer | 30 s of writes, both logs identical, lag ≤ 1 s |
 | T14 | Stateful: failover keeps every acknowledged write | writes during `systemctl stop microshift`; 0 lost, 0 duplicates on Node 02 |

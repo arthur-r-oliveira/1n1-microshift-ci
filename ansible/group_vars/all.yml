@@ -12,7 +12,7 @@ microshift_lvms_vg: rhel
 microshift_lvms_spare_gb: 5
 microshift_kubeconfig: /var/lib/microshift/resources/kubeadmin/kubeconfig
 
-# Keepalived (values follow docs/1n1-blueprint.md)
+# Keepalived (values follow KCS 7127121)
 # VRRP adverts run on the management NIC (re-read after MicroShift moves its
 # IP onto br-ex); the VIPs live on a dedicated NIC with no address of its own.
 keepalived_vrrp_interface: "{{ ansible_default_ipv4.interface }}"

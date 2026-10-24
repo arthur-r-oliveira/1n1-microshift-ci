@@ -5,7 +5,7 @@ metadata:
   namespace: failover-probe
 data:
   server.py: |
-    # Plain TCP responder: stands in for "any TCP protocol" (e.g. OPC UA) in the PoC.
+    # Plain TCP responder: stands in for "any TCP protocol" (e.g. OPC UA).
     import os, socketserver
     NODE = os.environ.get("NODE_NAME", "unknown")
 

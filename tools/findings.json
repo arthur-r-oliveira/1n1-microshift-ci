@@ -2,64 +2,76 @@
  "_comment": "Doc review findings for the KCS author. Static review of docs/; measured results live in the test runs.",
  "findings": [
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "minor",
-   "text": "Uses 'ACTIVE' / 'ACTIVE STATE'. Keepalived's VRRP states are MASTER, BACKUP and FAULT, and its logs say 'Entering MASTER STATE'. Use MASTER so readers can match the doc to keepalived.conf and the journal."
+   "text": "Uses 'ACTIVE' / 'ACTIVE STATE'. Keepalived's VRRP states are MASTER, BACKUP and FAULT, and its logs say 'Entering MASTER STATE'. Use MASTER so readers can match the doc to keepalived.conf and the journal.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "major",
-   "text": "'real_server configurations for both nodes … on port 80 for TCP health checks': real_server only exists inside an LVS virtual_server block, which turns on IPVS load balancing of VIP:80. It isn't needed for VRRP failover, and measured here it makes failover slower. With the block (CI runs 23 Oct, enabled by mistake): FAULT 1.5–1.9 s after MicroShift stops, first answer from Node 02 after 2.4–5.2 s. Without it: FAULT 0.03 s, Node 02 answering after 0.9–1.0 s. The block is the likely source of the article's '~3 seconds'. Recommend removing it, or documenting the full virtual_server setup and its cost. CI runs without it by default (keepalived_virtual_server=true tests the doc literally)."
+   "text": "'real_server configurations for both nodes … on port 80 for TCP health checks': real_server only exists inside an LVS virtual_server block, which turns on IPVS load balancing of VIP:80. It isn't needed for VRRP failover, and measured here it makes failover slower. With the block (CI runs 23 Oct, enabled by mistake): FAULT 1.5–1.9 s after MicroShift stops, first answer from Node 02 after 2.4–5.2 s. Without it: FAULT 0.03 s, Node 02 answering after 0.9–1.0 s. The block is the likely source of the article's '~3 seconds'. Recommend removing it, or documenting the full virtual_server setup and its cost. CI runs without it by default (keepalived_virtual_server=true tests the doc literally).",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "major",
-   "text": "The 'health check' link points to greenboot workload health checks, which run at boot to decide whether to roll back an update. That isn't a keepalived vrrp_script. The article should include a sample check script (e.g. 'systemctl is-active microshift' plus a router probe)."
+   "text": "The 'health check' link points to greenboot workload health checks, which run at boot to decide whether to roll back an update. That isn't a keepalived vrrp_script. The article should include a sample check script (e.g. 'systemctl is-active microshift' plus a router probe).",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "major",
-   "text": "Under SELinux enforcing, the vrrp_script must live in /usr/libexec/keepalived/ (type keepalived_unconfined_script_exec_t) or be relabeled, otherwise keepalived can't run it. Also recommend 'enable_script_security' and 'script_user'. Neither is mentioned."
+   "text": "Under SELinux enforcing, the vrrp_script must live in /usr/libexec/keepalived/ (type keepalived_unconfined_script_exec_t) or be relabeled, otherwise keepalived can't run it. Also recommend 'enable_script_security' and 'script_user'. Neither is mentioned.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "minor",
-   "text": "VRRP multicast vs unicast isn't covered. Many virtualized and cloud networks drop VRRP multicast (IP protocol 112), which leaves both nodes MASTER (split brain). Document unicast_src_ip/unicast_peer and the firewalld rule for VRRP when firewalld is active."
+   "text": "VRRP multicast vs unicast isn't covered. Many virtualized and cloud networks drop VRRP multicast (IP protocol 112), which leaves both nodes MASTER (split brain). Document unicast_src_ip/unicast_peer and the firewalld rule for VRRP when firewalld is active.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "minor",
-   "text": "'exiting with status 1' — any non-zero exit fails a vrrp_script. Also, 'systemctl stop microshift' leaves the workload pods running under CRI-O, so the check must test the MicroShift service itself and not only app reachability, or failover won't trigger."
+   "text": "'exiting with status 1' — any non-zero exit fails a vrrp_script. Also, 'systemctl stop microshift' leaves the workload pods running under CRI-O, so the check must test the MicroShift service itself and not only app reachability, or failover won't trigger.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "info",
-   "text": "GitOps: microshift-gitops comes from the gitops-1.x-for-rhel-9 repo and needs a MicroShift restart to deploy Argo CD. Each node runs its own Argo CD and syncs on its own schedule, so the nodes are eventually consistent, not lock-step."
+   "text": "GitOps: microshift-gitops comes from the gitops-1.x-for-rhel-9 repo and needs a MicroShift restart to deploy Argo CD. Each node runs its own Argo CD and syncs on its own schedule, so the nodes are eventually consistent, not lock-step.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/poc-2-node-failover.md",
+   "doc": "KCS 7127121",
    "severity": "info",
-   "text": "Claims 2–3s failover. The blueprint says ~3s. Both are checked against measured client-side downtime (threshold 5s, set with FAILOVER_THRESHOLD_S)."
+   "text": "Claims ~3 s failover for a web service or NodePort. Checked against measured client-side downtime and switch-over time (threshold 5 s, FAILOVER_THRESHOLD_S); see the timing and real_server findings.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "minor",
-   "text": "The Environment section names no tested versions. CI covers MicroShift 4.22 on RHEL 9.8 with keepalived from the rhel-9 AppStream repo (see the run header)."
+   "text": "The Environment section names no tested versions. CI covers MicroShift 4.22 on RHEL 9.8 with keepalived from the rhel-9 AppStream repo (see the run header).",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "minor",
-   "text": "Host prerequisite not covered: MicroShift's OVN-Kubernetes needs the kernel's IPv6 stack present even when IPv6 is unused. Hosts hardened with the 'ipv6.disable=1' kernel argument crash-loop ovnkube-master. Disable IPv6 with sysctl (net.ipv6.conf.all.disable_ipv6=1) instead."
+   "text": "Host prerequisite not covered: MicroShift's OVN-Kubernetes needs the kernel's IPv6 stack present even when IPv6 is unused. Hosts hardened with the 'ipv6.disable=1' kernel argument crash-loop ovnkube-master. Disable IPv6 with sysctl (net.ipv6.conf.all.disable_ipv6=1) instead.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "info",
-   "text": "Measured on 4 vCPU / 16 GB VMs without the LVS block: clients see under 1 s without an answer and Node 02 answers about 1 s after MicroShift stops on Node 01 (Node 01's pods keep serving until the VIP moves). The article's '~3 seconds' is conservative for this setup; see the real_server finding for where the extra time comes from."
+   "text": "Measured on 4 vCPU / 16 GB VMs without the LVS block: clients see under 1 s without an answer and Node 02 answers about 1 s after MicroShift stops on Node 01 (Node 01's pods keep serving until the VIP moves). The article's '~3 seconds' is conservative for this setup; see the real_server finding for where the extra time comes from.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
-   "doc": "docs/1n1-blueprint.md",
+   "doc": "KCS 7127121",
    "severity": "major",
-   "text": "Observed once in CI: while systemd was restarting keepalived (2.2.8-6.el9) and its notify/track scripts were in flight, keepalived's VRRP process sent SIGTERM to PID 1. systemd re-executed and dropped D-Bus connections, so the restart failed. Mitigations used here: apply config changes with 'systemctl reload keepalived' (SIGHUP, no shutdown), and keep scripts far inside their vrrp_script timeout. Worth a Red Hat bug report and a note in the article."
+   "text": "Observed once in CI: while systemd was restarting keepalived (2.2.8-6.el9) and its notify/track scripts were in flight, keepalived's VRRP process sent SIGTERM to PID 1. systemd re-executed and dropped D-Bus connections, so the restart failed. Mitigations used here: apply config changes with 'systemctl reload keepalived' (SIGHUP, no shutdown), and keep scripts far inside their vrrp_script timeout. Worth a Red Hat bug report and a note in the article.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
   }
  ]
 }

@@ -55,6 +55,12 @@ function statusIcon(status) {
   return b;
 }
 
+// Document reference: a link when the item carries doc_url (e.g. KCS 7127121).
+function docRef(item, cls) {
+  if (item.doc_url) return el("a", { href: item.doc_url, class: cls }, item.doc);
+  return el("span", { class: cls }, item.doc);
+}
+
 const fmt = (v, unit = "s") => (v === null || v === undefined ? "—" : `${Number(v).toFixed(2)} ${unit}`.trim());
 const shortSha = (s) => (s ? s.slice(0, 7) : "local");
 
@@ -208,7 +214,7 @@ function renderClaims() {
     const c = el("td", { class: "claim" }, t.claim ? `“${t.claim}”` : "");
     if (t.doc && t.doc !== "-") {
       c.append(el("br"));
-      c.append(el("span", { class: "muted" }, t.doc));
+      c.append(docRef(t, "muted"));
     }
     tr.append(c);
     const st = el("td");
@@ -426,7 +432,9 @@ function renderFindings(findings) {
     li.append(el("span", { class: "sev" }, f.severity));
     const body = el("div");
     body.append(el("div", {}, f.text));
-    body.append(el("div", { class: "doc" }, f.doc));
+    const doc = el("div", { class: "doc" });
+    doc.append(docRef(f, ""));
+    body.append(doc);
     li.append(body);
     ul.append(li);
   }

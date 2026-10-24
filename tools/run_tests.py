@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Validate the claims in docs/1n1-blueprint.md and docs/poc-2-node-failover.md
-against the live 1+1 MicroShift + Keepalived deployment.
+"""Validate the claims in KCS 7127121 (How to achieve Redundancy and implement a
+1+1 Keepalived Failover with MicroShift?) against the live 1+1 MicroShift +
+Keepalived deployment.
 
 Runs from the CI runner, which also plays the client role: it reaches the
 nodes over SSH (as root) and measures failover through the VIP with probe.py.
@@ -33,8 +34,10 @@ except ImportError:
     opcua_client = None
 
 REPO = Path(__file__).resolve().parent.parent
-BLUEPRINT = "docs/1n1-blueprint.md"
-POC = "docs/poc-2-node-failover.md"
+KCS = "KCS 7127121"
+KCS_URL = "https://access.redhat.com/solutions/7127121"
+# Optional local, uncommitted copy of the article; only used by the link check (T11).
+LOCAL_COPY = "docs/1n1-blueprint.md"
 KUBECONFIG = "/var/lib/microshift/resources/kubeadmin/kubeconfig"
 OC = f"oc --kubeconfig {KUBECONFIG}"
 
@@ -176,6 +179,8 @@ def result(tid, title, claim, doc, status, details="", value=None, unit=None, th
     now = time.time()
     r = {"id": tid, "title": title, "claim": claim, "doc": doc, "status": status, "details": details,
          "group": CURRENT["group"], "duration_s": round(now - CURRENT["since"], 2)}
+    if doc == KCS:
+        r["doc_url"] = KCS_URL
     CURRENT["since"] = now
     if value is not None:
         r["value"] = value
@@ -300,7 +305,7 @@ def t01_keepalived_source(ctx):
         ev.append(f"{ctx.names[h]}: {vendor} from {repo}")
     return result("T01", "Keepalived comes from the Red Hat distribution",
                   "supported provided all components — especially Keepalived — are used from the Red Hat distribution",
-                  BLUEPRINT, "pass" if ok else "fail", "; ".join(ev), evidence=ev)
+                  KCS, "pass" if ok else "fail", "; ".join(ev), evidence=ev)
 
 
 def t02_independent_nodes(ctx):
@@ -311,7 +316,7 @@ def t02_independent_nodes(ctx):
         ev.append(f"{h.split('.')[0]}: {len(nodes)} node(s) {' '.join(nodes)}")
     return result("T02", "MicroShift instances are independent single-node clusters",
                   "MicroShift does not natively support multi-node clusters or clustered etcd",
-                  BLUEPRINT, "pass" if ok else "fail", "; ".join(ev), evidence=ev)
+                  KCS, "pass" if ok else "fail", "; ".join(ev), evidence=ev)
 
 
 def t03_roles(ctx):
@@ -338,7 +343,7 @@ def t03_roles(ctx):
     return result("T03", "Node 01 is primary (100), Node 02 backup (99), VIP on Node 01",
                   "Node 01 is configured as ACTIVE with a higher priority (e.g., 100); Node 02 is configured as "
                   "BACKUP with a lower priority (e.g., 99)",
-                  BLUEPRINT, "pass" if all(checks.values()) else "fail", "; ".join(ev), evidence=ev)
+                  KCS, "pass" if all(checks.values()) else "fail", "; ".join(ev), evidence=ev)
 
 
 def failover_tests(ctx, prober):
@@ -361,7 +366,7 @@ def failover_tests(ctx, prober):
         lat, status, details = None, "fail", "no 'Entering FAULT STATE' in node01 journal"
     res.append(result("T04", "Failing health check puts Node 01 into FAULT state",
                       "This script failing (exiting with status 1) is enough to trigger a failover … Node 01 enters "
-                      "FAULT STATE, removes its VIPs", BLUEPRINT, status, details, lat, "s", limit,
+                      "FAULT STATE, removes its VIPs", KCS, status, details, lat, "s", limit,
                       evidence=[s for _, s in filter(None, [script, fault])]))
 
     # T05 / T06: client-perceived failover time
@@ -374,8 +379,8 @@ def failover_tests(ctx, prober):
     res.append(r5)
     np_worst = max((tg["nodeport-http"], tg["nodeport-tcp"]), key=lambda x: x["downtime_s"])
     r6 = failover_result(ctx, "T06", "NodePort traffic (HTTP and raw TCP) fails over within threshold",
-                         "Ingress and Egress traffic for NodePort … any TCP protocol would work and show failover",
-                         np_worst, ev["switched"], doc=POC)
+                         "approximately 3 seconds from the client's perspective for a simple web service or client "
+                         "NodePort", np_worst, ev["switched"])
     r6["targets"] = {k: tg[k] for k in ("nodeport-http", "nodeport-tcp")}
     res.append(r6)
 
@@ -387,7 +392,7 @@ def failover_tests(ctx, prober):
     res.append(result("T07", "Backup takes the VIP and sends gratuitous ARPs",
                       "BACKUP Node 02 detects this, takes over the VIP, transitions to ACTIVE STATE, and sends "
                       "gratuitous ARPs to update network caches",
-                      BLUEPRINT, "pass" if master and (garp_j or garp_pkts) and vip_holders(ctx) == [ctx.node1]
+                      KCS, "pass" if master and (garp_j or garp_pkts) and vip_holders(ctx) == [ctx.node1]
                       else "fail",
                       f"MASTER on node02: {'yes' if master else 'no'}; GARP in journal: {'yes' if garp_j else 'no'}; "
                       f"GARP packets captured: {len(garp_pkts)}", evidence=evidence))
@@ -402,14 +407,14 @@ def failover_tests(ctx, prober):
     status = "pass" if back and worst["downtime_s"] <= ctx.threshold else "fail"
     res.append(result("T08", "Service switches back to Node 01 when MicroShift is restarted",
                       "When MicroShift is restarted on the original ACTIVE node, service transparently switches back "
-                      "to it", BLUEPRINT, status,
+                      "to it", KCS, status,
                       f"VIP back on node01: {'yes' if back else 'no'}; worst downtime {worst['downtime_s']}s, "
                       f"switch-back {worst['switch_s']}s after start",
                       worst["downtime_s"], "s", ctx.threshold, extra={"targets": fb["targets"]}))
     return res
 
 
-def failover_result(ctx, tid, title, claim, m, switched, doc=BLUEPRINT):
+def failover_result(ctx, tid, title, claim, m, switched, doc=KCS):
     d = m["downtime_s"]
     status = "pass" if switched and d <= ctx.threshold else "fail"
     return result(tid, title, claim, doc, status,
@@ -422,7 +427,7 @@ def t09_gitops(ctx):
     if ctx.deploy_method != "argocd":
         return [result("T09", "GitOps keeps both nodes consistent",
                        "A GitOps agent can be implemented on both nodes to ensure applications are consistently "
-                       "deployed", BLUEPRINT, "skip", f"APP_DEPLOY_METHOD={ctx.deploy_method}")]
+                       "deployed", KCS, "skip", f"APP_DEPLOY_METHOD={ctx.deploy_method}")]
     q = (f"{OC} -n openshift-gitops get application failover-probe -o "
          "jsonpath='{.status.sync.status} {.status.health.status} {.status.sync.revision}'")
 
@@ -436,7 +441,7 @@ def t09_gitops(ctx):
     ev = [f"node01: {' '.join(s0)}", f"node02: {' '.join(s1)}"]
     res = [result("T09", "Both nodes converge on the same Git revision via Argo CD",
                   "A GitOps agent can be implemented on both nodes to ensure applications are consistently deployed "
-                  "and configured across independent MicroShift nodes", BLUEPRINT,
+                  "and configured across independent MicroShift nodes", KCS,
                   "pass" if synced and same else "fail", "; ".join(ev), evidence=ev,
                   extra={"revision": s0[2]})]
 
@@ -448,7 +453,7 @@ def t09_gitops(ctx):
     took = round(time.time() - t0, 1)
     res.append(result("T09b", "Argo CD restores drift on a node (self-heal)",
                       "helps maintain configuration consistency, since clustered etcd is not feasible",
-                      BLUEPRINT, "pass" if healed else "fail",
+                      KCS, "pass" if healed else "fail",
                       f"deployment deleted on node02, restored in {took}s" if healed else "not restored in 300s",
                       took if healed else None, "s"))
     return res
@@ -484,7 +489,7 @@ def t10_simultaneous_maintenance(ctx, prober):
                 f"(restart shorter than the {ctx.check_interval}s check interval or pods kept serving)")
     return result("T10", "Restarting MicroShift on both nodes at once causes an outage",
                   "The check script fails during this period — avoid running maintenance on both nodes "
-                  "simultaneously", BLUEPRINT, status,
+                  "simultaneously", KCS, status,
                   f"{note}; client downtime {m['downtime_s']}s; recovered: {'yes' if recovered else 'no'}",
                   m["downtime_s"], "s")
 
@@ -494,40 +499,34 @@ INTERNAL_HOSTS = ("docs.google.com", "redhat.atlassian.net", "issues.redhat.com"
 
 
 def t11_links(ctx):
-    res = []
-    for doc in (BLUEPRINT, POC):
-        if not (REPO / doc).exists():
-            # docs/ is not part of the repository; only checked where it exists.
-            res.append(result("T11" + ("a" if doc == BLUEPRINT else "b"), f"Links in {Path(doc).name} resolve",
-                              "documentation links are valid and customer-accessible", doc, "skip",
-                              "document not available on this runner"))
+    title = f"Links in {KCS} resolve"
+    claim = "documentation links are valid and customer-accessible"
+    if not (REPO / LOCAL_COPY).exists():
+        # The article copy is not part of the repository; only checked where it exists.
+        return [result("T11", title, claim, KCS, "skip", "no local copy of the article on this runner")]
+    text = (REPO / LOCAL_COPY).read_text()
+    urls = list(dict.fromkeys(LINK_RE.findall(text)))
+    bad, internal, blocked, ev = [], [], [], []
+    for u in urls:
+        host = urllib.request.urlparse(u).hostname or ""
+        if host in INTERNAL_HOSTS:
+            # Never echo internal URLs; the host is enough to act on.
+            internal.append(u)
+            ev.append(f"INTERNAL link on {host}")
             continue
-        text = (REPO / doc).read_text()
-        urls = list(dict.fromkeys(LINK_RE.findall(text)))
-        # The blueprint's private notes are not customer facing; check them separately.
-        bad, internal, blocked, ev = [], [], [], []
-        for u in urls:
-            host = urllib.request.urlparse(u).hostname or ""
-            if host in INTERNAL_HOSTS:
-                # Never echo internal URLs; the host is enough to act on.
-                internal.append(u)
-                ev.append(f"INTERNAL link on {host}")
-                continue
-            code, final = check_url(u)
-            redirected = final and final.rstrip("/") != u.rstrip("/")
-            if code in (401, 403, 429):
-                # docs.redhat.com and others reject automated clients; that
-                # says nothing about the link itself.
-                blocked.append(u)
-            elif code is None or code >= 400:
-                bad.append(u)
-            ev.append(f"{code or 'ERR'} {u}" + (f" -> {final}" if redirected else ""))
-        status = "fail" if bad else ("warn" if internal or blocked else "pass")
-        res.append(result("T11" + ("a" if doc == BLUEPRINT else "b"), f"Links in {Path(doc).name} resolve",
-                          "documentation links are valid and customer-accessible", doc, status,
-                          f"{len(urls)} links: {len(bad)} broken, {len(blocked)} not verifiable (bot protection), "
-                          f"{len(internal)} internal-only", evidence=ev))
-    return res
+        code, final = check_url(u)
+        redirected = final and final.rstrip("/") != u.rstrip("/")
+        if code in (401, 403, 429):
+            # docs.redhat.com and others reject automated clients; that
+            # says nothing about the link itself.
+            blocked.append(u)
+        elif code is None or code >= 400:
+            bad.append(u)
+        ev.append(f"{code or 'ERR'} {u}" + (f" -> {final}" if redirected else ""))
+    status = "fail" if bad else ("warn" if internal or blocked else "pass")
+    return [result("T11", title, claim, KCS, status,
+                   f"{len(urls)} links: {len(bad)} broken, {len(blocked)} not verifiable (bot protection), "
+                   f"{len(internal)} internal-only", evidence=ev)]
 
 
 def check_url(u):
@@ -621,7 +620,7 @@ def stateful_tests(ctx, prober):
         ok = v["identical"] and v["lost_acked"] == 0 and v["duplicates"] == 0 and max_lag <= 20
         res.append(result("T13", "Writes on the active node are replicated to the peer",
                           "For stateful applications in a 1+1 MicroShift setup, data replication and failover are "
-                          "the application's responsibility", BLUEPRINT, "pass" if ok else "fail",
+                          "the application's responsibility", KCS, "pass" if ok else "fail",
                           f"{v['acked']} acked writes, both nodes identical: {v['identical']}, lost {v['lost_acked']}, "
                           f"duplicates {v['duplicates']}, max replication lag {max_lag} records (limit 20 = 1 s)",
                           max_lag, "records", 20))
@@ -641,7 +640,7 @@ def stateful_tests(ctx, prober):
         ok = lost == 0 and dup == 0 and single
         res.append(result("T14", "Failover keeps every acknowledged write",
                           "data replication and failover are the application's responsibility, since there is no "
-                          "shared storage and etcd is not replicated", BLUEPRINT, "pass" if ok else "fail",
+                          "shared storage and etcd is not replicated", KCS, "pass" if ok else "fail",
                           f"node02 {st1.get('role')} (epoch {st1.get('epoch')}), node01 {st0f.get('role')}; acked writes "
                           f"missing on node02 {lost}, duplicates {dup}; writes unavailable for {fo_unavail}s",
                           fo_unavail, "s", extra={"store": {"lost": lost, "duplicates": dup}}))
@@ -666,7 +665,7 @@ def stateful_tests(ctx, prober):
         ok = caught_up and v["identical"] and v["lost_acked"] == 0 and v["duplicates"] == 0
         res.append(result("T15", "Failback: Node 01 catches up from Node 02 before serving",
                           "When MicroShift is restarted on the original ACTIVE node, service transparently switches "
-                          "back to it", BLUEPRINT, "pass" if ok else "fail",
+                          "back to it", KCS, "pass" if ok else "fail",
                           f"node01 had all earlier writes before its first ack: {caught_up}; catch-up "
                           f"{st0.get('last_catchup_s')}s; final logs identical: {v['identical']}, lost {v['lost_acked']}, "
                           f"duplicates {v['duplicates']}; writes unavailable for {fb_unavail}s",
@@ -818,7 +817,7 @@ def opcua_tests(ctx, prober):
         ctx.opcua["planned failover"] = m
         ok = m["rto_s"] is not None and m["rto_s"] <= limit and m["rpo_increments"] == 0 and m["writes_lost"] == 0
         res.append(result("T18", "OPC-UA: planned failover keeps process state and writes",
-                          claim, BLUEPRINT, "pass" if ok else "fail",
+                          claim, KCS, "pass" if ok else "fail",
                           f"RTO {m['rto_s']}s, outage {m['outage_s']}s, session recovery {m['session_recovery_s']}s, "
                           f"RPO {m['rpo_increments']} increments ({m['rpo_s']}s), writes lost {m['writes_lost']}, "
                           f"standby mirror lag before {mirror_lag}", m["rto_s"], "s", limit, extra={"opcua": m}))
@@ -838,7 +837,7 @@ def opcua_tests(ctx, prober):
               and m["writes_lost"] == 0 and v["converged"])
         res.append(result("T19", "OPC-UA: failback catches up over OPC-UA, no data lost",
                           "When MicroShift is restarted on the original ACTIVE node, service transparently switches "
-                          "back to it", BLUEPRINT, "pass" if ok else "fail",
+                          "back to it", KCS, "pass" if ok else "fail",
                           f"outage {m['outage_s']}s (switch-back {m['rto_s']}s after MicroShift start), RPO "
                           f"{m['rpo_increments']} increments, writes lost {m['writes_lost']}, journals identical "
                           f"{v['converged']}, conflicts {v['conflicts']}", m["outage_s"], "s", limit,
@@ -862,7 +861,7 @@ def opcua_tests(ctx, prober):
         ctx.opcua["node loss"] = m
         ok = m["rto_s"] is not None and m["rto_s"] <= limit
         res.append(result("T20", "OPC-UA: node loss (crash-like), RTO and measured RPO",
-                          claim, BLUEPRINT, "pass" if ok else "fail",
+                          claim, KCS, "pass" if ok else "fail",
                           f"RTO {m['rto_s']}s (limit {limit:g}s), outage {m['outage_s']}s, RPO {m['rpo_increments']} increments "
                           f"({m['rpo_s']}s) and {m['writes_lost']} writes lost, conflicts {m['conflicts']}, "
                           f"journals converged after recovery {v['converged']}", m["rto_s"], "s", limit,
