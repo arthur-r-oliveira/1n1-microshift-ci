@@ -6,8 +6,12 @@ const SERIES = [
   { key: "nodeport-tcp", label: "NodePort TCP :30400", color: "--series-3" },
 ];
 // Timeline rows: the probe targets plus the stateful store's writes.
-const TIMELINE_ROWS = [...SERIES, { key: "store-write", label: "Store writes :30500" }];
+const TIMELINE_ROWS = [...SERIES, { key: "store-write", label: "Store writes :30500" },
+  { key: "opcua-data", label: "OPC-UA data :30484" }];
 const EVENTS = {
+  "opcua-failover": "OPC-UA: planned failover",
+  "opcua-failback": "OPC-UA: planned failback",
+  "opcua-nodeloss": "OPC-UA: node loss (crash-like)",
   "store-failover": "Stateful: failover while writing",
   "store-failback": "Stateful: failback (catch-up)",
   failover: "Failover: stop MicroShift on Node 01",
@@ -165,6 +169,29 @@ function renderStore() {
     tile("Pod restart keeps data", st.restart_preserved === undefined ? "—" : st.restart_preserved ? "yes" : "no", "",
       "LVMS PVC", st.restart_preserved ? "pass" : st.restart_preserved === false ? "fail" : null),
   );
+}
+
+function renderOpcua() {
+  const card = $("#opcua-card");
+  const body = $("#opcua-table tbody");
+  body.replaceChildren();
+  const o = RUN?.opcua;
+  card.hidden = !o || !Object.keys(o).length;
+  if (card.hidden) return;
+  const sec = (v) => (v === null || v === undefined ? "—" : `${Number(v).toFixed(2)} s`);
+  for (const [scenario, m] of Object.entries(o)) {
+    const tr = el("tr");
+    tr.append(el("td", {}, scenario));
+    tr.append(el("td", { class: "num" }, sec(m.rto_s)));
+    tr.append(el("td", { class: "num" }, sec(m.outage_s)));
+    tr.append(el("td", { class: "num" }, sec(m.session_recovery_s)));
+    const rpo = m.rpo_increments === undefined || m.rpo_increments === null ? (m.max_journal_lag !== undefined ? `lag ${m.max_journal_lag} writes` : "—")
+      : `${m.rpo_increments} incr. (${Number(m.rpo_s).toFixed(1)} s)`;
+    tr.append(el("td", { class: "num" }, rpo));
+    tr.append(el("td", { class: "num" }, m.writes_lost === undefined ? "—" : String(m.writes_lost)));
+    tr.append(el("td", { class: "num" }, m.conflicts === undefined ? "—" : String(m.conflicts)));
+    body.append(tr);
+  }
 }
 
 function renderClaims() {
@@ -492,6 +519,9 @@ function renderOvTiles() {
       runs.length ? (pass === runs.length ? "pass" : "fail") : null),
     statTile("Web failover downtime, median", quantile(web, 0.5)?.toFixed(2), "s",
       `p95 ${quantile(web, 0.95)?.toFixed(2) ?? "—"} s · doc claims ~3 s`),
+    statTile("OPC-UA failover RTO, median", quantile(runs.map((r) => r.opcua_rto_failover_s), 0.5)?.toFixed(2), "s",
+      `node loss: median ${quantile(runs.map((r) => r.opcua_rto_nodeloss_s), 0.5)?.toFixed(2) ?? "—"} s · RPO ${
+        quantile(runs.map((r) => r.opcua_rpo_nodeloss_s), 0.5)?.toFixed(1) ?? "—"} s`),
     statTile("Lost acknowledged writes", lostRuns.length ? lost : null, "",
       `stateful store, ${lostRuns.length} runs`, lostRuns.length ? (lost === 0 ? "pass" : "fail") : null),
     statTile("Last run", last ? `#${last.run_number || last.run_id}` : null, "",
@@ -639,6 +669,7 @@ function renderDetails() {
   renderRunMeta();
   renderTiles();
   renderStore();
+  renderOpcua();
   renderClaims();
   renderTimeline();
   renderHistory();

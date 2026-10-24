@@ -96,6 +96,14 @@
       <div class="tiles" id="store-tiles"></div>
     </section>
 
+    <section class="card" id="opcua-card" hidden>
+      <h2>OPC-UA simulated PLC: RTO / RPO</h2>
+      <p class="muted">An OPC-UA client on the bastion subscribes to the PLC through the VIP (100 ms) and writes a setpoint every second. The two PLCs replicate state, setpoint journal and status to each other over OPC-UA. RTO = fault → first data from the new server; RPO = counter increments and acknowledged writes lost.</p>
+      <div class="table-wrap"><table id="opcua-table"><thead><tr>
+        <th>Scenario</th><th class="num">RTO</th><th class="num">Outage</th><th class="num">Session recovery</th><th class="num">RPO (process)</th><th class="num">Writes lost</th><th class="num">Conflicts</th>
+      </tr></thead><tbody></tbody></table></div>
+    </section>
+
     <section class="card">
       <h2>What the client saw</h2>
       <p class="muted">Each tick is one request (every 100 ms) to the VIP, colored by the node that answered. Time 0 = disruption triggered.</p>

@@ -12,3 +12,16 @@ metadata:
   namespace: {{ store_namespace }}
 data:
   PEER_URL: http://{{ hostvars[peer].ansible_default_ipv4.address }}:{{ store_nodeport }}
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ plc_namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: plc-peer
+  namespace: {{ plc_namespace }}
+data:
+  PEER_OPCUA: opc.tcp://{{ hostvars[peer].ansible_default_ipv4.address }}:{{ plc_nodeport }}/

@@ -69,3 +69,8 @@ app_route_host: failover-probe.apps.ci.local
 # and for replication between the two instances.
 store_namespace: replicated-store
 store_nodeport: 30500
+# Simulated OPC-UA PLC: OPC-UA for clients and the peer PLC, plus the
+# keepalived role hook port.
+plc_namespace: opcua-plc
+plc_nodeport: 30484
+plc_role_nodeport: 30485

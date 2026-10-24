@@ -35,6 +35,10 @@ def summary(r):
         "tests": {t["id"]: {k: v for k, v in (("s", t["status"]), ("v", t.get("value")), ("u", t.get("unit")))
                             if v is not None} for t in r["tests"]},
         "store_catchup_s": (r.get("store") or {}).get("catchup_s"),
+        "opcua_rto_failover_s": ((r.get("opcua") or {}).get("planned failover") or {}).get("rto_s"),
+        "opcua_rto_failback_s": ((r.get("opcua") or {}).get("planned failback") or {}).get("rto_s"),
+        "opcua_rto_nodeloss_s": ((r.get("opcua") or {}).get("node loss") or {}).get("rto_s"),
+        "opcua_rpo_nodeloss_s": ((r.get("opcua") or {}).get("node loss") or {}).get("rpo_s"),
     }
 
 

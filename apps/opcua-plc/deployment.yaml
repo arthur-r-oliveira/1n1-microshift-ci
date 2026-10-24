@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: opcua-plc
+  namespace: opcua-plc
+  labels:
+    app: opcua-plc
+spec:
+  replicas: 1
+  # RWO volume: never run two pods against the same PVC.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: opcua-plc
+  template:
+    metadata:
+      labels:
+        app: opcua-plc
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Hardened builder image (has pip) installs the pinned OPC-UA stack;
+        # the distroless runtime image below only runs it.
+        - name: deps
+          image: quay.io/hummingbird/python:3.15-builder
+          command: ["python3.15", "-m", "pip", "install", "--no-cache-dir", "--target", "/deps", "asyncua==2.1.0"]
+          env:
+            - name: HOME
+              value: /tmp
+          volumeMounts:
+            - name: deps
+              mountPath: /deps
+            - name: tmp
+              mountPath: /tmp
+          securityContext: &hardened
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      containers:
+        - name: plc
+          image: quay.io/hummingbird/python:3.15
+          command: ["python3.15", "/app/plc.py"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: PYTHONPATH
+              value: /deps
+            - name: DATA_DIR
+              value: /data
+          # PEER_OPCUA differs per node; Ansible writes this ConfigMap.
+          envFrom:
+            - configMapRef:
+                name: plc-peer
+          ports:
+            - name: opcua
+              containerPort: 4840
+            - name: role
+              containerPort: 8081
+          readinessProbe:
+            tcpSocket:
+              port: opcua
+            periodSeconds: 2
+          volumeMounts:
+            - name: app
+              mountPath: /app
+            - name: deps
+              mountPath: /deps
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          securityContext: *hardened
+      volumes:
+        - name: app
+          configMap:
+            name: plc-app
+        - name: deps
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: data
+          persistentVolumeClaim:
+            claimName: plc-data

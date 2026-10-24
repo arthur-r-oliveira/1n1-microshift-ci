@@ -55,13 +55,13 @@
         src: "{{ playbook_dir }}/../apps/{{ item }}/"
         dest: "/etc/microshift/{{ item }}/"
         mode: "0644"
-      loop: [failover-probe, replicated-store]
+      loop: [failover-probe, replicated-store, opcua-plc]
 
     - name: Apply manifests
       ansible.builtin.command: >-
         oc --kubeconfig {{ microshift_kubeconfig }}
         apply -k /etc/microshift/{{ item }}/
-      loop: [failover-probe, replicated-store]
+      loop: [failover-probe, replicated-store, opcua-plc]
       register: app_apply
       changed_when: "'configured' in app_apply.stdout or 'created' in app_apply.stdout"
 
@@ -72,6 +72,7 @@
   loop:
     - { ns: "{{ app_namespace }}", name: failover-probe }
     - { ns: "{{ store_namespace }}", name: replicated-store }
+    - { ns: "{{ plc_namespace }}", name: opcua-plc }
   register: app_rollout
   until: app_rollout.rc == 0
   retries: 30

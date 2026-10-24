@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: opcua-plc
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+# The hash suffix rolls the pod whenever plc.py changes.
+configMapGenerator:
+  - name: plc-app
+    files:
+      - plc.py=src/plc.py

@@ -27,6 +27,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import probe  # noqa: E402
 import store_client  # noqa: E402
 
+try:
+    import opcua_client  # noqa: E402  (needs asyncua; group 'opcua' is skipped without it)
+except ImportError:
+    opcua_client = None
+
 REPO = Path(__file__).resolve().parent.parent
 BLUEPRINT = "docs/1n1-blueprint.md"
 POC = "docs/poc-2-node-failover.md"
@@ -68,6 +73,7 @@ class Ctx:
         self.node_ip = {}  # host -> management IP (direct NodePort access)
         self.event_hook = None  # optional: t_client -> (summary lines, transition lines)
         self.store = {}  # stateful use case summary for the dashboard
+        self.opcua = {}  # OPC-UA scenarios: RTO/RPO per scenario
 
 
 # ---------------------------------------------------------------- helpers
@@ -723,6 +729,165 @@ def t17_store_partition(ctx, prober):
                   max_lag, "records")
 
 
+# --------------------------------------------------------------- OPC-UA
+
+def plc_status(ctx, h, timeout=2.0):
+    try:
+        with urllib.request.urlopen(f"http://{ctx.node_ip[h]}:30485/status", timeout=timeout) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+
+def plc_lines(ctx):
+    out = []
+    for i, h in enumerate((ctx.node0, ctx.node1), 1):
+        st = plc_status(ctx, h) or {}
+        out.append(f"plc node{i:02d}: role {st.get('role')}, ServiceLevel {st.get('sl')}, epoch {st.get('epoch')}, "
+                   f"counter {st.get('counter')}, journal {st.get('last_seq')}, peer-acked {st.get('peer_acked_seq')}, "
+                   f"conflicts {st.get('conflicts')}, last catch-up {st.get('last_catchup_s')}s ok={st.get('last_catchup_ok')}")
+    return out
+
+
+def wait_plc_roles(ctx, active, timeout=120):
+    def ok():
+        s0, s1 = plc_status(ctx, ctx.node0), plc_status(ctx, ctx.node1)
+        if not (s0 and s1):
+            return False
+        want = {ctx.node0: "ACTIVE" if active == ctx.node0 else "STANDBY",
+                ctx.node1: "ACTIVE" if active == ctx.node1 else "STANDBY"}
+        return s0["role"] == want[ctx.node0] and s1["role"] == want[ctx.node1]
+    return wait_until(ok, timeout, 1)
+
+
+def opcua_hosts(ctx):
+    return {"node01": ctx.node_ip[ctx.node0], "node02": ctx.node_ip[ctx.node1]}
+
+
+def opcua_event(ctx, w, name, ev, from_host, to_host, settle=3.0):
+    """Wait for the client to be served by `to_host`, then collect metrics."""
+    to_node = ctx.names[to_host]
+    wait_until(lambda: w.served_by(to_node, settle), 120, 0.5)
+    m = w.metrics(ev["t_client"], ctx.names[from_host], to_node)
+    ctx.timelines.setdefault(name, {})["opcua-data"] = w.timeline(ev["t_client"] - 3, time.time())
+    return m
+
+
+def isolate_cmd(iface, peer_ip, seconds, link_down):
+    """Timed (systemd-run) cut of VRRP + PLC/store replication from/to the peer,
+    optionally with the VIP NIC down: a node-loss as seen by the peer."""
+    rules = [f"INPUT -p vrrp -s {peer_ip} -j DROP", f"OUTPUT -p vrrp -d {peer_ip} -j DROP",
+             f"-t raw PREROUTING -p tcp -s {peer_ip} -m multiport --dports 30484,30485,30500 -j DROP"]
+    add = "; ".join(f"iptables {r.replace('INPUT', '-I INPUT', 1).replace('OUTPUT', '-I OUTPUT', 1).replace('-t raw PREROUTING', '-t raw -I PREROUTING', 1)}" for r in rules)
+    dele = "; ".join(f"iptables {r.replace('INPUT', '-D INPUT', 1).replace('OUTPUT', '-D OUTPUT', 1).replace('-t raw PREROUTING', '-t raw -D PREROUTING', 1)}" for r in rules)
+    if link_down:
+        add, dele = f"ip link set {iface} down; {add}", f"{dele}; ip link set {iface} up"
+    return f"systemd-run --unit=ci-isolate-{int(time.time())} /bin/sh -c '{add}; sleep {seconds}; {dele}'"
+
+
+def opcua_tests(ctx, prober):
+    """T18-T21: simulated OPC-UA PLC with server-to-server replication."""
+    if opcua_client is None:
+        return [result("T18", "OPC-UA tests", "", "-", "skip", "asyncua not installed on the runner")]
+    res, n0, n1 = [], ctx.names[ctx.node0], ctx.names[ctx.node1]
+    ensure_baseline(ctx, prober)
+    if not wait_plc_roles(ctx, ctx.node0):
+        raise RuntimeError("PLC not ACTIVE on node01 / STANDBY on node02: " + "; ".join(plc_lines(ctx)))
+    w = opcua_client.Watcher(ctx.vip).start()
+    ctx.event_hook = lambda t0: (plc_lines(ctx), w.transitions(t0, t0 - 3))
+    claim = ("For stateful applications in a 1+1 MicroShift setup, data replication and failover are the "
+             "application's responsibility")
+    try:
+        wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
+        time.sleep(8)  # steady state: a few setpoint writes, hot-standby mirror
+        st0, st1 = plc_status(ctx, ctx.node0) or {}, plc_status(ctx, ctx.node1) or {}
+        mirror_lag = (st0.get("counter") or 0) - (st1.get("counter") or 0)
+
+        # T18: planned failover
+        ev = disruption(ctx, prober, "opcua-failover", "systemctl stop microshift", ctx.node0, ctx.node1)
+        m = opcua_event(ctx, w, "opcua-failover", ev, ctx.node0, ctx.node1)
+        v = opcua_client.verify_writes(w.acked_ids(), {"node02": ctx.node_ip[ctx.node1]})
+        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], mirror_lag_increments=mirror_lag)
+        ctx.opcua["planned failover"] = m
+        ok = m["rto_s"] is not None and m["rto_s"] <= 5 and m["rpo_increments"] == 0 and m["writes_lost"] == 0
+        res.append(result("T18", "OPC-UA: planned failover keeps process state and writes",
+                          claim, BLUEPRINT, "pass" if ok else "fail",
+                          f"RTO {m['rto_s']}s, outage {m['outage_s']}s, session recovery {m['session_recovery_s']}s, "
+                          f"RPO {m['rpo_increments']} increments ({m['rpo_s']}s), writes lost {m['writes_lost']}, "
+                          f"standby mirror lag before {mirror_lag}", m["rto_s"], "s", 5, extra={"opcua": m}))
+
+        # T19: planned failback
+        time.sleep(5)
+        ev = disruption(ctx, prober, "opcua-failback", "systemctl start microshift", ctx.node0, ctx.node0)
+        m = opcua_event(ctx, w, "opcua-failback", ev, ctx.node1, ctx.node0)
+        time.sleep(2)
+        v = opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))
+        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["identical"])
+        ctx.opcua["planned failback"] = m
+        ok = (m["rto_s"] is not None and m["rto_s"] <= 5 and m["rpo_increments"] == 0 and m["writes_lost"] == 0
+              and v["identical"])
+        res.append(result("T19", "OPC-UA: failback catches up over OPC-UA, no data lost",
+                          "When MicroShift is restarted on the original ACTIVE node, service transparently switches "
+                          "back to it", BLUEPRINT, "pass" if ok else "fail",
+                          f"RTO {m['rto_s']}s, outage {m['outage_s']}s, RPO {m['rpo_increments']} increments, "
+                          f"writes lost {m['writes_lost']}, journals identical {v['identical']}, conflicts {v['conflicts']}",
+                          m["rto_s"], "s", 5, extra={"opcua": m}))
+
+        # T20: node loss (crash-like): VIP NIC down + VRRP and replication cut, 20 s
+        ensure_baseline(ctx, prober)
+        wait_plc_roles(ctx, ctx.node0, 60)
+        wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
+        ip0, ip1 = ctx.node_ip[ctx.node0], ctx.node_ip[ctx.node1]
+        out(ctx.node1, isolate_cmd(ctx.vip_iface, ip0, 20, False))  # peer drops node01's traffic too
+        ev = disruption(ctx, prober, "opcua-nodeloss", isolate_cmd(ctx.vip_iface, ip1, 20, True),
+                        ctx.node0, ctx.node1)
+        m = opcua_event(ctx, w, "opcua-nodeloss", ev, ctx.node0, ctx.node1)
+        time.sleep(25)  # isolation ends; node01 returns and takes the VIP back (preempt)
+        wait_until(lambda: w.served_by(n0, 3), 120, 1)
+        wait_plc_roles(ctx, ctx.node0, 60)
+        time.sleep(3)
+        v = opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))
+        m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["identical"])
+        ctx.opcua["node loss"] = m
+        ok = m["rto_s"] is not None and m["rto_s"] <= 10
+        res.append(result("T20", "OPC-UA: node loss (crash-like), RTO and measured RPO",
+                          claim, BLUEPRINT, "pass" if ok else "fail",
+                          f"RTO {m['rto_s']}s (limit 10s), outage {m['outage_s']}s, RPO {m['rpo_increments']} increments "
+                          f"({m['rpo_s']}s) and {m['writes_lost']} writes lost, conflicts {m['conflicts']}, "
+                          f"journals identical after recovery {v['identical']}", m["rto_s"], "s", 10,
+                          extra={"opcua": m}))
+
+        # T21: replication link cut (VIP stays), writes continue, peers converge
+        ensure_baseline(ctx, prober)
+        wait_plc_roles(ctx, ctx.node0, 60)
+        t0 = time.time()
+        for h, peer_ip in ((ctx.node0, ip1), (ctx.node1, ip0)):
+            rule = f"PREROUTING -p tcp -s {peer_ip} --dport 30484 -j DROP"
+            out(h, f"systemd-run --unit=ci-plc-cut-{int(t0)} /bin/sh -c "
+                   f"'iptables -t raw -I {rule}; sleep 20; iptables -t raw -D {rule}'")
+        max_lag = 0
+        while time.time() - t0 < 22:
+            s0 = plc_status(ctx, ctx.node0) or {}
+            max_lag = max(max_lag, (s0.get("last_seq") or 0) - (s0.get("peer_acked_seq") or 0))
+            time.sleep(1)
+        converged = wait_until(lambda: opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))["identical"],
+                               30, 2)
+        took = round(time.time() - t0 - 20, 1)
+        v = opcua_client.verify_writes(w.acked_ids(), opcua_hosts(ctx))
+        m = {"max_journal_lag": max_lag, "converged_after_s": took if converged else None,
+             "writes_lost": v["writes_lost"], "conflicts": v["conflicts"]}
+        ctx.opcua["replication link cut"] = m
+        res.append(result("T21", "OPC-UA: replication link cut for 20 s, peers converge after",
+                          "availability first: acknowledge while the peer is unreachable, replicate later", "-", "info",
+                          f"max journal lag {max_lag} writes, converged {took}s after the link returned: {converged}, "
+                          f"writes lost {v['writes_lost']}, conflicts {v['conflicts']}", max_lag, "writes",
+                          extra={"opcua": m}))
+    finally:
+        w.stop()
+        ctx.event_hook = None
+    return res
+
+
 # ------------------------------------------------------------------- main
 
 def environment_info(ctx):
@@ -824,10 +989,11 @@ def main():
     ap.add_argument("--results-dir", default="results")
     ap.add_argument("--extras", action="store_true", help="run disruptive scenarios beyond the docs (T12)")
     ap.add_argument("--only", help="comma-separated test groups: "
-                                   "static,failover,stateful,gitops,maintenance,links,extras")
+                                   "static,failover,stateful,opcua,gitops,maintenance,links,extras")
     args = ap.parse_args()
     ctx = Ctx(args)
-    groups = set((args.only or "static,failover,stateful,gitops,maintenance,links" + (",extras" if args.extras else ""))
+    groups = set((args.only or "static,failover,stateful,opcua,gitops,maintenance,links"
+                  + (",extras" if args.extras else ""))
                  .split(","))
 
     started = datetime.datetime.now(datetime.timezone.utc)
@@ -856,12 +1022,13 @@ def main():
         run("static", t03_roles, ctx)
         run("failover", failover_tests, ctx, prober)
         run("stateful", stateful_tests, ctx, prober)
+        run("opcua", opcua_tests, ctx, prober)
         run("gitops", t09_gitops, ctx)
         run("maintenance", t10_simultaneous_maintenance, ctx, prober)
         run("links", t11_links, ctx)
         run("extras", t12_extras, ctx, prober)
         run("extras", t17_store_partition, ctx, prober)
-        if groups & {"failover", "stateful", "maintenance", "extras"}:
+        if groups & {"failover", "stateful", "opcua", "maintenance", "extras"}:
             try:
                 ensure_baseline(ctx, prober)
             except Exception as e:
@@ -891,6 +1058,7 @@ def main():
         "timelines": ctx.timelines,
         "logs": ctx.logs,
         "store": ctx.store,
+        "opcua": ctx.opcua,
         "errors": errors,
     }
     raw_json = json.dumps(doc, indent=1)
