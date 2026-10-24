@@ -38,7 +38,8 @@ SL = {"ACTIVE": 255, "STANDBY": 100, "CATCHING_UP": 1}
 
 st = {"role": "STANDBY", "epoch": 0, "counter": 0, "setpoint": 0.0, "catching_up": False,
       "last_notify": 0.0, "peer_role": "UNKNOWN", "peer_sl": 0, "peer_last_sync": 0.0,
-      "peer_acked_seq": 0, "conflicts": 0, "last_catchup_s": None, "last_catchup_ok": None}
+      "peer_acked_seq": 0, "conflicts": 0, "discarded": [], "last_catchup_s": None, "last_catchup_ok": None}
+OVERLAP = 50  # recent entries re-sent on push/catch-up so a divergence behind the acked seq is found
 journal = []          # journal[i]["seq"] == i + 1
 journal_ids = set()
 nodes = {}            # name -> asyncua Node
@@ -88,17 +89,48 @@ def append_entry(e):
     journal_ids.add(e["id"])
 
 
+def truncate(seq):
+    """Drop journal entries from `seq` on (diverged tail); keep them as discarded."""
+    dropped = journal[seq - 1:]
+    del journal[seq - 1:]
+    tmp = JOURNAL_PATH + ".tmp"
+    with open(tmp, "w") as f:
+        for e in journal:
+            f.write(json.dumps(e, separators=(",", ":")) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, JOURNAL_PATH)
+    journal_ids.clear()
+    journal_ids.update(e["id"] for e in journal)
+    st["discarded"] += [{"id": e["id"], "seq": e["seq"], "epoch": e["epoch"], "origin": e["origin"]} for e in dropped]
+    log(f"journal diverged at seq {seq}: discarded {len(dropped)} entries from epoch {dropped[0]['epoch']}")
+
+
 def apply_entries(entries):
+    """Apply replicated entries. On a divergence the entry from the higher epoch
+    wins: the loser's tail is discarded (and reported), so journals converge."""
     for e in sorted(entries, key=lambda x: x["seq"]):
         if e["seq"] <= len(journal):
-            if journal[e["seq"] - 1]["id"] != e["id"]:
-                st["conflicts"] += 1
-            continue
+            mine = journal[e["seq"] - 1]
+            if mine["id"] == e["id"]:
+                continue
+            st["conflicts"] += 1
+            if e["epoch"] > mine["epoch"]:
+                truncate(e["seq"])
+            else:
+                continue  # ours wins; the peer truncates when it gets our entries
         if e["seq"] != len(journal) + 1:
             return False  # gap; sender resends from our last seq
         if e["id"] in journal_ids:
-            st["conflicts"] += 1
-            continue
+            # Same value already accepted at another position (client retry
+            # across the switch): keep one copy, the later epoch's position wins.
+            old = next(j for j in journal if j["id"] == e["id"])
+            if e["epoch"] > old["epoch"]:
+                truncate(old["seq"])
+                if e["seq"] != len(journal) + 1:
+                    return False
+            else:
+                continue
         append_entry(e)
         st["setpoint"] = e["value"]
     return True
@@ -125,7 +157,8 @@ def status():
     role = "CATCHING_UP" if st["catching_up"] else st["role"]
     return {"node": NODE, "role": role, "sl": SL[role], "epoch": st["epoch"], "counter": st["counter"],
             "setpoint": st["setpoint"], "last_seq": len(journal), "conflicts": st["conflicts"],
-            "peer_acked_seq": st["peer_acked_seq"], "last_catchup_s": st["last_catchup_s"],
+            "peer_acked_seq": st["peer_acked_seq"], "discarded": len(st["discarded"]),
+            "discarded_ids": [d["id"] for d in st["discarded"][-50:]], "last_catchup_s": st["last_catchup_s"],
             "last_catchup_ok": st["last_catchup_ok"]}
 
 
@@ -188,19 +221,21 @@ async def replicator():
     while True:
         await asyncio.sleep(0.1)
         if st["role"] == "ACTIVE" and not st["catching_up"]:
-            await push(journal[st["peer_acked_seq"]:st["peer_acked_seq"] + 200], 0.5)
+            start = max(0, st["peer_acked_seq"] - OVERLAP)
+            await push(journal[start:st["peer_acked_seq"] + 200], 0.5)
 
 
 async def catch_up():
     t0, ok = time.time(), False
     try:
         for _ in range(50):
-            body = json.loads(await peer_call("GetJournal", ua.Variant(len(journal), ua.VariantType.Int64), 1.0))
+            since = max(0, len(journal) - OVERLAP)  # overlap: find a diverged tail too
+            body = json.loads(await peer_call("GetJournal", ua.Variant(since, ua.VariantType.Int64), 1.0))
             st["peer_role"], st["peer_sl"] = body["status"]["role"], body["status"]["sl"]
             apply_entries(body["entries"])
             # The process value continues from the highest counter either side has seen.
             st["counter"] = max(st["counter"], body["status"]["counter"])
-            if not body["entries"] or body["status"]["last_seq"] <= len(journal):
+            if len(body["entries"]) < 500 or body["status"]["last_seq"] <= len(journal):
                 ok = True
                 break
     except Exception:

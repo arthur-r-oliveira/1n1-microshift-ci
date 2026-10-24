@@ -47,6 +47,7 @@ env:
   VIP2_ADDRESS: ${{ secrets.VIP2_ADDRESS }}
   VIP2_ENABLED: ${{ vars.VIP2_ENABLED || 'false' }}
   VIP_INTERFACE: ${{ vars.VIP_INTERFACE || 'ens224' }}
+  NTP_SERVERS: ${{ secrets.NTP_SERVERS }}
   MICROSHIFT_VERSION: ${{ inputs.microshift_version || '4.22' }}
   APP_DEPLOY_METHOD: ${{ vars.APP_DEPLOY_METHOD || 'argocd' }}
   APP_REPO_URL: git@github.com:${{ github.repository }}.git

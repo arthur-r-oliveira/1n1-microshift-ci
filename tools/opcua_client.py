@@ -63,7 +63,7 @@ def journal(host):
 class Watcher:
     """Background OPC-UA client (own asyncio loop in a thread)."""
 
-    def __init__(self, vip, write_every=1.0, stale_after=1.0):
+    def __init__(self, vip, write_every=1.0, stale_after=0.5):
         self.host = vip
         self.write_every = write_every
         self.stale_after = stale_after

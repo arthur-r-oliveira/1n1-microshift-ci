@@ -1,0 +1,33 @@
+---
+# Synchronised clocks matter here: failover timings and the keepalived/PLC
+# logs of both nodes are compared on one timeline. The lab blocks the public
+# NTP pool, so the servers come from NTP_SERVERS (kept out of the repo).
+- name: Configure chrony servers
+  when: timesync_servers | length > 0
+  block:
+    - name: Use the configured NTP servers instead of the public pool
+      ansible.builtin.blockinfile:
+        path: /etc/chrony.conf
+        marker: "# {mark} 1n1-microshift-ci NTP servers"
+        insertbefore: BOF
+        block: |
+          {% for s in timesync_servers %}
+          server {{ s }} iburst
+          {% endfor %}
+      register: timesync_conf
+
+    - name: Restart chronyd to pick up the servers
+      ansible.builtin.systemd_service:
+        name: chronyd
+        state: restarted
+      when: timesync_conf is changed  # noqa: no-handler -- the step below needs the new sources now
+
+    - name: Wait for a usable time source, then step the clock
+      ansible.builtin.shell: |
+        set -o pipefail
+        chronyc waitsync 30 0 0 1 >/dev/null 2>&1 || true
+        chronyc -a makestep >/dev/null
+        chronyc tracking | awk -F': ' '/Leap status/{print $2}'
+      register: timesync_state
+      changed_when: false
+      failed_when: "'Normal' not in timesync_state.stdout"

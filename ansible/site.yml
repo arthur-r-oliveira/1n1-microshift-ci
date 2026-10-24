@@ -10,6 +10,7 @@
           - keepalived_active_vips | length > 0
         fail_msg: PULL_SECRET and VIP_ADDRESS must be set in the environment.
   roles:
+    - timesync
     - vip_nic
     - microshift
     - keepalived

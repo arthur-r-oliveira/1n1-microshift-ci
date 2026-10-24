@@ -1,0 +1,2 @@
+---
+timesync_servers: "{{ (lookup('ansible.builtin.env', 'NTP_SERVERS') | default('', true)).replace(',', ' ').split() }}"
