@@ -185,20 +185,44 @@ jobs:
           retention-days: 30
 
   publish:
-    needs: test
-    # Publish failing runs too; skip PRs so the dashboard tracks main.
-    if: always() && github.event_name != 'pull_request' && needs.test.result != 'skipped' && needs.test.result != 'cancelled'
+    needs: [lint, deploy, test]
+    # Publish every run of main, including those that stopped before the tests
+    # (lint or deploy failed): they count against the pass rate. Never for
+    # pull requests, so they can't reach the lab runner.
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.test.result != 'cancelled'
     runs-on: [self-hosted, ushift-lab]
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # publish.py tells each run's test-definition version from git ancestry
       - name: Toolchain
         run: tools/ci-setup.sh
       - uses: actions/download-artifact@v4
+        if: needs.test.result == 'success' || needs.test.result == 'failure'
+        continue-on-error: true  # the test job may have failed before writing results
         with:
           name: results-${{ github.run_id }}
           path: results
+      - name: Results of a run that stopped before the tests
+        env:
+          LINT: ${{ needs.lint.result }}
+          DEPLOY: ${{ needs.deploy.result }}
+          MODE_INPUT: ${{ inputs.replication_mode || 'auto' }}
+        run: |
+          if [ ! -f results/results.json ]; then
+            # Same rule as the deploy job: odd run numbers single-writer, even islands.
+            REPLICATION_MODE="$MODE_INPUT"
+            if [ "$REPLICATION_MODE" = auto ]; then
+              if [ $(( ${{ github.run_number }} % 2 )) -eq 1 ]; then REPLICATION_MODE=single-writer; else REPLICATION_MODE=islands; fi
+            fi
+            export REPLICATION_MODE
+            if [ "$LINT" != success ]; then stage=lint; elif [ "$DEPLOY" != success ]; then stage=deploy; else stage=test; fi
+            python tools/publish.py --stub "$stage" results/results.json
+          fi
       - name: Check out gh-pages
         run: |
           if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then

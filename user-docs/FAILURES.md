@@ -33,6 +33,9 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 23 | Test runner | T04 passed on any FAULT, whatever caused it | fixed |
 | 24 | Doc findings | LVS timing finding rested on five unrecorded runs | withdrawn, re-test pending |
 | 25 | Store, PLC | After a heal the split-promoted side could overwrite the VIP holder's writes; discards double-counted | fixed |
+| 26 | Deploy | `router-default exceeded its progress deadline`: 3 runs stopped at deploy on 26 Oct, cause not captured | open (diagnostics added) |
+| 27 | Dashboard | Pass rates looked worse and better than they were: red "Fail 99%" badges, runs that stopped early missing, old and new test definitions mixed | fixed |
+| 28 | Test runner | T09/T09b failed without saying what diverged; run #212's Node 02 failure left no evidence | fixed (evidence), cause of #212 open |
 
 ## Replication and application behaviour
 
@@ -162,7 +165,40 @@ CI installs fresh every run, so CI was never affected.
 
 Local test scripts killed leftovers with `pkill -f "src/plc.py"`. The calling shell's command line contained the same text, so the shell killed itself (exit 144). Bracket patterns (`pkill -f "[s]rc/plc.py"`) avoid the self-match. The pytest suite now starts and stops its own processes instead.
 
+### 27. Dashboard pass rates misread the runs (fixed)
+
+- **Symptom:** on 26 Oct the overview showed tests that failed once in 191 runs as a red **"✕ Fail 99%"**, and a pass rate of "98%, 4 failed" that left out several failed runs. Medians such as T20's 1.32 s didn't match the current test, which measures about 3.7 s.
+- **Root causes:**
+  - the badge was red and labelled "Fail" whenever a test had any failure;
+  - the `publish` job needed the `test` job, so runs that stopped at lint or deploy were never published (#201, #216, #221, #226 among runs #200–#233);
+  - medians mixed runs from before and after `7b659e8`, which changed what T04, T05, T06, T20 and T24 measure.
+- **Fix:**
+  - pass-rate badges are green only without failures, yellow for occasional ones, and red when the latest run failed or fewer than 90 % passed. The count is shown ("1 of 46 not passed");
+  - `publish` now runs for every run of `main` that wasn't cancelled. A run without results gets a stub (verdict `error`, the stage that failed), drawn as its own cell colour and counted against the pass rate;
+  - `tools/test_versions.json` names the commit where each test-definition version starts. `publish.py` stamps every run with its version from git ancestry, backfilling older runs, and the overview defaults to the current version. Five runs from before the repository was recreated have no known commit and stay unversioned.
+- **Guard:** `tests/test_publish.py` (stub, versions, badges).
+
+### 28. T09/T09b failed without evidence of what diverged (fixed, cause of #212 open)
+
+- **Symptom:** T09 failed in runs #50 (24 Oct) and #212 (26 Oct) with one node "OutOfSync Healthy" at the same Git revision as the other. The test recorded only the application's status: no resource, no Argo CD message. In #212 T09b also failed ("not restored in 300 s"), and T05/T06 show Node 02 never answered (119.5 s of client downtime). So Node 02 was unhealthy for the whole run, and nothing recorded why. #50 also had every failover group crash with "baseline not reached".
+- **Fix:** on failure, T09 adds the out-of-sync resources (kind, namespace, name, sync and health status), Argo CD's conditions and its last operation message for each node that isn't Synced/Healthy. T09b adds the same for Node 02, plus the workload's objects and recent events.
+- **Open:** why Node 02 failed in #212. The next occurrence will carry the evidence.
+
 ## CI and lab
+
+### 26. Deploy stopped: `router-default exceeded its progress deadline` (open)
+
+- **Symptom:** runs #216, #221 and #226 (26 Oct, `167c39f`) stopped in the deploy job on both nodes: `oc rollout status deployment/router-default` reported `exceeded its progress deadline` after 30 retries. That's 3 of about 28 runs that day. Teardown worked, and the next runs passed. All three started before any pull-secret change.
+- **Evidence:** none beyond the message. The task didn't capture pod status or events, and the runs weren't published (item 27).
+- **Change:** when the router or DNS wait fails, the `microshift` role now dumps:
+  - all pods;
+  - `describe` and events for `openshift-ingress` and `openshift-dns`;
+  - the node conditions;
+  - the ingress/DNS images in CRI-O;
+  - MicroShift's recent errors.
+
+  It then fails as before, and the run is published as stopped at deploy.
+- **Open:** root cause. Candidates to check against the next dump: slow or failed image pull, the router's readiness probe, or OVN on a node still settling.
 
 ### 7. The cron fallback runs while continuous runs are paused (by design)
 

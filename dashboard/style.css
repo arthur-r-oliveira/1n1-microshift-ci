@@ -167,3 +167,6 @@ td .key { display: inline-block; width: 14px; height: 2px; vertical-align: middl
 .event-mark { stroke: var(--text-secondary); stroke-width: 1; stroke-dasharray: 3 3; }
 #res-table td .key, #ov-res td .key { width: 10px; height: 10px; border-radius: 2px; }
 tr.total td { font-weight: 600; }
+/* A run that stopped before the tests (lint or deploy failed): status "serious", with its own icon and label. */
+.badge.error .ico { background: var(--serious); }
+.cell-error { background: var(--serious); }

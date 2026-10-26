@@ -49,8 +49,8 @@ const EVENTS = {
   "keepalived-stop": "Extra: keepalived stopped on Node 01",
   "link-loss": "Extra: Node 01 VIP NIC link down 20 s",
 };
-const STATUS_LABEL = { pass: "Pass", fail: "Fail", warn: "Warning", skip: "Skipped", info: "Info" };
-const STATUS_ICON = { pass: "✓", fail: "✕", warn: "!", skip: "–", info: "i" };
+const STATUS_LABEL = { pass: "Pass", fail: "Fail", warn: "Warning", skip: "Skipped", info: "Info", error: "Error" };
+const STATUS_ICON = { pass: "✓", fail: "✕", warn: "!", skip: "–", info: "i", error: "■" };
 const SVGNS = "http://www.w3.org/2000/svg";
 
 let INDEX = { runs: [] };
@@ -133,6 +133,10 @@ function renderVerdict() {
   const b = badge(RUN.verdict);
   b.classList.add("big");
   v.append(b);
+  if (RUN.verdict === "error") {
+    v.append(el("span", {}, `stopped in the ${RUN.failed_stage || "?"} job before any test ran; see the workflow run`));
+    return;
+  }
   v.append(el("span", {}, `${counts.pass || 0} pass · ${counts.fail || 0} fail · ${counts.warn || 0} warning · ${(counts.info || 0) + (counts.skip || 0)} info/skipped`));
   const env = RUN.environment || {};
   v.append(el("span", { class: "muted" }, `MicroShift ${env.microshift || "?"} · keepalived ${env.keepalived || "?"} · ${env.rhel || ""}`));
@@ -790,6 +794,7 @@ function renderHistory() {
     tr.append(el("td", {}, r.started.slice(0, 16).replace("T", " ")));
     const st = el("td");
     st.append(badge(r.verdict));
+    if (r.failed_stage) st.append(el("span", { class: "muted" }, ` ${r.failed_stage}`));
     tr.append(st);
     const mode = el("td");
     mode.append(el("span", { class: "mode-tag" }, r.replication_mode || "single-writer"));
@@ -807,6 +812,7 @@ function renderHistory() {
 
 let RANGE_H = 168;  // hours; 0 = all runs
 let MODE = "";  // replication mode filter; "" = both
+let VER = null;  // test-definition version filter; null = all versions
 
 const runMode = (r) => r.replication_mode || "single-writer";
 
@@ -816,8 +822,32 @@ function inTime() {
   return INDEX.runs.filter((r) => Date.parse(r.started) >= cut);
 }
 
+function inVersion(runs) {
+  return VER === null ? runs : runs.filter((r) => r.tests_version === VER);
+}
+
 function inRange() {
-  return inTime().filter((r) => !MODE || runMode(r) === MODE);
+  return inVersion(inTime()).filter((r) => !MODE || runMode(r) === MODE);
+}
+
+// Pass-rate status: green only without failures; yellow for occasional ones;
+// red when the latest run failed or fewer than 90% passed.
+function rateStatus(ok, total, lastFailed) {
+  if (!total) return null;
+  if (ok === total) return "pass";
+  return lastFailed || ok / total < 0.9 ? "fail" : "warn";
+}
+
+function rateCell(ok, total, lastFailed) {
+  const td = el("td", { class: "num" });
+  const st = rateStatus(ok, total, lastFailed);
+  if (!st) {
+    td.append(document.createTextNode("—"));
+    return td;
+  }
+  td.append(statusIcon(st), document.createTextNode(` ${pct(ok, total)}`));
+  if (ok < total) td.append(el("span", { class: "muted" }, ` · ${total - ok} of ${total} not passed`));
+  return td;
 }
 
 function quantile(values, q) {
@@ -858,16 +888,20 @@ function renderOvTiles() {
   box.replaceChildren();
   const runs = inRange();
   const pass = runs.filter((r) => r.verdict === "pass").length;
+  const errored = runs.filter((r) => r.verdict === "error").length;
+  const lastInRange = runs[runs.length - 1];
   const day = INDEX.runs.filter((r) => Date.parse(r.started) >= Date.now() - 86400e3).length;
   const web = runs.map((r) => r.downtime_s?.["route-http"]);
   const lostRuns = runs.filter((r) => typeof r.store_lost === "number");
   const lost = lostRuns.reduce((n, r) => n + r.store_lost, 0);
   const last = INDEX.runs[INDEX.runs.length - 1];
-  $("#ov-meta").textContent = `${runs.length} of ${INDEX.runs.length} published runs in range`;
+  $("#ov-meta").textContent = `${runs.length} of ${INDEX.runs.length} published runs in range`
+    + (VER !== null ? ` (test definitions v${VER})` : "");
   box.append(
     statTile("Runs", runs.length, "", `${day} in the last 24 h`),
-    statTile("Pass rate", pct(pass, runs.length), "", `${pass} passed · ${runs.length - pass} failed`,
-      runs.length ? (pass === runs.length ? "pass" : "fail") : null),
+    statTile("Pass rate", pct(pass, runs.length), "",
+      `${pass} passed · ${runs.length - pass - errored} failed · ${errored} stopped before the tests`,
+      rateStatus(pass, runs.length, lastInRange && lastInRange.verdict !== "pass")),
     statTile("Web failover downtime, median", quantile(web, 0.5)?.toFixed(2), "s",
       `p95 ${quantile(web, 0.95)?.toFixed(2) ?? "—"} s · doc claims ~3 s`),
     statTile("OPC-UA failover RTO, median", quantile(runs.map((r) => r.opcua_rto_failover_s), 0.5)?.toFixed(2), "s",
@@ -889,7 +923,7 @@ function renderStrip() {
     return;
   }
   const legend = el("div", { class: "legend" });
-  for (const [label, cls] of [["Pass", "pass"], ["Fail", "fail"]]) {
+  for (const [label, cls] of [["Pass", "pass"], ["Fail", "fail"], ["Stopped before the tests", "error"]]) {
     const item = el("span");
     item.append(el("span", { class: `sw rect cell-${cls}` }));
     item.append(document.createTextNode(label));
@@ -897,8 +931,9 @@ function renderStrip() {
   }
   const cells = el("div", { class: "cells" });
   for (const r of runs) {
-    const cls = r.verdict === "pass" ? "pass" : r.verdict === "fail" ? "fail" : "other";
-    const label = `Run #${r.run_number || r.run_id}, ${r.started.slice(0, 16).replace("T", " ")} UTC, ${STATUS_LABEL[r.verdict] || r.verdict}`;
+    const cls = ["pass", "fail", "error"].includes(r.verdict) ? r.verdict : "other";
+    const label = `Run #${r.run_number || r.run_id}, ${r.started.slice(0, 16).replace("T", " ")} UTC, ${STATUS_LABEL[r.verdict] || r.verdict}`
+      + (r.failed_stage ? ` (stopped in ${r.failed_stage})` : "");
     const b = el("button", { type: "button", class: `cell cell-${cls}`, "aria-label": label });
     const show = (evt) => showTip(evt, label, [
       { value: fmt(r.downtime_s?.["route-http"]), label: "web failover downtime" },
@@ -920,10 +955,11 @@ function renderTestTable() {
   const agg = {};
   for (const r of inRange()) {
     for (const [id, t] of Object.entries(r.tests || {})) {
-      const a = (agg[id] ??= { runs: 0, pass: 0, fail: 0, values: [], lastFail: null, unit: t.u });
+      const a = (agg[id] ??= { runs: 0, pass: 0, fail: 0, values: [], lastFail: null, last: null, unit: t.u });
       a.runs += 1;
       if (t.s === "pass") a.pass += 1;
       if (t.s === "fail") { a.fail += 1; a.lastFail = r; }
+      if (t.s === "pass" || t.s === "fail") a.last = t.s;  // runs are oldest first
       if (typeof t.v === "number") a.values.push(t.v);
     }
   }
@@ -942,10 +978,7 @@ function renderTestTable() {
     name.append(el("b", {}, id), el("br"), el("span", { class: "muted" }, INDEX.titles?.[id] || ""));
     tr.append(name);
     tr.append(el("td", { class: "num" }, String(a.runs)));
-    const rate = el("td", { class: "num" });
-    if (gated) rate.append(badge(a.fail ? "fail" : "pass"), document.createTextNode(` ${pct(a.pass, gated)}`));
-    else rate.append(document.createTextNode("—"));
-    tr.append(rate);
+    tr.append(rateCell(a.pass, gated, a.last === "fail"));
     tr.append(el("td", { class: "num" }, String(a.fail)));
     tr.append(el("td", { class: "num" }, a.values.length ? fmt(quantile(a.values, 0.5), a.unit || "") : "—"));
     tr.append(el("td", { class: "num" }, a.values.length ? fmt(quantile(a.values, 0.95), a.unit || "") : "—"));
@@ -981,18 +1014,16 @@ function renderModeTable() {
   const body = $("#ov-modes tbody");
   body.replaceChildren();
   for (const mode of ["single-writer", "islands"]) {
-    const runs = inTime().filter((r) => runMode(r) === mode);
+    const runs = inVersion(inTime()).filter((r) => runMode(r) === mode);
     const pass = runs.filter((r) => r.verdict === "pass").length;
+    const lastMode = runs[runs.length - 1];
     const t24 = {};
     runs.forEach((r) => { const s = r.tests?.T24?.s; if (s) t24[s] = (t24[s] || 0) + 1; });
     const sb = runs.map((r) => r.splitbrain || {});
     const sum = (f) => sb.reduce((n, m) => n + (f(m) || 0), 0);
     const tr = el("tr");
     tr.append(el("td", {}, mode), el("td", { class: "num" }, String(runs.length)));
-    const rate = el("td", { class: "num" });
-    if (runs.length) rate.append(badge(pass === runs.length ? "pass" : "fail"), document.createTextNode(` ${pct(pass, runs.length)}`));
-    else rate.append(document.createTextNode("—"));
-    tr.append(rate);
+    tr.append(rateCell(pass, runs.length, lastMode && lastMode.verdict !== "pass"));
     const t = el("td");
     for (const [s, n] of Object.entries(t24)) { t.append(badge(s), document.createTextNode(` ${n}  `)); }
     if (!Object.keys(t24).length) t.append(document.createTextNode("—"));
@@ -1045,7 +1076,7 @@ function renderAppOverview() {
   const ms = (v) => (v === null ? "—" : `${Number(v).toFixed(1)} ms`);
   const cnt = (v) => (v === null ? "—" : String(Math.round(v)));
   for (const mode of ["single-writer", "islands"]) {
-    const runs = inTime().filter((r) => runMode(r) === mode && r.app && Object.keys(r.app).length);
+    const runs = inVersion(inTime()).filter((r) => runMode(r) === mode && r.app && Object.keys(r.app).length);
     const med = (k) => quantile(runs.map((r) => r.app[k]), 0.5);
     const tr = el("tr");
     tr.append(el("td", {}, mode), el("td", { class: "num" }, String(runs.length)),
@@ -1135,6 +1166,7 @@ async function init() {
   });
   $("#range-select").addEventListener("change", (e) => { RANGE_H = Number(e.target.value); renderOverview(); });
   $("#mode-select").addEventListener("change", (e) => { MODE = e.target.value; renderOverview(); });
+  $("#ver-select").addEventListener("change", (e) => { VER = e.target.value === "" ? null : Number(e.target.value); renderOverview(); });
   $("#res-node").addEventListener("change", renderResources);
   $("#res-metric").addEventListener("change", renderResources);
   $("#app-metric").addEventListener("change", renderApp);
@@ -1148,6 +1180,13 @@ async function init() {
     INDEX = { runs: [] };
   }
   getJSON("data/findings.json").then((f) => renderFindings(f.findings)).catch(() => {});
+  // Default to the current test definitions, so medians don't mix old and new measurements.
+  const versions = [...new Set(INDEX.runs.map((r) => r.tests_version).filter((v) => typeof v === "number"))].sort((a, b) => b - a);
+  VER = versions.length ? versions[0] : null;
+  $("#ver-select").replaceChildren(
+    ...versions.map((v, i) => el("option", { value: v }, i === 0 ? `current (v${v})` : `v${v}`)),
+    el("option", { value: "" }, "all versions"));
+  $("#ver-select").value = VER === null ? "" : String(VER);
   const sel = $("#run-select");
   sel.replaceChildren(...[...INDEX.runs].reverse().map((r) =>
     el("option", { value: r.run_id }, `#${r.run_number || r.run_id} · ${r.started.slice(0, 10)} · ${STATUS_LABEL[r.verdict]}`)));

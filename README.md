@@ -1,5 +1,17 @@
 # 1+1 MicroShift failover CI
 
+[![Validate](https://github.com/arthur-r-oliveira/1n1-microshift-ci/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/arthur-r-oliveira/1n1-microshift-ci/actions/workflows/validate.yml)
+[![Lab pass rate](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/pass-rate.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
+[![Last lab run](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/last-run.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
+[![Planned failover](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/failover.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
+[![KCS 7127121](https://img.shields.io/badge/guidance-KCS%207127121-cc0000)](https://access.redhat.com/solutions/7127121)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
+<!-- The pass-rate, last-run and failover badges read data/badges/*.json from the dashboard on GitHub
+     Pages (written by tools/publish.py on every run). They render once the repository is public and
+     Pages is enabled; until then they show as invalid. Pass rate: last 7 days, current test
+     definitions, runs that stopped before the tests counted as not passed. -->
+
 ## Why
 
 Customers running Red Hat build of MicroShift at the edge often ask how to get redundancy from two small devices. MicroShift doesn't cluster, so the answer in [KCS 7127121 — How to achieve Redundancy and implement a 1+1 Keepalived Failover with MicroShift?](https://access.redhat.com/solutions/7127121) is a 1+1 pattern: two independent MicroShift nodes behind an OS-level Keepalived VIP.
@@ -241,6 +253,8 @@ Each run produces, all from the redacted results:
 - `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs, replication mode, split-brain metrics, application metrics, resource usage per layer).
 - `results/junit.xml`: JUnit XML with one suite per test group and one testcase per test ID. Measured values are in `<properties>`, details and evidence in `<system-out>`. It's also uploaded on its own as the `junit-<run_id>` artifact.
 - A job summary table on the GitHub Actions run page.
+- Badge data for this README (`data/badges/*.json` on the dashboard): lab pass rate, last run, planned-failover median.
+- Runs that stop before the tests (lint or deploy failed) are still published, as verdict `error` with the stage that failed, so the pass rate counts them.
 - Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.
 
 ## What gets published
