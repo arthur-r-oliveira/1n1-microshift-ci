@@ -83,7 +83,7 @@ flowchart TB
 ## What the pipeline does
 
 1. **Deploy**: Ansible installs MicroShift 4.22 with LVMS, Keepalived (RHEL AppStream), microshift-gitops, a probe app and the replicated store on two RHEL 9.8 nodes.
-2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, verifies that no acknowledged write is lost across failover and failback, splits the nodes apart (split brain), and records application metrics (write latency, replication lag and round trip) and the resources each layer uses.
+2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, verifies that no acknowledged write is lost across a planned failover and failback, splits the nodes apart (split brain), and records application metrics (write latency, replication lag and round trip) and the resources each layer uses.
 3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs, results per replication mode, application metrics, resource usage per layer and review notes on the guidance.
 4. **Teardown**: MicroShift, LVMS volumes, GitOps and keepalived are removed after every run (even failed ones), so each run proves a fresh install. One-time host preparation and, by default, the image cache are kept. Dispatch inputs `teardown_before` / `teardown_after` override this.
 
@@ -107,7 +107,7 @@ The KCS states that for stateful apps, replication and failover are the applicat
 - **Replication:** the ACTIVE instance (behind the VIP) replicates every write to its peer synchronously (300 ms budget) and keeps a background replicator for anything not yet acknowledged.
 - **Role:** keepalived is the only source. Its `notify_master/backup/fault` hooks push each instance its VRRP state. A `vrrp_script` (`app_role_sync`, always exits 0) re-sends the state every 2 s, which covers pod restarts and missed hooks. Asking the VIP "who is serving" from inside the cluster is deliberately not used: OVN-Kubernetes can answer a pod's request to the VIP locally, which made both nodes believe they were active in testing.
 - **Promotion:** an instance that becomes ACTIVE bumps its epoch and **catches up from its peer before accepting writes**. Meanwhile writes get 503 and the client retries. If the peer is down, catch-up gives up within about 1 s so the failover isn't held up.
-- **Availability first:** when the peer is unreachable, writes are still acknowledged and replicated once it's back.
+- **Availability first:** when the peer is unreachable, writes are still acknowledged and replicated once it's back. The price: a write acknowledged while the peer was unreachable is lost if the active node then fails for good, and in single-writer mode such writes are discarded (and reported) after a split. "No acknowledged write lost" (T14, T15) holds for planned failover, where Node 01's pods keep running.
 - **Split brain** (both nodes accepted writes): `REPLICATION_MODE` decides. **single-writer**: the standby defers to the current active, and the other side's records are discarded and reported. **islands**: records are numbered per origin and merged by version vector, so nothing is lost. See [Islands and split brain](user-docs/HLD.md#44-islands-and-split-brain).
 
 ```mermaid
@@ -147,7 +147,7 @@ sequenceDiagram
 `apps/opcua-plc/` runs a simulated PLC on each node (Python `asyncua` 2.1.0 on **Red Hat Hardened Images** ([images.redhat.com](https://images.redhat.com/), pulled from `registry.access.redhat.com/hi/`): the `hi/python:3.15-builder` init container installs the pinned library, the distroless `hi/python:3.15` runtime runs it with a read-only root filesystem). The active PLC runs the process (a production counter at 10 Hz) and accepts setpoints through the `WriteSetpoint` OPC-UA method. **All replication between the two PLCs uses OPC-UA:**
 - **Data:** the active PLC calls `Replicate(...)` on its peer every 100 ms (state) and synchronously for each acknowledged setpoint (journal entry). Both are persisted on each node's LVMS PVC.
 - **Status:** each server publishes its role and the standard **ServiceLevel** (255 active, 100 standby, 1 catching up), plus the peer's status learned over the link (`Peer.Role`, `Peer.ServiceLevel`, `Peer.LastSync`).
-- **Catch-up and conflicts:** a PLC becoming active first calls `GetJournal(since)` on its peer. In **single-writer** mode, if the journals diverged, a standby defers to the active, otherwise the **higher epoch wins**; the loser discards its unreplicated tail and reports it. In **islands** mode both PLCs merge: every setpoint write is kept, the production counter adds up both islands (G-counter), and the setpoint is last-write-wins with conflicts logged (`Status/SetpointConflicts`).
+- **Catch-up and conflicts:** a PLC becoming active first calls `GetJournal(since)` on its peer. In **single-writer** mode, if the journals diverged, a standby defers to the active; while both are active (just after a split heals) neither yields until VRRP demotes one; during catch-up the **higher epoch wins**. The loser discards its unreplicated tail and reports its own acknowledged writes among them, once each. In **islands** mode both PLCs merge: every setpoint write is kept, the production counter adds up both islands (G-counter), and the setpoint is last-write-wins with conflicts logged (`Status/SetpointConflicts`).
 - **Endpoint:** the server advertises the VIP (`OPCUA_ENDPOINT`) rather than `0.0.0.0`, so discovery hands clients an address that survives a failover.
 - **Role** comes from keepalived (the notify/sync hooks also call the PLC on port 30485).
 
@@ -157,7 +157,7 @@ sequenceDiagram
 - **session recovery:** time to re-establish the OPC-UA session;
 - **RPO:** counter increments and acknowledged writes lost.
 
-OPC-UA sessions are long-lived, so RTO includes noticing the broken session and reconnecting (the gate is 10 s, `OPCUA_RTO_LIMIT_S`; usually 1.7–2.4 s, up to about 6 s when the old PLC keeps serving its open sessions, see the doc findings). Limits: security mode None, simulated process values, sessions aren't migrated (clients reconnect, as with any transparent-redundancy setup behind a VIP).
+OPC-UA sessions are long-lived, so RTO includes noticing the broken session and reconnecting (the gate is 10 s, `OPCUA_RTO_LIMIT_S`; 1.6–3.6 s over 120 CI runs; local lab runs once reached about 6 s when the old PLC kept serving its open sessions, see [FAILURES.md #1](user-docs/FAILURES.md)). Limits: security mode None, simulated process values, sessions aren't migrated (clients reconnect, as with any transparent-redundancy setup behind a VIP).
 
 ## Layout
 
@@ -187,22 +187,22 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T01 | Keepalived from the Red Hat distribution | rpm vendor + source repo |
 | T02 | MicroShift does not cluster | one node per instance |
 | T03 | Primary 100, backup 99, 2 s `MicroShift_keepalived_check`, VIP on Node 01 | rendered config + VIP holder |
-| T04 | Failing check → FAULT | journal timing after `systemctl stop microshift` |
-| T05/T06 | ~3 s failover for web (Route) and NodePort/TCP | client downtime through the VIP, threshold 5 s |
+| T04 | Failing check → FAULT | journal timing after `systemctl stop microshift`; the FAULT must follow the check script's failure |
+| T05/T06 | ~3 s failover for web (Route) and NodePort/TCP | time until Node 02 answers through the VIP, threshold 4 s; client downtime reported (Node 01's pods keep serving during a planned stop) |
 | T07 | Backup takes the VIP, sends gratuitous ARP | journal + tcpdump on Node 02 |
 | T08 | Transparent failback | start MicroShift on Node 01, measure |
 | T09 | GitOps keeps nodes consistent | Argo CD Synced/Healthy at the same revision; self-heal after drift |
 | T10 | Maintenance on both nodes = outage | simultaneous restart |
 | T11 | Links in KCS 7127121 resolve | needs the local article copy, skipped in CI |
 | T12 | Extras (nightly): keepalived stop, 20 s VIP NIC link loss | informational |
-| T13 | Stateful: writes are replicated to the peer | 30 s of writes, both logs identical, lag ≤ 1 s |
-| T14 | Stateful: failover keeps every acknowledged write | writes during `systemctl stop microshift`; 0 lost, 0 duplicates on Node 02 |
+| T13 | Stateful: writes are replicated to the peer | 30 s of writes, both logs identical, lag ≤ 20 records (1 s of writes) |
+| T14 | Stateful: planned failover keeps every acknowledged write | writes during `systemctl stop microshift` (Node 01's pods keep running); 0 lost, 0 duplicates on Node 02 |
 | T15 | Stateful: failback catches up before serving | Node 01 has every Node 02 write before its first ack; logs identical |
 | T16 | Stateful: data survives a pod restart | delete the store pod; same records from the LVMS PVC |
 | T17 | Extras (nightly): replication link cut for 20 s | writes continue, peers converge after; informational |
 | T18 | OPC-UA: planned failover keeps process state and writes | RTO ≤ 10 s, RPO 0 increments, 0 writes lost |
 | T19 | OPC-UA: failback catches up over OPC-UA | outage ≤ 10 s, RPO 0, journals converged |
-| T20 | OPC-UA: node loss (crash-like) | VIP NIC down plus VRRP/replication cut for 20 s; RTO ≤ 10 s, RPO reported |
+| T20 | OPC-UA: silent node loss | VRRP and replication cut, then VIP NIC down, for 20 s: no priority-0 advert reaches Node 02, so it waits the VRRP master-down interval (~3.6 s); RTO ≤ 10 s, RPO reported |
 | T21 | OPC-UA: replication link cut | journal lag and convergence; informational |
 | T22 | OPC-UA: PLC state survives a pod restart | delete the standby PLC pod; its first log line shows what it loaded from the PVC |
 | T23 | OPC-UA: PLC failure on the active node | kill the PLC pod on Node 01; keepalived doesn't notice, the VIP stays; outage reported (informational) |
@@ -233,7 +233,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 2. **Repo secrets** (masked in logs): `NODE0_HOST`, `NODE1_HOST`, `VIP_ADDRESS` (VIP1), optional `VIP2_ADDRESS`, `PULL_SECRET` (from console.redhat.com/openshift/install/pull-secret) and `ARGOCD_REPO_SSH_KEY`: the private key of a **read-only deploy key** on this repo, which Argo CD on each node uses to clone over SSH (works for private and public repos).
 3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`), `APP_DEPLOY_METHOD=direct` to skip Argo CD.
 4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch). While the repo is private on a plan without private Pages, the publish job still updates the `gh-pages` branch, uploads the site as a `dashboard-<run_id>` artifact, and copies it to `/var/www/1n1-dashboard` on the runner host if that directory exists (here served by httpd on port 8008, lab network only; override with the `LAB_DASHBOARD_DIR` repo variable).
-5. **Fork safety**: this is a public repo with a self-hosted runner. The workflow ignores fork PRs. Also set Settings → Actions → "Require approval for all outside collaborators".
+5. **Runner safety**: this is a public repo with a self-hosted runner. Pull requests run only the `lint` job, on a GitHub-hosted runner; the lab jobs run only for `main`. Also set Settings → Actions → "Require approval for all outside collaborators", and restrict the runner's group to this repository. See [SECURITY.md](SECURITY.md).
 
 ## Reports
 
@@ -261,3 +261,7 @@ python3 -m pytest -q tests                                # unit tests, no lab n
 python3 tools/run_tests.py --results-dir results          # add --extras for T12; REPLICATION_MODE=islands for that mode
 python3 tools/publish.py results/results.json site && python3 -m http.server -d site
 ```
+
+## Contributing and license
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Licensed under the [Apache License 2.0](LICENSE).

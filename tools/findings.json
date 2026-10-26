@@ -9,8 +9,8 @@
   },
   {
    "doc": "KCS 7127121",
-   "severity": "major",
-   "text": "'real_server configurations for both nodes … on port 80 for TCP health checks': real_server only exists inside an LVS virtual_server block, which turns on IPVS load balancing of VIP:80. It isn't needed for VRRP failover, and measured here it makes failover slower. With the block (CI runs 23 Oct, enabled by mistake): FAULT 1.5–1.9 s after MicroShift stops, first answer from Node 02 after 2.4–5.2 s. Without it: FAULT 0.03 s, Node 02 answering after 0.9–1.0 s. The block is the likely source of the article's '~3 seconds'. Recommend removing it, or documenting the full virtual_server setup and its cost. CI runs without it by default (keepalived_virtual_server=true tests the doc literally).",
+   "severity": "minor",
+   "text": "'real_server configurations for both nodes … on port 80 for TCP health checks': real_server only exists inside an LVS virtual_server block, which turns on IPVS load balancing of VIP:80. VRRP failover doesn't need it. Recommend removing the mention, or documenting the full virtual_server setup and what it changes in the data path. Its effect on failover time isn't established: an earlier comparison here rested on five runs with a different client path and is withdrawn. A controlled comparison (keepalived_virtual_server true vs false, interleaved, 20+ runs each) is pending.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
@@ -21,14 +21,14 @@
   },
   {
    "doc": "KCS 7127121",
-   "severity": "major",
-   "text": "Under SELinux enforcing, the vrrp_script must live in /usr/libexec/keepalived/ (type keepalived_unconfined_script_exec_t) or be relabeled, otherwise keepalived can't run it. Also recommend 'enable_script_security' and 'script_user'. Neither is mentioned.",
+   "severity": "minor",
+   "text": "SELinux isn't mentioned. Under enforcing mode, RHEL's policy gives check scripts that need wider access (systemctl, curl) the type keepalived_unconfined_script_exec_t, which /usr/libexec/keepalived/ carries. The CI installs its scripts there; a script left elsewhere hasn't been tested, so the exact failure is unverified. Recommend documenting the location or label, plus 'enable_script_security' and 'script_user'.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
    "doc": "KCS 7127121",
    "severity": "minor",
-   "text": "VRRP multicast vs unicast isn't covered. Many virtualized and cloud networks drop VRRP multicast (IP protocol 112), which leaves both nodes MASTER (split brain). Document unicast_src_ip/unicast_peer and the firewalld rule for VRRP when firewalld is active.",
+   "text": "VRRP multicast vs unicast isn't covered. Where the network filters VRRP multicast (IP protocol 112), neither node hears the other and both become MASTER (split brain). Document unicast_src_ip/unicast_peer and the firewalld rule for VRRP when firewalld is active. The CI uses unicast and hasn't tested multicast.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
@@ -46,7 +46,7 @@
   {
    "doc": "KCS 7127121",
    "severity": "info",
-   "text": "Claims ~3 s failover for a web service or NodePort. Checked against measured client-side downtime and switch-over time (threshold 5 s, FAILOVER_THRESHOLD_S); see the timing and real_server findings.",
+   "text": "Claims ~3 s failover for a web service or NodePort without saying which failure. The figure matches VRRP's master-down interval for an unplanned loss of Node 01: 3 × advert_int + (256 − 99)/256 = 3.61 s with advert_int 1 (RFC 3768 §6.1). For a planned MicroShift stop, Node 01 sends a priority-0 advert and Node 02 answers 1.0–5.2 s after the trigger (median 1.9 s over 133 runs), of which 0–2 s is the check interval. The article should state both cases. T05/T06 gate the planned case at 4 s (FAILOVER_THRESHOLD_S); T20 measures a silent node loss.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
@@ -64,20 +64,20 @@
   {
    "doc": "KCS 7127121",
    "severity": "info",
-   "text": "Measured on 4 vCPU / 16 GB VMs without the LVS block: clients see under 1 s without an answer and Node 02 answers about 1 s after MicroShift stops on Node 01 (Node 01's pods keep serving until the VIP moves). The article's '~3 seconds' is conservative for this setup; see the real_server finding for where the extra time comes from.",
+   "text": "During a planned stop, clients see under 1 s without an answer through the VIP, because 'systemctl stop microshift' leaves Node 01's pods serving until the VIP moves. That figure describes planned maintenance only and understates an unplanned failure; see the ~3 s finding.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
    "doc": "KCS 7127121",
-   "severity": "major",
-   "text": "Observed once in CI: while systemd was restarting keepalived (2.2.8-6.el9) and its notify/track scripts were in flight, keepalived's VRRP process sent SIGTERM to PID 1. systemd re-executed and dropped D-Bus connections, so the restart failed. Mitigations used here: apply config changes with 'systemctl reload keepalived' (SIGHUP, no shutdown), and keep scripts far inside their vrrp_script timeout. Worth a Red Hat bug report and a note in the article.",
+   "severity": "info",
+   "text": "Unconfirmed, seen once and not reproduced: while systemd was restarting keepalived (2.2.8-6.el9) with notify/track scripts in flight, keepalived's VRRP process appeared to send SIGTERM to PID 1; systemd re-executed and dropped D-Bus connections, so the restart failed. The CI now applies config changes with 'systemctl reload keepalived' (SIGHUP, no shutdown) and keeps scripts far inside their vrrp_script timeout. Worth a bug report if it recurs with a captured journal.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
    "doc": "KCS 7127121",
    "severity": "major",
    "doc_url": "https://access.redhat.com/solutions/7127121",
-   "text": "Split brain isn't covered. When the nodes can't reach each other (VRRP adverts lost both ways), both become MASTER and both applications keep serving. Measured in T24: on a flat network both nodes claim the VIP; in a plant each segment keeps talking to its own node. The article should state that the application must decide what happens on heal: discard one side's writes (single writer, e.g. the node that holds the VIP afterwards wins) or merge both (per-origin sequence numbers, version vectors, a policy for conflicting values). The CI tests both, alternating per run."
+   "text": "Split brain isn't covered. When the nodes can't reach each other (VRRP adverts lost both ways), both become MASTER and both applications keep serving. Measured in T24: on a flat network both nodes claim the VIP; in a plant each segment keeps talking to its own node. The article should state that the application must decide what happens on heal: discard one side's writes (single writer, e.g. the node that holds the VIP afterwards wins) or merge both (per-origin sequence numbers, version vectors, a policy for conflicting values). The CI tests both, alternating per run. Note that this lab carries VRRP on the management NIC and the VIP on a second NIC, which makes such a split more likely than in a single-NIC setup."
   },
   {
    "doc": "KCS 7127121",
@@ -87,15 +87,9 @@
   },
   {
    "doc": "KCS 7127121",
-   "severity": "minor",
+   "severity": "info",
    "doc_url": "https://access.redhat.com/solutions/7127121",
-   "text": "Higher epoch wins isn't enough for a primary-backup application after a split. The node that kept the VIP can hold the lower epoch (the other side promoted itself during the split), and only the active pushes, so the histories stay diverged. The standby must defer to the current active; the epoch rule only applies while both are active or during catch-up. Found by the T24 split-brain test and fixed in the test workloads."
-  },
-  {
-   "doc": "KCS 7127121",
-   "severity": "minor",
-   "doc_url": "https://access.redhat.com/solutions/7127121",
-   "text": "After a planned failover, a server with long-lived client sessions (OPC-UA) can keep serving on the old node for a few seconds. Measured in T18: when the health check fails late in MicroShift's shutdown, the old PLC did not get the FAULT notification and kept its sessions and accepted writes for about 3.7 s, until its 3 s role lease expired, while Node 02 was already active. The client-visible outage stayed at about 1.9 s, but RTO (trigger to first data from Node 02) rose to about 6 s, against 1.7–2.4 s otherwise. The root cause of the missed notification is still open; the RTO gate is 10 s until it is found. Worth a note: applications must not rely on the notify hook alone to stop serving."
+   "text": "Unconfirmed: seen in local lab runs, not in 120 CI runs (T18 RTO at most 3.58 s). After a planned failover, a server with long-lived client sessions (OPC-UA) kept serving on the old node for about 3.7 s, until its 3 s role lease expired, because it missed keepalived's FAULT notification; Node 02 was already active. Client-visible outage stayed about 1.9 s; RTO rose to about 6 s. Root cause open (FAILURES.md #1). If confirmed, the article should say that applications must not rely on the notify hook alone to stop serving."
   }
  ]
 }

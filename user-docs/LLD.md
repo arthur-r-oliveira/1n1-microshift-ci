@@ -87,7 +87,7 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 | Method | Behaviour |
 |---|---|
 | `POST /records {id, value}` | ACTIVE and not catching up only (otherwise 503). Idempotent on `id`. Append, then a synchronous push to the peer (300 ms); acknowledged even if the peer is down |
-| `POST /replicate {role, records}` | Single-writer: applies in order; a gap returns 409 with `last_seq`. On a divergence (same `seq`, different `id`) a standby defers to an ACTIVE sender, otherwise the higher epoch wins; the losing tail is truncated and listed in `discarded` |
+| `POST /replicate {role, records}` | Single-writer: applies in order; a gap returns 409 with `last_seq`. On a divergence (same `seq`, different `id`) a standby defers to an ACTIVE sender, an ACTIVE receiver keeps its log, and during catch-up the higher epoch wins; the losing tail is truncated, and the writes in it that this node acknowledged are listed in `discarded` (once each; an entry adopted back is removed) |
 | `POST /replicate {vv, records}` (islands) | Adds the records it lacks (contiguous per origin) and replies with its own `vv` and the records the sender lacks |
 | `GET /records?since=&limit=` | Catch-up and verification. In islands mode the log is served ordered by `(ts, origin, oseq)` with a derived `seq`, so converged nodes return identical lists |
 | `GET /stats` | Mode, role, epoch, `last_seq`, `ids_sha256`, `peer_acked_seq`, lag, conflicts, `discarded`, `vv` (islands), catch-up info; metrics: `writes` (accepted), `repl_calls`, `repl_rtt_ms` (moving average, α = 0.2), `peer_sync_age_s` |
@@ -129,7 +129,7 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 - **Divergence detection (single-writer):** like the store, a push carries `prev`; a mismatch returns `diverged` and the sender backs off until the prefix matches, so a divergence deeper than the 50-entry overlap is found. A standby truncates any tail beyond the active's `last_seq`.
 - **Metrics in `/status`:** `writes` (accepted `WriteSetpoint` calls), `repl_calls`, `repl_rtt_ms` (moving average of the OPC-UA calls to the peer), `peer_sync_age_s`.
 - **Role lease:** ACTIVE lasts `ROLE_LEASE_S` (3 s) after the last MASTER message from keepalived (notify, or the sync hook every 2 s; the hooks call the PLC first). Without a renewal the PLC steps down by itself. Set to 0 to disable (the localhost tests do).
-- **Single-writer divergence rules:** a standby receiving entries from the current ACTIVE always defers to it (after a split the side that kept the VIP can hold the lower epoch, and only the active pushes). Otherwise the higher epoch wins and the loser truncates its tail. Discarded entries show up in `status.discarded`. Epochs are the same idea as terms or view numbers in replication protocols [DS4 §Fault tolerance], [RAFT].
+- **Single-writer divergence rules:** a standby receiving entries from the current ACTIVE always defers to it (after a split the side that kept the VIP can hold the lower epoch, and only the active pushes). An ACTIVE receiving entries from another ACTIVE (just after a split heals) keeps its journal: neither yields until VRRP demotes one. During catch-up the higher epoch wins and the loser truncates its tail. Entries this node acknowledged and had to drop show up in `status.discarded`, once each. Epochs are the same idea as terms or view numbers in replication protocols [DS4 §Fault tolerance], [RAFT].
 - **Islands merge rules:**
   - entries are added only when they are the next `oseq` from their origin, so a merge is idempotent and order-independent;
   - the counter is the sum of the per-node maxima (G-counter) [CRDT];
@@ -170,10 +170,10 @@ RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the
 | T01 | Keepalived from the Red Hat distribution | – | Vendor Red Hat, AppStream repo |
 | T02 | MicroShift doesn't cluster | – | One node per instance |
 | T03 | Primary 100, backup 99, 2 s check, VIP on Node 01 | – | Rendered config and VIP holder |
-| T04 | Failing check → FAULT | `systemctl stop microshift` | FAULT within 2 × interval + 1 s |
-| T05 / T06 | ~3 s for web / NodePort | same | Downtime ≤ 5 s (`FAILOVER_THRESHOLD_S`) |
+| T04 | Failing check → FAULT | `systemctl stop microshift` | FAULT within 2 × interval + 1 s, preceded by the check script's failure |
+| T05 / T06 | ~3 s for web / NodePort | same | First answer from Node 02 ≤ 4 s (`FAILOVER_THRESHOLD_S`); downtime reported |
 | T07 | Backup takes the VIP, sends gratuitous ARPs | same | MASTER on Node 02, gratuitous ARP in the journal or tcpdump |
-| T08 | Transparent failback | `systemctl start microshift` | VIP back, downtime ≤ 5 s |
+| T08 | Transparent failback | `systemctl start microshift` | VIP back, downtime ≤ 4 s |
 | T09 / T09b | GitOps keeps nodes consistent | delete a deployment on Node 02 | Synced/Healthy at the same revision; self-heal |
 | T10 | Maintenance on both nodes = outage | simultaneous restart | Both nodes went through FAULT |
 | T11 | Article links resolve | – | Local copy only; 401/403/429 count as not verifiable |
@@ -182,7 +182,7 @@ RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the
 | T17 | (extra) store replication link cut | iptables 20 s | Informational |
 | T18 | OPC-UA planned failover | stop MicroShift | RTO ≤ 10 s (`OPCUA_RTO_LIMIT_S`), RPO 0, 0 writes lost |
 | T19 | OPC-UA planned failback | start MicroShift | Outage ≤ 10 s, RPO 0, journals converged |
-| T20 | OPC-UA node loss (crash-like) | on Node 01, atomically: VIP NIC down plus VRRP and replication cut, 20 s | RTO ≤ 10 s; RPO reported |
+| T20 | OPC-UA silent node loss | on Node 01, in one unit: VRRP and replication cut, then VIP NIC down, 20 s (no priority-0 advert reaches Node 02) | RTO ≤ 10 s; RPO reported |
 | T21 | OPC-UA replication link cut | port 30484 dropped between the nodes for 20 s | Informational: lag, convergence |
 | T22 | PLC state survives a pod restart | delete the standby PLC pod | The replacement's first log line (written after reading the PVC, before any peer contact) shows the journal and counter it had |
 | T23 | PLC failure on the active node isn't seen by keepalived | force-delete the PLC pod on Node 01 | Informational: VIP holder and the client's outage until the pod is back |
@@ -251,14 +251,14 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 
 | Job | Condition | What it does |
 |---|---|---|
-| `lint` | Not a fork PR | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
-| `deploy` | after lint | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
+| `lint` | always; GitHub-hosted runner | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
+| `deploy` | after lint; not a PR; `main` only | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
 | `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` nightly or on request); uploads results and JUnit |
 | `publish` | not a PR | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory, uploads `dashboard-<run_id>` |
 | `teardown` | always, unless a dispatch sets `teardown_after=false` | `teardown.yml` |
 | `next` | not cancelled; lint passed; `main`; `CONTINUOUS_RUNS` ≠ `false` | Dispatches the next run with `GITHUB_TOKEN` |
 
-**Triggers:** push to `main` (paths filter), same-repo PRs, `*/20 * * * *` (fallback), `10 3 * * *` (nightly extras), manual dispatch (inputs: `microshift_version`, `teardown_before`, `teardown_after`, `run_extras`, `keepalived_virtual_server`, `replication_mode` = auto, single-writer or islands). Concurrency group `ushift-lab`, never cancelling a run in progress.
+**Triggers:** push to `main` (paths filter), PRs (lint only), `*/20 * * * *` (fallback), `10 3 * * *` (nightly extras), manual dispatch (inputs: `microshift_version`, `teardown_before`, `teardown_after`, `run_extras`, `keepalived_virtual_server`, `replication_mode` = auto, single-writer or islands). Concurrency group `ushift-lab`, never cancelling a run in progress.
 
 ## 7. Redaction and secrets
 

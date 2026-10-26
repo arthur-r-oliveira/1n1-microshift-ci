@@ -130,7 +130,7 @@ When the link comes back, the application has to decide what happens to the writ
 |---|---|---|
 | During the split | Both sides accept writes | Both sides accept writes, each from its own segment |
 | History model | One log ordered by sequence number; an epoch per promotion | Entries numbered per origin; a version vector per node [VV], [DYNAMO] |
-| On heal | The standby **defers to the current active** (node01, which preempts); the epoch rule applies only while both are active or during catch-up. The other side's split-time writes are **discarded and reported** | **Union merge**: nothing is lost. Both sides exchange what the other lacks, in both directions, whatever their role (anti-entropy) |
+| On heal | The standby **defers to the current active** (node01, which preempts); while both are still active neither yields, and the epoch rule applies only during catch-up. The other side's split-time writes are **discarded and reported** | **Union merge**: nothing is lost. Both sides exchange what the other lacks, in both directions, whatever their role (anti-entropy) |
 | Production counter | Continues from the higher value | **G-counter**: per-node increments, summed, so both islands' production counts [CRDT] |
 | Setpoint (one value) | Node01's latest | **Last write wins** on (timestamp, node); concurrent writes are logged as conflicts (`SetpointConflicts`) |
 | Fits | One writer at a time is a hard requirement (e.g. one controller per actuator) | Each segment must keep running on its own; data is merged afterwards |
@@ -192,7 +192,8 @@ The dashboard shows them as time series with the disruptions marked, as percenti
   - a secret scanner runs in CI and as a pre-commit hook.
 - **Security of the self-hosted runner:**
   - it runs as a non-root user;
-  - fork PRs are ignored;
+  - pull requests run only lint, on a GitHub-hosted runner; lab jobs run only for `main`;
+  - `publish.py` refuses results that still contain a private IP, a MAC or a lab hostname;
   - Argo CD gets read-only access through a deploy key;
   - workloads run non-root, with dropped capabilities, seccomp and a read-only root filesystem.
 - **Testing in layers:** unit tests (replication rules, a localhost split brain) gate every run in seconds, before the lab is touched; the lab tests validate the behaviour on real nodes.
@@ -213,7 +214,7 @@ The dashboard shows them as time series with the disruptions marked, as percenti
 | 2 | LVS `virtual_server` / `real_server` **off by default** | Not needed for VRRP failover. Measured: it delayed switch-over by about 1.5–4 s (likely source of the article's "~3 s") |
 | 3 | keepalived applies config by **reload**, not restart | A restart with scripts in flight once made keepalived send SIGTERM to PID 1 (systemd re-exec, D-Bus dropped) |
 | 4 | Application role comes **only from keepalived** (notify plus a 2 s re-send) | Asking the VIP "who is serving" from a pod is unreliable: OVN can answer locally, which made both nodes active |
-| 5 | Single-writer: **the standby defers to the active**, otherwise the **higher epoch wins** | Journals converge after a node loss and after a split, even when the side that kept the VIP holds the lower epoch; discarded writes are reported, never silently dropped |
+| 5 | Single-writer: **the standby defers to the active**, two actives don't yield, and during catch-up the **higher epoch wins** | Journals converge after a node loss and after a split, even when the side that kept the VIP holds the lower epoch; discarded writes are reported, never silently dropped |
 | 6 | **Read-only deploy key** for Argo CD (SSH) | Works for private and public repos; access is limited to this repository |
 | 7 | **Fresh install per run** with an always-on teardown | Every run validates the full install path, not only an idempotent re-apply |
 | 8 | **Chained `workflow_dispatch`** plus cron fallback | GitHub doesn't reliably fire frequent cron schedules |
