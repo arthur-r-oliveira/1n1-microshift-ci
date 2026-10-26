@@ -37,8 +37,20 @@ def test_single_writer_lower_epoch_ignored_by_active(plc):
     m = plc()
     m.st["role"] = "ACTIVE"
     m.apply_entries([sw_entry(1, 1, 2, "node01")])
-    m.apply_entries([sw_entry(1, 7, 1, "node02")], from_active=True)  # both active: epoch rule
+    m.apply_entries([sw_entry(1, 7, 1, "node02")], from_active=True)  # both active: neither yields
     assert [e["id"] for e in m.journal] == ["1.000"]
+    assert not m.st["discarded"]
+
+
+def test_single_writer_active_never_yields_to_another_active(plc):
+    """Just after a split heals both are ACTIVE; the split-promoted side's higher
+    epoch must not overwrite the VIP holder's journal (regression: node01 lost
+    its own acknowledged writes when replication beat the VRRP advert)."""
+    m = plc("node01")
+    m.st["role"] = "ACTIVE"
+    m.apply_entries([sw_entry(1, 1, 1, "node01"), sw_entry(2, 1000, 1, "node01")])
+    m.apply_entries([sw_entry(2, 2000, 2, "node02")], from_active=True)
+    assert [e["id"] for e in m.journal] == ["1.000", "1000.000"]
     assert not m.st["discarded"]
 
 

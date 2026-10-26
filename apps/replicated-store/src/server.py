@@ -3,16 +3,18 @@
 One instance runs on each node. The ACTIVE instance (the one behind the
 keepalived VIP) accepts writes, persists them to an append-only log on its
 PVC and replicates them to the peer instance. On promotion an instance
-catches up from its peer before accepting writes, so service fails over and
-back without losing acknowledged data.
+catches up from its peer before accepting writes, so a planned failover and
+failback lose no acknowledged data.
 
 Availability first: when the peer is unreachable writes are still
-acknowledged and replicated later. REPLICATION_MODE decides what happens to
+acknowledged and replicated later. Such a write is lost if this node then
+fails for good before the peer is back. REPLICATION_MODE decides what happens to
 records written on both sides of a split:
 
 * single-writer (default): one log ordered by seq. On a divergence a standby
-  defers to the current ACTIVE, and otherwise the higher epoch wins; the
-  losing tail is discarded and reported (stats: discarded), never silently.
+  defers to the current ACTIVE, two ACTIVEs don't yield, and during catch-up
+  the higher epoch wins; the losing tail is discarded and reported (stats:
+  discarded), never silently.
 * islands: each node keeps serving its own segment. Records are numbered per
   origin (oseq) and exchanged by version vector in both directions, in any
   role, so after the split both logs hold the union of all records.
@@ -52,7 +54,7 @@ records = []  # records[i]["seq"] == i + 1
 by_id = {}
 by_origin = {}  # islands: origin -> records, by_origin[o][i]["oseq"] == i + 1
 view = {"sorted": None}  # islands: records ordered by (ts, origin, oseq), cached
-discarded = []
+discarded = {}  # id -> record info: this node's own acknowledged writes it had to drop
 state = {
     "role": "STANDBY", "role_source": "start", "role_changes": 0, "epoch": 0,
     "peer_acked_seq": 0, "peer_reachable": None, "conflicts": 0,
@@ -106,6 +108,7 @@ def append(rec):
         os.fsync(f.fileno())
     records.append(rec)
     by_id[rec["id"]] = rec
+    discarded.pop(rec["id"], None)  # dropped earlier, adopted back: not lost
     if rec["epoch"] > state["epoch"]:
         state["epoch"] = rec["epoch"]
         save_meta()
@@ -125,16 +128,25 @@ def truncate(seq):
     by_id.clear()
     by_id.update((r["id"], r) for r in records)
     state["peer_acked_seq"] = min(state["peer_acked_seq"], len(records))
-    discarded.extend({"id": r["id"], "seq": r["seq"], "epoch": r["epoch"], "origin": r["origin"]} for r in dropped)
-    log(f"log diverged at seq {seq}: discarded {len(dropped)} records from epoch {dropped[0]['epoch']}")
+    # Report only our own clients' writes: a record replicated from the peer
+    # is still the peer's to report if the peer loses it too. Counting every
+    # dropped record double-counted a tail dropped, re-adopted and dropped again.
+    own = [r for r in dropped if r.get("origin") == NODE]
+    discarded.update((r["id"], {"seq": r["seq"], "epoch": r["epoch"]}) for r in own)
+    log(f"log diverged at seq {seq}: dropped {len(dropped)} records from epoch {dropped[0]['epoch']} "
+        f"({len(own)} acknowledged here)")
 
 
 def apply(batch, from_active=False):
     """Apply replicated records in order. Returns None, or our last_seq on a gap.
     On a divergence a standby defers to the ACTIVE sender (after a split the side
-    that kept the VIP may hold the lower epoch); otherwise the higher epoch wins."""
+    that kept the VIP may hold the lower epoch). While both are ACTIVE (the
+    moments after a split heals, before VRRP demotes one) neither yields: the
+    higher-epoch rule there let the split-promoted side overwrite the VIP
+    holder's history. Otherwise (catch-up) the higher epoch wins."""
     with lock:
         defer = from_active and state["role"] != "ACTIVE"
+        hold = from_active and state["role"] == "ACTIVE"
         for rec in sorted(batch, key=lambda r: r["seq"]):
             seq = rec["seq"]
             if seq <= len(records):
@@ -142,14 +154,14 @@ def apply(batch, from_active=False):
                 if mine["id"] == rec["id"]:
                     continue
                 state["conflicts"] += 1
-                if not (defer or rec["epoch"] > mine["epoch"]):
+                if hold or not (defer or rec["epoch"] > mine["epoch"]):
                     continue  # ours wins; the peer truncates when it gets our records
                 truncate(seq)
             if seq != len(records) + 1:
                 return len(records)
             if rec["id"] in by_id:
                 old = by_id[rec["id"]]
-                if not (defer or rec["epoch"] > old["epoch"]):
+                if hold or not (defer or rec["epoch"] > old["epoch"]):
                     continue
                 truncate(old["seq"])  # same record at another position: keep the winner's
                 if seq != len(records) + 1:
@@ -374,7 +386,7 @@ def stats():
             "last_seq": len(recs), "count": len(by_id),
             "ids_sha256": hashlib.sha256(ids.encode()).hexdigest(),
             "peer_acked_seq": acked, "lag": len(recs) - acked, "vv": vv() if ISLANDS else None,
-            "discarded": len(discarded), "discarded_ids": [d["id"] for d in discarded[-50:]],
+            "discarded": len(discarded), "discarded_ids": list(discarded)[-50:],
             "peer_reachable": state["peer_reachable"], "conflicts": state["conflicts"],
             "catching_up": state["catching_up"], "last_catchup_s": state["last_catchup_s"],
             "last_catchup_ok": state["last_catchup_ok"],
