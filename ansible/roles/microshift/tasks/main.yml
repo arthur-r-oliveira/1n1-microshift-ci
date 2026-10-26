@@ -76,18 +76,46 @@
   delay: 10
   changed_when: false
 
-- name: Wait for the router and DNS
-  ansible.builtin.command: >-
-    oc --kubeconfig {{ microshift_kubeconfig }} -n {{ item.ns }}
-    rollout status {{ item.kind }}/{{ item.name }} --timeout=30s
-  loop:
-    - { ns: openshift-ingress, kind: deployment, name: router-default }
-    - { ns: openshift-dns, kind: daemonset, name: dns-default }
-  register: microshift_rollout
-  until: microshift_rollout.rc == 0
-  retries: 30
-  delay: 10
-  changed_when: false
+- name: Wait for the router and DNS, with diagnostics when they don't come up
+  block:
+    - name: Wait for the router and DNS
+      ansible.builtin.command: >-
+        oc --kubeconfig {{ microshift_kubeconfig }} -n {{ item.ns }}
+        rollout status {{ item.kind }}/{{ item.name }} --timeout=30s
+      loop:
+        - { ns: openshift-ingress, kind: deployment, name: router-default }
+        - { ns: openshift-dns, kind: daemonset, name: dns-default }
+      register: microshift_rollout
+      until: microshift_rollout.rc == 0
+      retries: 30
+      delay: 10
+      changed_when: false
+  rescue:
+    # "router-default exceeded its progress deadline" failed three runs on
+    # 26 Oct without evidence (FAILURES.md #26): capture why before failing.
+    - name: Collect router, DNS and node diagnostics
+      ansible.builtin.shell: |
+        set +e -o pipefail
+        export KUBECONFIG={{ microshift_kubeconfig }}
+        echo "== pods (all namespaces)"; oc get pods -A -o wide
+        for ns in openshift-ingress openshift-dns; do
+          echo "== $ns: describe"; oc -n "$ns" describe deploy,ds,pods 2>&1 | tail -80
+          echo "== $ns: events"; oc -n "$ns" get events --sort-by=.lastTimestamp 2>&1 | tail -30
+        done
+        echo "== node conditions"; oc describe nodes 2>&1 | sed -n '/Conditions:/,/Addresses:/p'
+        echo "== crio images (ingress, dns)"; crictl images 2>&1 | grep -E "haproxy|router|dns|coredns" | head
+        echo "== microshift journal (last 40 errors)"; journalctl -u microshift --since -15min -p err --no-pager | tail -40
+      register: microshift_rollout_diag
+      changed_when: false
+      failed_when: false
+
+    - name: Show the diagnostics
+      ansible.builtin.debug:
+        var: microshift_rollout_diag.stdout_lines
+
+    - name: Fail after collecting diagnostics
+      ansible.builtin.fail:
+        msg: "router-default or dns-default did not become ready; diagnostics above"
 
 - name: Create /root/.kube
   ansible.builtin.file:

@@ -449,6 +449,27 @@ def failover_result(ctx, tid, title, claim, m, switched, doc=KCS):
                   sw, "s", ctx.threshold, extra={"switch_s": sw, "downtime_s": d, "claimed": ctx.claimed})
 
 
+def argo_diag(ctx, h, app="failover-probe"):
+    """Why an Argo CD application isn't Synced/Healthy on one node: the resources
+    that differ from Git, Argo CD's conditions and its last sync operation."""
+    label = "node01" if h == ctx.node0 else "node02"
+    jp = ("'{range .status.resources[?(@.status!=\"Synced\")]}resource {.kind} {.namespace}/{.name}: "
+          "sync={.status} health={.health.status} {.health.message}{\"\\n\"}{end}"
+          "{range .status.conditions[*]}condition {.type}: {.message}{\"\\n\"}{end}"
+          "operation {.status.operationState.phase}: {.status.operationState.message}'")
+    rc, so, se = ssh(h, f"{OC} -n openshift-gitops get application {app} -o jsonpath={jp}", timeout=60)
+    lines = [ln for ln in (so if rc == 0 else f"(unavailable: {se[:200]})").splitlines() if ln.strip()]
+    return [f"{label} {ln}" for ln in lines] or [f"{label}: no out-of-sync resources reported"]
+
+
+def workload_diag(ctx, h, ns="failover-probe"):
+    """Objects and recent events of a namespace, for a workload that didn't come back."""
+    label = "node01" if h == ctx.node0 else "node02"
+    rc, so, _ = ssh(h, f"{OC} -n {ns} get deploy,rs,pods -o wide --no-headers 2>&1 | head -20; "
+                       f"{OC} -n {ns} get events --sort-by=.lastTimestamp 2>&1 | tail -15", timeout=60)
+    return [f"{label} {ln}" for ln in so.splitlines() if ln.strip()]
+
+
 def t09_gitops(ctx):
     if ctx.deploy_method != "argocd":
         return [result("T09", "GitOps keeps both nodes consistent",
@@ -465,6 +486,10 @@ def t09_gitops(ctx):
     s0, s1 = state(ctx.node0), state(ctx.node1)
     same = s0[2] and s0[2] == s1[2]
     ev = [f"node01: {' '.join(s0)}", f"node02: {' '.join(s1)}"]
+    if not (synced and same):  # record what diverged, not only that it did
+        for h, st in ((ctx.node0, s0), (ctx.node1, s1)):
+            if st[:2] != ["Synced", "Healthy"]:
+                ev += argo_diag(ctx, h)
     res = [result("T09", "Both nodes converge on the same Git revision via Argo CD",
                   "A GitOps agent can be implemented on both nodes to ensure applications are consistently deployed "
                   "and configured across independent MicroShift nodes", KCS,
@@ -477,11 +502,12 @@ def t09_gitops(ctx):
     healed = wait_until(lambda: ssh(ctx.node1, f"{OC} -n failover-probe rollout status deployment/failover-probe "
                                                "--timeout=5s")[0] == 0, 300, 3)
     took = round(time.time() - t0, 1)
+    ev_b = [] if healed else argo_diag(ctx, ctx.node1) + workload_diag(ctx, ctx.node1)
     res.append(result("T09b", "Argo CD restores drift on a node (self-heal)",
                       "helps maintain configuration consistency, since clustered etcd is not feasible",
                       KCS, "pass" if healed else "fail",
                       f"deployment deleted on node02, restored in {took}s" if healed else "not restored in 300s",
-                      took if healed else None, "s"))
+                      took if healed else None, "s", evidence=ev_b))
     return res
 
 

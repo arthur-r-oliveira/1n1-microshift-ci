@@ -2,11 +2,20 @@
 """Add one results.json to the GitHub Pages site and refresh the run index.
 
     tools/publish.py results/results.json site/
+    tools/publish.py --stub <stage> results/results.json   # a run that stopped before the tests
+
+Every run is published, including those that stopped early (verdict "error"),
+so the dashboard's pass rate counts them. Each run is stamped with the
+test-definition version of its commit (tools/test_versions.json), and the
+shields.io badge files in data/badges/ are refreshed.
 """
+import datetime
+import functools
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -43,6 +52,65 @@ def leaks(text, environ=os.environ):
     return sorted(found)
 
 
+def stub(stage, environ=os.environ):
+    """Minimal results for a run that stopped before the tests (verdict "error")."""
+    run_id = environ.get("GITHUB_RUN_ID") or datetime.datetime.now(datetime.timezone.utc).strftime("local-%Y%m%d%H%M%S")
+    url = (f"{environ.get('GITHUB_SERVER_URL')}/{environ.get('GITHUB_REPOSITORY')}/actions/runs/{run_id}"
+           if environ.get("GITHUB_RUN_ID") else None)
+    return {"schema": 1, "run_id": run_id, "run_number": environ.get("GITHUB_RUN_NUMBER"), "run_url": url,
+            "sha": environ.get("GITHUB_SHA"), "ref": environ.get("GITHUB_REF_NAME"),
+            "event": environ.get("GITHUB_EVENT_NAME", "manual"),
+            "started": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+            "verdict": "error", "failed_stage": stage, "environment": {}, "tests": [],
+            "replication_mode": environ.get("REPLICATION_MODE") or None,
+            "errors": [f"the {stage} job failed, so no tests ran; see the workflow run"]}
+
+
+@functools.lru_cache(maxsize=None)
+def _is_ancestor(commit, sha):
+    r = subprocess.run(["git", "-C", str(REPO), "merge-base", "--is-ancestor", commit, sha], capture_output=True)
+    return {0: True, 1: False}.get(r.returncode)  # None: unknown commit (shallow clone, foreign sha)
+
+
+def tests_version(sha, versions=None):
+    """Test-definition version of a commit, or None when it can't be told."""
+    versions = versions or json.loads((REPO / "tools" / "test_versions.json").read_text())["versions"]
+    if not sha:
+        return None
+    for v in sorted(versions, key=lambda x: -x["version"]):
+        if v["since"] is None:
+            return v["version"]
+        known = _is_ancestor(v["since"], sha)
+        if known is None:
+            return None
+        if known:
+            return v["version"]
+    return None
+
+
+def badges(idx, now=None, days=7):
+    """shields.io endpoint files: pass rate over `days` (current test version) and the last run."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    cur = max((x.get("tests_version") or 0 for x in idx["runs"]), default=0)
+    recent = [x for x in idx["runs"] if (x.get("tests_version") or 0) == cur
+              and datetime.datetime.fromisoformat(x["started"]) >= now - datetime.timedelta(days=days)]
+    ok = sum(x["verdict"] == "pass" for x in recent)
+    rate = ok / len(recent) if recent else None
+    color = "lightgrey" if rate is None else "brightgreen" if rate >= 0.98 else "yellow" if rate >= 0.9 else "red"
+    out = {"pass-rate": {"schemaVersion": 1, "label": f"lab pass rate ({days} d)", "color": color,
+                         "message": f"{round(100 * rate)}% of {len(recent)} runs" if recent else "no runs"}}
+    last = idx["runs"][-1] if idx["runs"] else None
+    out["last-run"] = {"schemaVersion": 1, "label": "last lab run",
+                       "message": f"{last['verdict']} #{last.get('run_number') or last['run_id']}" if last else "none",
+                       "color": {"pass": "brightgreen", "fail": "red", "error": "orange"}.get(
+                           (last or {}).get("verdict"), "lightgrey")}
+    t05 = sorted(x["tests"]["T05"]["v"] for x in recent if isinstance(x.get("tests", {}).get("T05", {}).get("v"), (int, float)))
+    if t05:
+        out["failover"] = {"schemaVersion": 1, "label": "planned failover (median)", "color": "blue",
+                           "message": f"{t05[len(t05) // 2]:.1f} s to Node 02"}
+    return out
+
+
 def summary(r):
     tests = {t["id"]: t for t in r["tests"]}
     counts = {}
@@ -56,10 +124,11 @@ def summary(r):
         "run_id": r["run_id"], "run_number": r.get("run_number"), "run_url": r.get("run_url"),
         "sha": r.get("sha"), "ref": r.get("ref"), "event": r.get("event"),
         "started": r["started"], "verdict": r["verdict"], "counts": counts,
+        "failed_stage": r.get("failed_stage"), "tests_version": tests_version(r.get("sha")),
         "downtime_s": metrics,
         "failback_s": tests.get("T08", {}).get("value"),
-        "microshift": r["environment"].get("microshift"),
-        "keepalived": r["environment"].get("keepalived"),
+        "microshift": (r.get("environment") or {}).get("microshift"),
+        "keepalived": (r.get("environment") or {}).get("keepalived"),
         "rtt_ms": r.get("client", {}).get("rtt_ms"),
         "store_lost": (r.get("store") or {}).get("lost"),
         # Per-test status/value for the overview (cross-run reliability).
@@ -125,9 +194,15 @@ def main(results_path, site_dir):
     for old in idx["runs"][:-KEEP_RUNS]:
         (runs / f"{old['run_id']}.json").unlink(missing_ok=True)
     idx["runs"] = idx["runs"][-KEEP_RUNS:]
+    for x in idx["runs"]:  # backfill runs published before versions existed
+        if x.get("tests_version") is None:
+            x["tests_version"] = tests_version(x.get("sha"))
     # Latest known title per test id (shared by all runs in the index).
     idx["titles"] = {**idx.get("titles", {}), **{t["id"]: t["title"] for t in r["tests"]}}
     idx_path.write_text(json.dumps(idx, indent=1))
+    (site / "data" / "badges").mkdir(exist_ok=True)
+    for name, b in badges(idx).items():
+        (site / "data" / "badges" / f"{name}.json").write_text(json.dumps(b))
 
     shutil.copy(REPO / "tools" / "findings.json", site / "data" / "findings.json")
     for f in (REPO / "dashboard").iterdir():
@@ -137,6 +212,11 @@ def main(results_path, site_dir):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
+    if len(sys.argv) == 4 and sys.argv[1] == "--stub":
+        Path(sys.argv[3]).parent.mkdir(parents=True, exist_ok=True)
+        Path(sys.argv[3]).write_text(json.dumps(stub(sys.argv[2]), indent=1))
+        print(f"wrote results for a run stopped at {sys.argv[2]}")
+    elif len(sys.argv) == 3:
+        main(*sys.argv[1:])
+    else:
         sys.exit(__doc__)
-    main(*sys.argv[1:])

@@ -174,7 +174,7 @@ RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the
 | T05 / T06 | ~3 s for web / NodePort | same | First answer from Node 02 ≤ 4 s (`FAILOVER_THRESHOLD_S`); downtime reported |
 | T07 | Backup takes the VIP, sends gratuitous ARPs | same | MASTER on Node 02, gratuitous ARP in the journal or tcpdump |
 | T08 | Transparent failback | `systemctl start microshift` | VIP back, downtime ≤ 4 s |
-| T09 / T09b | GitOps keeps nodes consistent | delete a deployment on Node 02 | Synced/Healthy at the same revision; self-heal |
+| T09 / T09b | GitOps keeps nodes consistent | delete a deployment on Node 02 | Synced/Healthy at the same revision; self-heal. On failure the evidence lists the out-of-sync resources, Argo CD's conditions and last operation, and (T09b) the workload's objects and events |
 | T10 | Maintenance on both nodes = outage | simultaneous restart | Both nodes went through FAULT |
 | T11 | Article links resolve | – | Local copy only; 401/403/429 count as not verifiable |
 | T12 | (extra) keepalived stop, VIP NIC link loss | – | Informational |
@@ -242,7 +242,8 @@ Each test loads its own copy of the app module with its own data directory (`con
 | `results/junit.xml` | One suite per group, one testcase per ID; values in `<properties>`, details and evidence in `<system-out>` |
 | Job summary | Markdown table on the Actions run page |
 | Evidence files | Probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf` |
-| `site/data/index.json` | One summary per run (verdict, counts, per-target downtime, per-test status and value, store/OPC-UA metrics, replication mode, split-brain metrics, client latency p95 and Node 01's replication lag and round trip, per-layer CPU and memory averages) plus test titles; last 500 runs |
+| `site/data/index.json` | One summary per run (verdict, counts, per-target downtime, per-test status and value, store/OPC-UA metrics, replication mode, split-brain metrics, client latency p95 and Node 01's replication lag and round trip, per-layer CPU and memory averages, `tests_version`, and `failed_stage` for runs that stopped early) plus test titles; last 500 runs |
+| `site/data/badges/*.json` | shields.io endpoint files for the README: `pass-rate` (last 7 days, current test definitions, runs that stopped early count as not passed), `last-run`, `failover` (median T05 time to Node 02's first answer) |
 | `site/data/runs/<id>.json` | Full results per run (the deep dive) |
 
 Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
@@ -254,7 +255,7 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 | `lint` | always; GitHub-hosted runner | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
 | `deploy` | after lint; not a PR; `main` only | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
 | `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` nightly or on request); uploads results and JUnit |
-| `publish` | not a PR | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory, uploads `dashboard-<run_id>` |
+| `publish` | `main`, not a PR, not cancelled; also when lint, deploy or test failed | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory, uploads `dashboard-<run_id>`. A run without results is published as a stub (`publish.py --stub <stage>`: verdict `error`, the stage that failed). Full-history checkout, so `publish.py` can tell each run's test-definition version (`tools/test_versions.json`) from git ancestry |
 | `teardown` | always, unless a dispatch sets `teardown_after=false` | `teardown.yml` |
 | `next` | not cancelled; lint passed; `main`; `CONTINUOUS_RUNS` ≠ `false` | Dispatches the next run with `GITHUB_TOKEN` |
 

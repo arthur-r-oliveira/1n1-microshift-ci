@@ -1,0 +1,7 @@
+{
+ "_comment": "Test-definition versions. Bump when a test's measurement or gate changes meaning, so the dashboard doesn't mix old and new numbers. 'since' is the first commit with the new definitions; publish.py assigns each run the newest version whose 'since' is an ancestor of the run's commit.",
+ "versions": [
+  {"version": 2, "since": "7b659e8", "what": "T04 checks the cause of the FAULT; T05/T06 gate on the time to Node 02's first answer; T20 is a silent node loss; T03 records the rendered config; T24 checks Node 01's writes survive"},
+  {"version": 1, "since": null, "what": "initial definitions (T05/T06 gated on client downtime, T20 a graceful handoff)"}
+ ]
+}
