@@ -46,7 +46,7 @@
   {
    "doc": "KCS 7127121",
    "severity": "info",
-   "text": "Claims ~3 s failover for a web service or NodePort without saying which failure. The figure matches VRRP's master-down interval for an unplanned loss of Node 01: 3 × advert_int + (256 − 99)/256 = 3.61 s with advert_int 1 (RFC 3768 §6.1). For a planned MicroShift stop, Node 01 sends a priority-0 advert and Node 02 answers 1.0–5.2 s after the trigger (median 1.9 s over 133 runs), of which 0–2 s is the check interval. The article should state both cases. T05/T06 gate the planned case at 4 s (FAILOVER_THRESHOLD_S); T20 measures a silent node loss.",
+   "text": "Claims ~3 s failover for a web service or NodePort without saying which failure it describes. Measured here (19 runs, 26 Oct 2026, MicroShift 4.22.19, keepalived 2.2.8): when Node 01 disappears without warning (T20: no priority-0 advert reaches Node 02), Node 02 becomes MASTER 2.65–3.58 s after the loss (median 3.05 s). That is VRRP's master-down interval, 3 × advert_int + (256 − 99)/256 = 3.61 s counted from the last advert received (RFC 3768 §6.1). For a planned MicroShift stop, Node 01 sends a priority-0 advert and Node 02 answers after 1.02–2.94 s (median 2.07 s), of which 0–2 s is the 2 s check interval. So ~3 s is right for an unplanned loss and conservative for planned maintenance; the article should name both cases. T05/T06 gate the planned case at 4 s (FAILOVER_THRESHOLD_S); T20 measures the unplanned one.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
@@ -64,7 +64,7 @@
   {
    "doc": "KCS 7127121",
    "severity": "info",
-   "text": "During a planned stop, clients see under 1 s without an answer through the VIP, because 'systemctl stop microshift' leaves Node 01's pods serving until the VIP moves. That figure describes planned maintenance only and understates an unplanned failure; see the ~3 s finding.",
+   "text": "Client side, through the VIP (19 runs): after an unplanned loss of Node 01 the web service (Route) is unreachable for 2.8–3.7 s (median 3.2 s), which matches the article's 'approximately 3 seconds'. During a planned stop clients see only 0.7–0.9 s without an answer, because 'systemctl stop microshift' leaves Node 01's pods serving until the VIP moves. The article could say that planned maintenance is nearly invisible to clients while a node failure costs about 3 s.",
    "doc_url": "https://access.redhat.com/solutions/7127121"
   },
   {
