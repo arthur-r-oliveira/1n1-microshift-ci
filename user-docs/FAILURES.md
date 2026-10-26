@@ -113,7 +113,8 @@ CI installs fresh every run, so CI was never affected.
 - **Symptom:** T20 RTO of 1.1–1.4 s over 120 runs, where an unplanned loss should cost the VRRP master-down interval, 3 × `advert_int` + (256 − 99)/256 ≈ 3.6 s.
 - **Root cause:** the isolation took the VIP NIC down before inserting the iptables rules that drop VRRP. keepalived saw the link drop, entered FAULT and sent a priority-0 advert that still reached Node 02 (`sent 0 priority` → `Backup received priority 0 advertisement`), so Node 02 took over after the skew time alone.
 - **Fix:** the VRRP and replication cut goes in first, then the link goes down. The test is renamed "silent node loss".
-- **Guard:** T20's keepalived journal on Node 02 must show no priority-0 advert; RTO is expected near 3.6 s plus the client's reconnect.
+- **Guard:** T20's keepalived journal on Node 02 must show no priority-0 advert.
+- **Confirmed** in the first 19 runs after the fix (26 Oct 2026): no priority-0 advert in any run, Node 02 MASTER 2.65–3.58 s after the cut (the 3.61 s master-down interval counted from the last advert), web service down 2.8–3.7 s, OPC-UA RTO 2.98–4.70 s.
 
 ### 22. T05/T06 gated on downtime that Node 01's pods hide (fixed)
 
