@@ -4,12 +4,43 @@
     tools/publish.py results/results.json site/
 """
 import json
+import os
+import re
 import shutil
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 KEEP_RUNS = 500  # ~1 week at 3 runs per hour
+
+# Last line of defence for the public site: run_tests.py redacts, this refuses
+# to publish anything that slipped through.
+PRIVATE_IP_RE = re.compile(r"\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)(?:\.\d{1,3}){2,3}\b")
+MAC_RE = re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I)
+LAB_ENV = ("NODE0_HOST", "NODE1_HOST", "VIP_ADDRESS", "VIP2_ADDRESS")
+
+
+def lab_identifiers(environ=os.environ):
+    """Hostnames (full, short, domain) and VIPs from the environment."""
+    ids = set()
+    for name in LAB_ENV:
+        v = (environ.get(name) or "").strip()
+        if not v:
+            continue
+        ids.add(v)
+        if "." in v and not v.replace(".", "").isdigit():
+            short, domain = v.split(".", 1)
+            ids.update((short, domain))
+    # The redaction labels themselves (a lab may name its hosts node01/node02).
+    return {i for i in ids if len(i) >= 4 and i not in ("node01", "node02")}
+
+
+def leaks(text, environ=os.environ):
+    """Lab identifiers found in `text`; empty when it is safe to publish."""
+    found = set(PRIVATE_IP_RE.findall(text)) | set(MAC_RE.findall(text))
+    found |= {i for i in lab_identifiers(environ)
+              if re.search(rf"(?<![\w.-]){re.escape(i)}(?![\w-])", text)}
+    return sorted(found)
 
 
 def summary(r):
@@ -79,7 +110,12 @@ def main(results_path, site_dir):
     site = Path(site_dir)
     runs = site / "data" / "runs"
     runs.mkdir(parents=True, exist_ok=True)
-    r = json.loads(Path(results_path).read_text())
+    text = Path(results_path).read_text()
+    found = leaks(text)
+    if found:
+        # Don't echo the values: the workflow log is public too.
+        sys.exit(f"refusing to publish {results_path}: {len(found)} unredacted lab identifier(s) found")
+    r = json.loads(text)
     (runs / f"{r['run_id']}.json").write_text(json.dumps(r))
 
     idx_path = site / "data" / "index.json"

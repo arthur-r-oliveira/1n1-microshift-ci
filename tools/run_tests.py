@@ -12,6 +12,7 @@ evidence (probe CSVs, keepalived journals) next to it.
 import argparse
 import concurrent.futures
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -58,7 +59,10 @@ class Ctx:
             sys.exit("NODE0_HOST, NODE1_HOST and VIP_ADDRESS must be set")
         self.vip_iface = env("VIP_INTERFACE", "ens224")
         self.route_host = env("ROUTE_HOST", "failover-probe.apps.ci.local")
-        self.threshold = float(env("FAILOVER_THRESHOLD_S", "5"))
+        # Gate for T05/T06: time from the trigger to the first answer from
+        # Node 02, close to the doc's claim (downtime is reported, not gated:
+        # Node 01's pods keep serving after `systemctl stop microshift`).
+        self.threshold = float(env("FAILOVER_THRESHOLD_S", "4"))
         self.claimed = float(env("FAILOVER_CLAIMED_S", "3"))
         self.interval = float(env("PROBE_INTERVAL_MS", "100")) / 1000
         self.check_interval = int(env("KEEPALIVED_CHECK_INTERVAL", "2"))
@@ -83,6 +87,7 @@ class Ctx:
         self.splitbrain = {}  # T24 summary
         self.events = []  # (name, t_client) of every disruption, for the resource charts
         self.latency = {"store_write": [], "plc_write": []}  # client-side round trips (ms)
+        self.keepalived_conf = {}  # what T03 found rendered: LVS block present, config hash
 
 
 # ---------------------------------------------------------------- helpers
@@ -330,6 +335,12 @@ def t03_roles(ctx):
     conf = {h: out(h, "cat /etc/keepalived/keepalived.conf") for h in (ctx.node0, ctx.node1)}
     save(ctx, "keepalived-node01.conf", conf[ctx.node0])
     save(ctx, "keepalived-node02.conf", conf[ctx.node1])
+    # Record what is rendered, not what was asked for: a string "false" once
+    # rendered the LVS block (FAILURES.md #13).
+    ctx.keepalived_conf = {
+        "virtual_server": any(re.search(r"^\s*virtual_server\s", c, re.M) for c in conf.values()),
+        "sha256": {ctx.names.get(h, h): hashlib.sha256(c.encode()).hexdigest()[:12] for h, c in conf.items()},
+    }
 
     def grab(c, key):
         m = re.search(rf"^\s*{key}\s+(\S+)", c, re.M)
@@ -367,8 +378,12 @@ def failover_tests(ctx, prober):
     limit = 2 * ctx.check_interval + 1
     if fault:
         lat = round(fault[0] - ev["t_node"], 2)
-        status = "pass" if lat <= limit else "fail"
-        details = f"FAULT {lat}s after `systemctl stop microshift` (limit {limit}s)"
+        # The claim is about the check script: a FAULT from anything else (a
+        # link going down, track_interface) must not pass.
+        by_script = bool(script) and script[0] <= fault[0]
+        status = "pass" if lat <= limit and by_script else "fail"
+        details = (f"FAULT {lat}s after `systemctl stop microshift` (limit {limit}s); "
+                   f"caused by the check script: {'yes' if by_script else 'NO'}")
     else:
         lat, status, details = None, "fail", "no 'Entering FAULT STATE' in node01 journal"
     res.append(result("T04", "Failing health check puts Node 01 into FAULT state",
@@ -379,13 +394,13 @@ def failover_tests(ctx, prober):
     # T05 / T06: client-perceived failover time
     tg = ev["targets"]
     web = tg["route-http"]
-    r5 = failover_result(ctx, "T05", "Web service (Route on port 80) fails over within threshold",
+    r5 = failover_result(ctx, "T05", "Web service (Route on port 80): Node 02 answers within threshold",
                          "approximately 3 seconds from the client's perspective for a simple web service",
                          web, ev["switched"])
     r5["targets"] = {"route-http": web}
     res.append(r5)
-    np_worst = max((tg["nodeport-http"], tg["nodeport-tcp"]), key=lambda x: x["downtime_s"])
-    r6 = failover_result(ctx, "T06", "NodePort traffic (HTTP and raw TCP) fails over within threshold",
+    np_worst = max((tg["nodeport-http"], tg["nodeport-tcp"]), key=lambda x: x["switch_s"] or float("inf"))
+    r6 = failover_result(ctx, "T06", "NodePort traffic (HTTP and raw TCP): Node 02 answers within threshold",
                          "approximately 3 seconds from the client's perspective for a simple web service or client "
                          "NodePort", np_worst, ev["switched"])
     r6["targets"] = {k: tg[k] for k in ("nodeport-http", "nodeport-tcp")}
@@ -422,12 +437,16 @@ def failover_tests(ctx, prober):
 
 
 def failover_result(ctx, tid, title, claim, m, switched, doc=KCS):
-    d = m["downtime_s"]
-    status = "pass" if switched and d <= ctx.threshold else "fail"
+    """Gate on the time until Node 02 answers. Client downtime is reported only:
+    after `systemctl stop microshift` Node 01's pods keep answering until the
+    VIP moves, so downtime understates what a real failure costs."""
+    d, sw = m["downtime_s"], m["switch_s"]
+    status = "pass" if switched and sw is not None and sw <= ctx.threshold else "fail"
     return result(tid, title, claim, doc, status,
-                  f"downtime {d}s ({m['failed_samples']} failed samples), first answer from node02 "
-                  f"{m['switch_s']}s after trigger; doc claims ~{ctx.claimed:g}s, threshold {ctx.threshold:g}s",
-                  d, "s", ctx.threshold, extra={"switch_s": m["switch_s"], "claimed": ctx.claimed})
+                  f"first answer from node02 {sw}s after trigger (doc claims ~{ctx.claimed:g}s, threshold "
+                  f"{ctx.threshold:g}s); client downtime {d}s ({m['failed_samples']} failed samples), planned stop "
+                  f"with node01's pods still serving",
+                  sw, "s", ctx.threshold, extra={"switch_s": sw, "downtime_s": d, "claimed": ctx.claimed})
 
 
 def t09_gitops(ctx):
@@ -790,7 +809,12 @@ def isolate_cmd(iface, peer_ip, seconds, link_down):
     """Timed (systemd-run) cut, applied atomically on one node, of VRRP and of
     PLC/store replication in both directions (inbound from the peer, and pod
     egress to the peer, which passes PREROUTING from the OVN management port),
-    optionally with the VIP NIC down: a node loss as seen by the peer."""
+    optionally with the VIP NIC down: a node loss as seen by the peer.
+
+    The cut goes in before the link goes down. The other way round, keepalived
+    sees the link drop, enters FAULT and sends a priority-0 advert that the peer
+    still receives, so the peer takes over after the skew time (~0.6 s) instead
+    of the master-down interval (~3.6 s): a planned handoff, not a node loss."""
     ports = "30484,30485,30500"
     rules = [f"INPUT -p vrrp -s {peer_ip} -j DROP", f"OUTPUT -p vrrp -d {peer_ip} -j DROP",
              f"-t raw PREROUTING -p tcp -s {peer_ip} -m multiport --dports {ports} -j DROP",
@@ -798,7 +822,7 @@ def isolate_cmd(iface, peer_ip, seconds, link_down):
     add = "; ".join(f"iptables {r.replace('INPUT', '-I INPUT', 1).replace('OUTPUT', '-I OUTPUT', 1).replace('-t raw PREROUTING', '-t raw -I PREROUTING', 1)}" for r in rules)
     dele = "; ".join(f"iptables {r.replace('INPUT', '-D INPUT', 1).replace('OUTPUT', '-D OUTPUT', 1).replace('-t raw PREROUTING', '-t raw -D PREROUTING', 1)}" for r in rules)
     if link_down:
-        add, dele = f"ip link set {iface} down; {add}", f"{dele}; ip link set {iface} up"
+        add, dele = f"{add}; ip link set {iface} down", f"{dele}; ip link set {iface} up"
     return f"systemd-run --unit=ci-isolate-{int(time.time())} /bin/sh -c '{add}; sleep {seconds}; {dele}'"
 
 
@@ -857,7 +881,7 @@ def opcua_tests(ctx, prober):
                           f"{v['converged']}, conflicts {v['conflicts']}", m["outage_s"], "s", limit,
                           extra={"opcua": m}))
 
-        # T20: node loss (crash-like): VIP NIC down + VRRP and replication cut, 20 s
+        # T20: silent node loss: VRRP and replication cut, then VIP NIC down, 20 s
         ensure_baseline(ctx, prober)
         wait_plc_roles(ctx, ctx.node0, 60)
         wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
@@ -865,6 +889,13 @@ def opcua_tests(ctx, prober):
         ev = disruption(ctx, prober, "opcua-nodeloss", isolate_cmd(ctx.vip_iface, ip1, 20, True),
                         ctx.node0, ctx.node1)
         m = opcua_event(ctx, w, "opcua-nodeloss", ev, ctx.node0, ctx.node1)
+        # A silent loss means Node 02 heard no priority-0 advert and waited out
+        # the master-down interval (~3.6 s), as after a real crash.
+        j1 = ev["journals"][ctx.node1]
+        prio0 = first_line(j1, r"received priority 0 advertisement", ev["t_node"])
+        master = first_line(j1, r"Entering MASTER STATE", ev["t_node"])
+        m.update(priority0_seen=bool(prio0),
+                 takeover_s=round(master[0] - ev["t_node"], 2) if master else None)
         time.sleep(25)  # isolation ends; node01 returns and takes the VIP back (preempt)
         wait_until(lambda: w.served_by(n0, 3), 120, 1)
         wait_plc_roles(ctx, ctx.node0, 60)
@@ -873,9 +904,11 @@ def opcua_tests(ctx, prober):
         w.resume_writes()
         m.update(writes_lost=v["writes_lost"], conflicts=v["conflicts"], journals_identical=v["converged"])
         ctx.opcua["node loss"] = m
-        ok = m["rto_s"] is not None and m["rto_s"] <= limit
-        res.append(result("T20", "OPC-UA: node loss (crash-like), RTO and measured RPO",
+        ok = m["rto_s"] is not None and m["rto_s"] <= limit and not m["priority0_seen"]
+        res.append(result("T20", "OPC-UA: silent node loss (no priority-0 advert), RTO and measured RPO",
                           claim, KCS, "pass" if ok else "fail",
+                          f"node02 MASTER {m['takeover_s']}s after the cut (VRRP master-down ~3.6s), priority-0 advert "
+                          f"received: {'YES, not a silent loss' if m['priority0_seen'] else 'no'}; "
                           f"RTO {m['rto_s']}s (limit {limit:g}s), outage {m['outage_s']}s, RPO {m['rpo_increments']} increments "
                           f"({m['rpo_s']}s) and {m['writes_lost']} writes lost, conflicts {m['conflicts']}, "
                           f"journals converged after recovery {v['converged']}", m["rto_s"], "s", limit,
@@ -1065,8 +1098,13 @@ def splitbrain_tests(ctx, prober):
         p0, p1 = plc_status(ctx, ctx.node0) or {}, plc_status(ctx, ctx.node1) or {}
         sacked = set().union(*(x.acked_ids() for x in stores))
         sv = store_client.verify(sacked, store_hosts(ctx))
+        # node01 holds the VIP after the heal, so its history must win: none of
+        # segment A's writes (sent to node01 directly) may be lost. Identical
+        # logs alone don't show it (FAILURES.md #25).
+        node01_lost = (opcua_client.verify_writes(seg_a.acked_ids(), opcua_hosts(ctx))["writes_lost"]
+                       + store_client.verify(st_a.acked_ids(), store_hosts(ctx))["lost_acked"])
         s1 = store_client.stats(ip1) or {}
-        m.update(plc_acked=len(acked), plc_writes_lost=v["writes_lost"], plc_identical=v["identical"],
+        m.update(node01_writes_lost=node01_lost, plc_acked=len(acked), plc_writes_lost=v["writes_lost"], plc_identical=v["identical"],
                  plc_discarded=(p0.get("discarded") or 0) + (p1.get("discarded") or 0),
                  setpoint_equal=p0.get("setpoint") == p1.get("setpoint"),
                  setpoint_conflicts=p0.get("setpoint_conflicts"),
@@ -1105,9 +1143,11 @@ def splitbrain_tests(ctx, prober):
                    + common)
         status = "pass" if ok else "fail"
     else:
-        converged_ok = m["plc_identical"] and m["store_identical"] and m["single_active_after_s"] is not None
+        converged_ok = (m["plc_identical"] and m["store_identical"] and m["single_active_after_s"] is not None
+                        and m["node01_writes_lost"] == 0)
         accounted = m["plc_writes_lost"] <= m["plc_discarded"] and m["store_lost"] <= m["store_discarded"]
-        details = (f"single-writer: converged on node01's history {converged_ok}; discarded writes: PLC "
+        details = (f"single-writer: converged on node01's history {converged_ok} (node01 writes lost "
+                   f"{m['node01_writes_lost']}); discarded writes: PLC "
                    f"{m['plc_discarded']} ({m['plc_writes_lost']} acked writes lost), store {m['store_discarded']} "
                    f"({m['store_lost']} lost); every loss reported: {accounted}; " + common)
         status = "fail" if not (converged_ok and accounted) else ("warn" if m["plc_writes_lost"] or m["store_lost"]
@@ -1297,7 +1337,9 @@ def main():
         "environment": environment_info(ctx),
         "client": {"probe_interval_ms": int(ctx.interval * 1000), "rtt_ms": client_rtt(ctx),
                    "threshold_s": ctx.threshold, "claimed_s": ctx.claimed,
-                   "keepalived_virtual_server": env("KEEPALIVED_VIRTUAL_SERVER", "false")},
+                   "keepalived_virtual_server_requested": env("KEEPALIVED_VIRTUAL_SERVER", "false").lower() == "true",
+                   "keepalived_virtual_server": ctx.keepalived_conf.get("virtual_server"),
+                   "keepalived_conf_sha256": ctx.keepalived_conf.get("sha256")},
         "tests": tests,
         "timelines": ctx.timelines,
         "logs": ctx.logs,

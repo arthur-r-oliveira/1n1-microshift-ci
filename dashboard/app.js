@@ -38,7 +38,7 @@ const CLIENT_LABEL = {
 const EVENTS = {
   "opcua-failover": "OPC-UA: planned failover",
   "opcua-failback": "OPC-UA: planned failback",
-  "opcua-nodeloss": "OPC-UA: node loss (crash-like)",
+  "opcua-nodeloss": "OPC-UA: silent node loss",
   "store-failover": "Stateful: failover while writing",
   "store-failback": "Stateful: failback (catch-up)",
   "opcua-appfail": "OPC-UA: PLC pod killed on Node 01",

@@ -20,7 +20,8 @@ The role comes from keepalived (notify/sync hooks -> HTTP PUT /role on 8081).
 REPLICATION_MODE selects how the two instances reconcile after a split:
 
 * single-writer (default): one journal ordered by seq; on a divergence the
-  higher epoch wins and the other side's tail is discarded (and reported);
+  higher epoch wins (two actives don't yield; a standby defers to the active)
+  and the other side's tail is discarded (and reported);
 * islands: during a network split each node serves its own plant segment and
   keeps accepting writes. Entries are numbered per origin (oseq) and tracked
   with version vectors, so a merge is a union and loses nothing; the counter
@@ -129,6 +130,8 @@ def append_entry(e):
         os.fsync(f.fileno())
     journal.append(e)
     journal_ids.add(e["id"])
+    if st["discarded"]:  # dropped earlier, adopted back: not lost
+        st["discarded"] = [d for d in st["discarded"] if d["id"] != e["id"]]
 
 
 def truncate(seq):
@@ -144,23 +147,32 @@ def truncate(seq):
     os.replace(tmp, JOURNAL_PATH)
     journal_ids.clear()
     journal_ids.update(e["id"] for e in journal)
-    st["discarded"] += [{"id": e["id"], "seq": e["seq"], "epoch": e["epoch"], "origin": e["origin"]} for e in dropped]
-    log(f"journal diverged at seq {seq}: discarded {len(dropped)} entries from epoch {dropped[0]['epoch']}")
+    # Report only writes acknowledged here, once each: an entry replicated from
+    # the peer is the peer's to report if the peer loses it too.
+    known = {d["id"] for d in st["discarded"]}
+    own = [e for e in dropped if e.get("origin") == NODE and e["id"] not in known]
+    st["discarded"] += [{"id": e["id"], "seq": e["seq"], "epoch": e["epoch"], "origin": e["origin"]} for e in own]
+    log(f"journal diverged at seq {seq}: dropped {len(dropped)} entries from epoch {dropped[0]['epoch']} "
+        f"({len(own)} acknowledged here)")
 
 
 def apply_entries(entries, from_active=False):
     """Apply replicated entries. On a divergence the entry from the higher epoch
     wins: the loser's tail is discarded (and reported), so journals converge.
     A standby always defers to the current ACTIVE (from_active): after a split
-    the side that kept the VIP may hold the lower epoch, and only it pushes."""
+    the side that kept the VIP may hold the lower epoch, and only it pushes.
+    While both are ACTIVE (just after a split heals, before VRRP demotes one)
+    neither yields, or the split-promoted side's higher epoch would overwrite
+    the VIP holder's history."""
     defer = from_active and st["role"] != "ACTIVE"
+    hold = from_active and st["role"] == "ACTIVE"
     for e in sorted(entries, key=lambda x: x["seq"]):
         if e["seq"] <= len(journal):
             mine = journal[e["seq"] - 1]
             if mine["id"] == e["id"]:
                 continue
             st["conflicts"] += 1
-            if defer or e["epoch"] > mine["epoch"]:
+            if not hold and (defer or e["epoch"] > mine["epoch"]):
                 truncate(e["seq"])
             else:
                 continue  # ours wins; the peer truncates when it gets our entries
@@ -170,7 +182,7 @@ def apply_entries(entries, from_active=False):
             # Same value already accepted at another position (client retry
             # across the switch): keep one copy, the later epoch's position wins.
             old = next(j for j in journal if j["id"] == e["id"])
-            if defer or e["epoch"] > old["epoch"]:
+            if not hold and (defer or e["epoch"] > old["epoch"]):
                 truncate(old["seq"])
                 if e["seq"] != len(journal) + 1:
                     return False

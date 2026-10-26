@@ -28,12 +28,17 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 18 | CI | GitHub cron didn't fire every 20 minutes | fixed (chaining) |
 | 19 | OPC-UA PLC | A PLC failure on the active node isn't detected | by design (finding) |
 | 20 | Split brain | Both nodes claim the VIP during a split | by design (lab artifact) |
+| 21 | Test runner | T20 "node loss" was a graceful handoff | fixed |
+| 22 | Test runner | T05/T06 gated on downtime that Node 01's pods hide | fixed |
+| 23 | Test runner | T04 passed on any FAULT, whatever caused it | fixed |
+| 24 | Doc findings | LVS timing finding rested on five unrecorded runs | withdrawn, re-test pending |
+| 25 | Store, PLC | After a heal the split-promoted side could overwrite the VIP holder's writes; discards double-counted | fixed |
 
 ## Replication and application behaviour
 
 ### 1. Old PLC keeps serving after a planned failover (open)
 
-- **Symptom:** T18 (planned failover) RTO 5.96–6.73 s on the lab, against 1.7–2.4 s in the earlier CI runs. The client-visible outage stayed at 1.6–1.9 s. Seen in both replication modes.
+- **Symptom:** T18 (planned failover) RTO 5.96–6.73 s in local lab runs. It hasn't appeared in CI: over 120 CI runs T18 RTO was 1.58–3.58 s. The client-visible outage stayed at 1.6–1.9 s. Seen in both replication modes.
 - **Found by:** the lab runs of this MVP, with the RTO gate briefly tightened to 5 s.
 - **What happens:** after `systemctl stop microshift` on Node 01, the old PLC stays ACTIVE. It keeps its OPC-UA sessions and acknowledges setpoint writes for about 3.7 s after the trigger (4.8 s before the role lease existed). Meanwhile Node 02 is already active. The client only moves when the old session goes quiet.
 - **Root cause:** not found yet. The old PLC never got keepalived's FAULT notification. A controlled measurement during a MicroShift stop showed the role endpoint (NodePort 30485) answering throughout, and the PLC demoted within 0.1 s. In all 12 earlier CI runs FAULT came within 0.93 s of the trigger; in the failing lab runs it came at about 1.4 s.
@@ -68,7 +73,7 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
   - during the split Node 02 promotes itself and gets a higher epoch, while Node 01 stays ACTIVE at the lower epoch;
   - after the heal Node 02 is a standby again, but its split-time entries still win by the "higher epoch wins" rule, and a standby never pushes;
   - so Node 01 never truncated, and nobody moved.
-- **Fix:** a standby that receives entries from the current ACTIVE always defers to it. The epoch rule still applies while both are active, and during catch-up.
+- **Fix:** a standby that receives entries from the current ACTIVE always defers to it. The epoch rule then still applied while both were active, and during catch-up; item 25 removed the first case.
 - **Guard:**
   - `test_single_writer_standby_defers_to_active_after_split` (PLC);
   - `test_standby_defers_to_active_after_split` (store);
@@ -100,6 +105,51 @@ CI installs fresh every run, so CI was never affected.
 - **Symptom:** after T20 (node loss) the PLC journals differed.
 - **Fix:** epochs per promotion, "higher epoch wins" with the loser's tail discarded and reported; a 50-entry overlap on re-send; the convergence check pauses writes so in-flight entries don't count as divergence. Later refined by items 2 to 4.
 - **Guard:** T19, T20, T21.
+
+## Measurement defects found in review
+
+### 21. T20 "node loss" was a graceful handoff (fixed)
+
+- **Symptom:** T20 RTO of 1.1–1.4 s over 120 runs, where an unplanned loss should cost the VRRP master-down interval, 3 × `advert_int` + (256 − 99)/256 ≈ 3.6 s.
+- **Root cause:** the isolation took the VIP NIC down before inserting the iptables rules that drop VRRP. keepalived saw the link drop, entered FAULT and sent a priority-0 advert that still reached Node 02 (`sent 0 priority` → `Backup received priority 0 advertisement`), so Node 02 took over after the skew time alone.
+- **Fix:** the VRRP and replication cut goes in first, then the link goes down. The test is renamed "silent node loss".
+- **Guard:** T20's keepalived journal on Node 02 must show no priority-0 advert; RTO is expected near 3.6 s plus the client's reconnect.
+
+### 22. T05/T06 gated on downtime that Node 01's pods hide (fixed)
+
+- **Symptom:** client downtime 0.7–0.9 s in nearly every run, against the time to Node 02's first answer of 1.0–5.2 s (median 1.9 s).
+- **Root cause:** `systemctl stop microshift` leaves the pods running under CRI-O, so Node 01 keeps answering until the VIP moves. Downtime measures the VIP move, not the failover. The 5 s gate also couldn't separate the article's ~3 s from 4.9 s.
+- **Fix:** T05/T06 gate on the first answer from Node 02, at 4 s (`FAILOVER_THRESHOLD_S`); downtime is reported in the details.
+
+### 23. T04 passed on any FAULT (fixed)
+
+- **Root cause:** T04 looked for the check script's failure in the journal but didn't require it, so a FAULT from a link or `track_interface` event would also pass.
+- **Fix:** T04 passes only when the script's failure precedes the FAULT.
+
+### 24. LVS timing finding rested on five unrecorded runs (withdrawn)
+
+- **Symptom:** the doc finding said the `virtual_server`/`real_server` block slows failover (FAULT 1.5–1.9 s, Node 02 after 2.4–5.2 s) against 0.03 s and 0.9–1.0 s without it.
+- **Root cause:** the figures came from five runs on 23 Oct. Over 133 runs without the block, FAULT spans 0.02–1.96 s (the 2 s check interval), and the time from FAULT to Node 02 answering is 0.9–1.0 s except in two runs, which also had a 220 ms client round trip against 0.6 ms in every later run. Which runs rendered the block was never recorded (#13).
+- **Fix:** the timing claim is withdrawn from `tools/findings.json`. T03 now records whether the rendered `keepalived.conf` contains `virtual_server`, and a hash of each node's config, in every result.
+- **Next step:** an interleaved comparison, 20 or more runs each way, same client.
+
+### 25. After a heal the split-promoted side could overwrite the VIP holder's writes (fixed)
+
+- **Symptom:** the localhost split test failed about once in ten runs: the store on Node 02 reported 16 discarded writes for 8 lost. The logs showed it was Node 01 that lost its own 8 acknowledged writes, although it kept the VIP.
+- **Found by:** making the unit tests robust for GitHub-hosted runners (fixed sleeps replaced by waits), then looping them.
+- **Root cause:**
+  - for a moment after the heal both sides are still ACTIVE, and Node 02 holds the higher epoch (it promoted itself during the split);
+  - "higher epoch wins while both are active" let Node 02's push overwrite Node 01's history before VRRP demoted Node 02;
+  - Node 02 then flip-flopped on in-flight pushes and counted each dropped tail again, including entries that weren't its own.
+- **Fix:**
+  - an ACTIVE never yields to another ACTIVE; whoever VRRP demotes defers once it is a standby, so the VIP holder's history always wins;
+  - a node reports only writes it acknowledged itself, once each, and un-counts a write it adopts back;
+  - island writes that don't conflict with anything may still reach the VIP holder in that window and survive. That loses nothing; the tests accept it.
+- **Why the tests missed it:** T24 and the localhost tests compared counts (lost = discarded), and with equal write counts on both sides the wrong side losing looked the same. T24 claimed "converged on node01's history" but only checked that the logs were identical.
+- **Guard:**
+  - `test_active_never_yields_to_another_active` and `test_discards_count_own_writes_once` (store), `test_single_writer_active_never_yields_to_another_active` (PLC);
+  - the localhost split tests check that every Node 01 write survives and that Node 02's reported discards equal its lost writes;
+  - T24 fails in single-writer mode if any segment A write (sent to Node 01) is lost.
 
 ## Test runner and tooling
 

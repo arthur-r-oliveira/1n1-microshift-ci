@@ -25,7 +25,31 @@ def test_standby_defers_to_active_after_split(store):
     m.append(rec(2, "island-b", 2, "node02"))  # written while both were active
     m.apply([rec(2, "island-a", 1), rec(3, "next-a", 1)], from_active=True)
     assert [r["id"] for r in m.records] == ["a", "island-a", "next-a"]
-    assert [d["id"] for d in m.discarded] == ["island-b"]
+    assert list(m.discarded) == ["island-b"]
+
+
+def test_active_never_yields_to_another_active(store):
+    # Moments after a split heals both are ACTIVE; the split-promoted side has
+    # the higher epoch but must not overwrite the VIP holder's history.
+    m = store("node01")
+    m.state["role"] = "ACTIVE"
+    m.apply([rec(1, "a", 1)])
+    m.append(rec(2, "island-a", 1))
+    m.apply([rec(2, "island-b", 2, "node02")], from_active=True)
+    assert [r["id"] for r in m.records] == ["a", "island-a"] and not m.discarded
+
+
+def test_discards_count_own_writes_once(store):
+    # A standby that drops its tail, adopts the other side's, then has to drop
+    # that too reports only its own writes, and an own write adopted back is
+    # not lost.
+    m = store("node02")
+    m.apply([rec(1, "a", 1)])
+    m.append(rec(2, "mine", 2, "node02"))
+    m.apply([rec(2, "theirs", 1)], from_active=True)
+    assert list(m.discarded) == ["mine"]
+    m.apply([rec(2, "mine", 2, "node02")], from_active=True)
+    assert [r["id"] for r in m.records] == ["a", "mine"] and not m.discarded
 
 
 def test_active_keeps_its_log_against_lower_epoch(store):

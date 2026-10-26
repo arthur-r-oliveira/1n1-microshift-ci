@@ -57,6 +57,19 @@ def get(port, path):
     return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=2).read())
 
 
+def wait_for(cond, what, timeout=20):
+    """Poll until cond() is true; fixed sleeps made these tests flaky on slow runners."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        try:
+            if cond():
+                return
+        except OSError:  # server busy or restarting: poll again
+            pass
+        time.sleep(0.1)
+    pytest.fail(f"timed out after {timeout}s waiting for {what}")
+
+
 class Lab:
     def __init__(self, tmp_path):
         self.tmp, self.procs = tmp_path, []
@@ -107,7 +120,8 @@ def test_store_split_brain(lab, mode, a_writes, b_writes):
         wait_port(p)
     put_role(a, "MASTER")
     put_role(b, "BACKUP")
-    time.sleep(0.5)
+    wait_for(lambda: get(a, "/stats")["role"] == "ACTIVE" and not get(a, "/stats")["catching_up"]
+             and get(b, "/stats")["role"] == "STANDBY", "node01 ACTIVE, node02 STANDBY")
     acked = {"node01": set(), "node02": set()}
 
     def write(port, node):
@@ -120,7 +134,9 @@ def test_store_split_brain(lab, mode, a_writes, b_writes):
         write(a, "node01")
     lab.split()
     put_role(b, "MASTER")
-    time.sleep(0.3)
+    # Promotion first tries to catch up from the (unreachable) peer.
+    wait_for(lambda: get(b, "/stats")["role"] == "ACTIVE" and not get(b, "/stats")["catching_up"],
+             "node02 serving during the split")
     for i in range(max(a_writes, b_writes)):
         if i < a_writes:
             write(a, "node01")
@@ -128,7 +144,7 @@ def test_store_split_brain(lab, mode, a_writes, b_writes):
             write(b, "node02")
     lab.heal()
     put_role(b, "BACKUP")
-    time.sleep(4)
+    wait_for(lambda: get(a, "/stats")["ids_sha256"] == get(b, "/stats")["ids_sha256"], "store logs to converge")
     v = store_client.verify(acked["node01"] | acked["node02"], {"node01": f"127.0.0.1:{a}", "node02": f"127.0.0.1:{b}"})
     assert v["identical"] and v["duplicates"] == 0
     st = get(a, "/stats")  # application metrics are reported
@@ -136,8 +152,17 @@ def test_store_split_brain(lab, mode, a_writes, b_writes):
     if mode == "islands":
         assert v["lost_acked"] == 0
     else:
-        assert v["lost_acked"] == b_writes  # node02's island writes, all reported
-        assert get(b, "/stats")["discarded"] == b_writes
+        # node01 kept the VIP, so its history wins and none of its writes is
+        # lost. node02's island writes are lost where they conflict; ones that
+        # reached node01 while both were still ACTIVE, without a conflict, may
+        # survive. Either way every loss is reported, once, by node02.
+        hosts = {"node01": f"127.0.0.1:{a}", "node02": f"127.0.0.1:{b}"}
+        assert store_client.verify(acked["node01"], hosts)["lost_acked"] == 0
+        lost_b = store_client.verify(acked["node02"], hosts)["lost_acked"]
+        if a_writes:
+            assert lost_b == b_writes  # every node02 write conflicts with node01's
+        assert get(a, "/stats")["discarded"] == 0
+        assert get(b, "/stats")["discarded"] == lost_b
 
 
 async def _write(port, values):
@@ -171,17 +196,19 @@ def test_plc_split_brain(lab, mode, a_writes, b_writes):
         wait_port(p)
     put_role(ra, "MASTER")
     put_role(rb, "BACKUP")
-    time.sleep(1.0)
-    acked = set()
+    wait_for(lambda: get(ra, "/status")["role"] == "ACTIVE" and get(rb, "/status")["role"] == "STANDBY",
+             "node01 ACTIVE, node02 STANDBY")
+    acked = {a: set(), b: set()}
 
     def write(port, values):
         asyncio.run(_write(port, values))
-        acked.update(f"{float(v):.3f}" for v in values)
+        acked[port].update(f"{float(v):.3f}" for v in values)
 
     write(a, [100 + i for i in range(3)])
     lab.split()
     put_role(rb, "MASTER")
-    time.sleep(1.0)
+    # Promotion first tries to catch up from the (unreachable) peer: CATCHING_UP until it gives up.
+    wait_for(lambda: get(rb, "/status")["role"] == "ACTIVE", "node02 serving during the split")
     write(a, [1000 + i for i in range(a_writes)])
     time.sleep(0.05)
     write(b, [2000 + i for i in range(b_writes)])  # written last: wins the LWW setpoint
@@ -189,14 +216,15 @@ def test_plc_split_brain(lab, mode, a_writes, b_writes):
     assert s1["role"] == s2["role"] == "ACTIVE"  # both islands serve during the split
     lab.heal()
     put_role(rb, "BACKUP")
-    t0 = time.time()
-    while time.time() - t0 < 10:
+
+    def converged():
         s1, s2 = get(ra, "/status"), get(rb, "/status")
-        if s1["last_seq"] == s2["last_seq"] and s1["setpoint"] == s2["setpoint"] and s1.get("vv") == s2.get("vv"):
-            break
-        time.sleep(0.2)
+        return s1["last_seq"] == s2["last_seq"] and s1["setpoint"] == s2["setpoint"] and s1.get("vv") == s2.get("vv")
+
+    wait_for(converged, "PLC journals to converge")
     time.sleep(0.5)
-    v = opcua_client.verify_writes(acked, {"node01": f"127.0.0.1:{a}", "node02": f"127.0.0.1:{b}"})
+    hosts = {"node01": f"127.0.0.1:{a}", "node02": f"127.0.0.1:{b}"}
+    v = opcua_client.verify_writes(acked[a] | acked[b], hosts)
     s1, s2 = get(ra, "/status"), get(rb, "/status")
     assert v["identical"]
     assert s1["setpoint"] == s2["setpoint"]
@@ -207,4 +235,10 @@ def test_plc_split_brain(lab, mode, a_writes, b_writes):
         assert s1["setpoint"] == 2000.0 + b_writes - 1  # last write wins (node02 wrote last)
         assert s1["counts"]["node02"] > 0  # node02's island production is counted
     else:
-        assert v["writes_lost"] == b_writes and s2["discarded"] == b_writes
+        # As for the store: node01's writes all survive; node02's are lost where
+        # they conflict, and every loss is reported once, by node02.
+        assert opcua_client.verify_writes(acked[a], hosts)["writes_lost"] == 0
+        lost_b = opcua_client.verify_writes(acked[b], hosts)["writes_lost"]
+        if a_writes:
+            assert lost_b == b_writes
+        assert s1["discarded"] == 0 and s2["discarded"] == lost_b

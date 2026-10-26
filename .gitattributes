@@ -1,0 +1,3 @@
+# Keep LF in the repository and in checkouts (shell scripts, YAML linted on Linux).
+* text=auto eol=lf
+*.png binary
