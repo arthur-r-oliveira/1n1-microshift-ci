@@ -58,7 +58,7 @@ env:
   APP_REPO_URL: git@github.com:${{ github.repository }}.git
   # Argo CD follows this run's exact commit, so a push during a run can't
   # roll the workloads mid-test.
-  APP_REVISION: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+  APP_REVISION: ${{ github.sha }}
   KEEPALIVED_VIRTUAL_SERVER: ${{ inputs.keepalived_virtual_server && 'true' || 'false' }}
   ANSIBLE_FORCE_COLOR: "1"
   TEARDOWN_KEEP_IMAGES: ${{ vars.TEARDOWN_KEEP_IMAGES || 'true' }}
@@ -69,11 +69,14 @@ env:
 
 jobs:
   lint:
-    # Self-hosted runner on a public repo: never run code from forks.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, ushift-lab]
+    # GitHub-hosted: needs no lab, so pull requests (forks included) never
+    # touch the self-hosted runner.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Secret scan
         run: python3 tools/secret_scan.py
       - name: Toolchain
@@ -92,6 +95,10 @@ jobs:
 
   deploy:
     needs: lint
+    # Lab jobs run only for main (push, schedule, dispatch by maintainers),
+    # never for pull requests: a self-hosted runner on a public repo must not
+    # execute unreviewed code.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, ushift-lab]
     steps:
       - uses: actions/checkout@v4
