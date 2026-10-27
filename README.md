@@ -189,6 +189,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | `tools/node_sampler.py`, `tools/resources.py` | Resource sampler run on each node during the tests (cgroups, `/proc`), and its runner-side collection and summaries |
 | `tests/` | Unit tests (pytest): replication rules and a localhost split brain in both modes; run in the lint job |
 | `tools/publish.py` | Adds a run to the Pages site |
+| `tools/offline_dashboard.py` | Single-file offline copy of the dashboard, to attach to Slack or Jira |
 | `tools/findings.json` | Review notes on the guidance, shown on the dashboard |
 | `dashboard/` | Static dashboard (no external dependencies) |
 
