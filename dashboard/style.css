@@ -92,7 +92,7 @@ label.inline { display: inline-flex; gap: 8px; align-items: center; margin: 8px 
 .verdict { padding: 14px 20px; margin-bottom: 16px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
 .verdict .big { font-size: 18px; font-weight: 600; }
 
-.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .tile { padding: 12px 16px; }
 .tile .label { color: var(--text-secondary); font-size: 13px; }
 .tile .value { font-size: 28px; font-weight: 600; }

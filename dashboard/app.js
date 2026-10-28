@@ -890,6 +890,8 @@ function renderOvTiles() {
   const pass = runs.filter((r) => r.verdict === "pass").length;
   const errored = runs.filter((r) => r.verdict === "error").length;
   const lastInRange = runs[runs.length - 1];
+  const ran = runs.filter((r) => r.verdict !== "error");
+  const lastRan = ran[ran.length - 1];
   const day = INDEX.runs.filter((r) => Date.parse(r.started) >= Date.now() - 86400e3).length;
   const web = runs.map((r) => r.downtime_s?.["route-http"]);
   const lostRuns = runs.filter((r) => typeof r.store_lost === "number");
@@ -899,9 +901,12 @@ function renderOvTiles() {
     + (VER !== null ? ` (test definitions v${VER})` : "");
   box.append(
     statTile("Runs", runs.length, "", `${day} in the last 24 h`),
-    statTile("Pass rate", pct(pass, runs.length), "",
+    statTile("Pass rate, all runs", pct(pass, runs.length), "",
       `${pass} passed · ${runs.length - pass - errored} failed · ${errored} stopped before the tests`,
       rateStatus(pass, runs.length, lastInRange && lastInRange.verdict !== "pass")),
+    statTile("Pass rate, tests ran", pct(pass, ran.length), "",
+      `${pass} of ${ran.length} runs that reached the tests`,
+      rateStatus(pass, ran.length, lastRan && lastRan.verdict !== "pass")),
     statTile("Web failover downtime, median", quantile(web, 0.5)?.toFixed(2), "s",
       `p95 ${quantile(web, 0.95)?.toFixed(2) ?? "—"} s · doc claims ~3 s`),
     statTile("OPC-UA failover RTO, median", quantile(runs.map((r) => r.opcua_rto_failover_s), 0.5)?.toFixed(2), "s",
@@ -1023,7 +1028,10 @@ function renderModeTable() {
     const sum = (f) => sb.reduce((n, m) => n + (f(m) || 0), 0);
     const tr = el("tr");
     tr.append(el("td", {}, mode), el("td", { class: "num" }, String(runs.length)));
+    const ran = runs.filter((r) => r.verdict !== "error");
+    const lastRan = ran[ran.length - 1];
     tr.append(rateCell(pass, runs.length, lastMode && lastMode.verdict !== "pass"));
+    tr.append(rateCell(pass, ran.length, lastRan && lastRan.verdict !== "pass"));
     const t = el("td");
     for (const [s, n] of Object.entries(t24)) { t.append(badge(s), document.createTextNode(` ${n}  `)); }
     if (!Object.keys(t24).length) t.append(document.createTextNode("—"));
