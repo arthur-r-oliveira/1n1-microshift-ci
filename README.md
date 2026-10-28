@@ -255,6 +255,7 @@ Each run produces, all from the redacted results:
 - A job summary table on the GitHub Actions run page.
 - Badge data for this README (`data/badges/*.json` on the dashboard): lab pass rate, last run, planned-failover median.
 - Runs that stop before the tests (lint or deploy failed) are still published, as verdict `error` with the stage that failed, so the pass rate counts them.
+- The overview shows two pass rates: **all runs** (runs that stopped before the tests count as not passed; this is the headline and the README badge) and **tests ran** (only runs that reached the tests, so it answers whether the guidance held when it was tested). A stop before the tests is not necessarily a lab problem: the deploy can fail on MicroShift itself (FAILURES.md #26).
 - Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.
 
 ## What gets published
