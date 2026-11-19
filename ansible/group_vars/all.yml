@@ -109,8 +109,9 @@ plc_namespace: opcua-plc
 plc_nodeport: 30484
 plc_role_nodeport: 30485
 # Runaway workload for the edge-collapse test (T25), fenced by quota.
-# Off until the upstream image is public (it can't be pulled anonymously yet);
-# T25 reports 'skip' while it is off.
+# Runaway workload for T25 (public image, pinned by digest in
+# apps/dotnet-buggy-app). Off by default: it adds a pod to every node; T25
+# reports 'skip' while it is off. The local KVM lab turns it on.
 buggy_app_enabled: >-
   {{ lookup('ansible.builtin.env', 'BUGGY_APP_ENABLED') | default('false', true) | bool }}
 buggy_namespace: dotnet-buggy-app

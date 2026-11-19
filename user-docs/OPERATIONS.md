@@ -111,7 +111,7 @@ The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25
 | Step | Command | Notes |
 |---|---|---|
 | VMs | `lab/kvm/lab.sh up` | cloud-init registers them; a lab-only SSH key and `ssh`/`scp` wrappers live in `~/.config/ushift-lab` |
-| Deploy | `lab/kvm/lab.sh deploy` | `storage.yml` (second disk → VG `apps`) and `site.yml`, `APP_DEPLOY_METHOD=direct` from this checkout, `BUGGY_APP_ENABLED=true`. A locally built `dotnet-memory-leak-app:v2-hardened` is loaded onto the nodes first |
+| Deploy | `lab/kvm/lab.sh deploy` | `storage.yml` (second disk → VG `apps`) and `site.yml`, `APP_DEPLOY_METHOD=direct` from this checkout, `BUGGY_APP_ENABLED=true`. The nodes pull DotNetBuggyApp from quay.io by digest |
 | Test | `lab/kvm/lab.sh test` (default `--extras`) or `lab/kvm/lab.sh test --only edge` | results in `results/kvm/`, raw evidence in `~/.config/ushift-lab/raw`, site in `site-kvm/` |
 | Dashboard | `lab/kvm/lab.sh dashboard` | `http://127.0.0.1:8088/`, localhost only |
 | Share | `lab/kvm/lab.sh offline` | `dashboard-offline-kvm.html`: one file for Slack or Jira |

@@ -236,25 +236,8 @@ load_env() {
   [[ -n ${PULL_SECRET:-} ]] || die "PULL_SECRET not set (environment or repo .env)"
 }
 
-# Until the upstream image is public, ship a locally built one (podman build
-# -f Containerfile.hi in DotNetBuggyApp) to the nodes; CRI-O shares root's
-# container storage on RHEL and the tag is IfNotPresent.
-BUGGY_IMAGE=quay.io/rhn_support_arolivei/dotnet-memory-leak-app:v2-hardened
-load_buggy_image() {
-  if ! podman image exists "$BUGGY_IMAGE"; then
-    podman image exists localhost/dotnet-memory-leak-app:v2-hardened || { log "no local $BUGGY_IMAGE; nodes must pull it"; return; }
-    podman tag localhost/dotnet-memory-leak-app:v2-hardened "$BUGGY_IMAGE"
-  fi
-  for n in "${NODES[@]}"; do
-    log "loading $BUGGY_IMAGE on ushift-$n"
-    ssh "ushift-$n" 'command -v podman >/dev/null || dnf -q -y install podman'
-    podman save --format oci-archive "$BUGGY_IMAGE" | ssh "ushift-$n" "podman load -q >/dev/null && podman image exists $BUGGY_IMAGE"
-  done
-}
-
 cmd_deploy() {
   load_env
-  load_buggy_image
   cd "$REPO/ansible"
   ansible-playbook storage.yml
   ansible-playbook site.yml
