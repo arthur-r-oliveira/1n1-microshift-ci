@@ -96,7 +96,7 @@ flowchart TB
 
 ```mermaid
 flowchart LR
-  t["dispatch · push · cron"] --> lint["lint<br/>+ unit tests"] --> deploy["deploy<br/>fresh install"] --> test["test<br/>T01–T24"] --> publish --> teardown["teardown<br/>(always)"] --> next["next<br/>queue the next run"]
+  t["dispatch · push · cron"] --> lint["lint<br/>+ unit tests"] --> deploy["deploy<br/>fresh install"] --> test["test<br/>T01–T25"] --> publish --> teardown["teardown<br/>(always)"] --> next["next<br/>queue the next run"]
 ```
 
 Each run installs everything from scratch and removes it at the end, so every run proves a clean install. Runs are serialized by a concurrency group. The `next` job keeps them coming back to back, about 3 per hour. Odd run numbers test the **single-writer** replication mode, even ones **islands** (section 4.4).
@@ -192,6 +192,17 @@ A runaway pod on an edge node must not take the control plane, keepalived or the
 No systemd sandboxing (`MemoryMax`, `ProtectSystem`) on `microshift.service`: an OOM inside that unit would kill etcd. The drop-ins set `CPUAffinity` only, and a unit test enforces that.
 
 The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/DotNetBuggyApp), built on Red Hat Hardened .NET images. T25 (nightly) leaks memory, spikes CPU and fills ephemeral storage on Node 01. Meanwhile it watches the API server's `/readyz` on both nodes, the PLC through the VIP, keepalived's state and MicroShift's restarts. None of this is a KCS 7127121 claim. The results are reported as extras, and no finding is drawn from them until enough runs exist.
+
+**Results so far:** four T25 runs on the local KVM lab on 19 Nov 2026, no CI runs. These are single-lab observations, so they're unconfirmed, and `findings.json` has no entry yet.
+
+| Run | Code | T25a | T25b | T25c | T25d | Notes |
+|---|---|---|---|---|---|---|
+| `local-20261119162059` | `5e0c338` | fail | pass | fail | pass | Leak hit .NET's own heap limit; the full heap broke the disk fill (FAILURES.md #31) |
+| `local-20261119162849` | `5e0c338` + #31 fix, uncommitted | pass | pass | fail | pass | Real eviction missed: the pod ended `Succeeded` (#32) |
+| `local-20261119163402` | `5e0c338` + #31/#32 fixes, uncommitted | pass | pass | pass | pass | OOMKilled 5.7 s; 575 throttled periods; evicted 48.9 s |
+| `local-20261119183445` | `9a97291`, after a host reboot | pass | pass | pass | pass | OOMKilled 7.0 s; 596 throttled periods; evicted 33.8 s |
+
+The control-plane view held in all four runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab.sh test` now marks such runs `+dirty` in their ref.
 
 ## 5. Non-functional design
 

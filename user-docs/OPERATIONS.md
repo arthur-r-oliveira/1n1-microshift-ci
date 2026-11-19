@@ -115,6 +115,9 @@ The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25
 | Test | `lab/kvm/lab.sh test` (default `--extras`) or `lab/kvm/lab.sh test --only edge` | results in `results/kvm/`, raw evidence in `~/.config/ushift-lab/raw`, site in `site-kvm/` |
 | Dashboard | `lab/kvm/lab.sh dashboard` | `http://127.0.0.1:8088/`, localhost only |
 | Share | `lab/kvm/lab.sh offline` | `dashboard-offline-kvm.html`: one file for Slack or Jira |
+| Ring dump | `lab/kvm/lab.sh rings [1 2 3]` | each ring's live config on both nodes, as raw CLI output |
+| Live view | `lab/kvm/lab.sh watch` | one screen: per-core CPU (platform vs app cores), memory, MicroShift+etcd memory, per-pod CPU/memory/last end, API latency, VIP, PLC roles. Keys `m` `c` `d` trigger the runaway app on Node 01, `r` restarts it, `q` quits |
+| Cockpit + PCP | `lab/kvm/lab.sh cockpit` | `https://<node>:9090`, user `demo`, password in `~/.config/ushift-lab/cockpit.pass`. Local lab only: not in `site.yml`, so CI runs don't carry its overhead. PSI is off on RHEL 9 unless the kernel argument `psi=1` is set |
 | Remove | `lab/kvm/lab.sh down` (`--all` also removes the bastion and the network) | |
 
 **Your own shell:** the aliases exist only in the lab's SSH config. Run `export PATH=~/.config/ushift-lab/bin:$PATH` first, then `ssh ushift-node01` works (root, lab key). `~/.config/ushift-lab/ACCESS.md` lists the node IPs, the VIP, the app URLs and demo commands.

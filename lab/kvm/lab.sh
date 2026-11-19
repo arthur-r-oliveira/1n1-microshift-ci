@@ -10,6 +10,8 @@
 #   lab/kvm/lab.sh dashboard   # serve the local dashboard on 127.0.0.1
 #   lab/kvm/lab.sh offline     # single-file dashboard for Slack/Jira
 #   lab/kvm/lab.sh rings [1 2 3]  # dump each defense ring's config on both nodes
+#   lab/kvm/lab.sh watch       # one screen: nodes + pods, keys trigger the runaway app
+#   lab/kvm/lab.sh cockpit     # Cockpit + PCP on both nodes (local lab only)
 #   lab/kvm/lab.sh down [--all] # remove the node VMs and disks (--all: bastion and network too)
 #
 # Inputs (never committed; see user-docs/OPERATIONS.md "Local KVM lab"):
@@ -264,7 +266,11 @@ cmd_test() {
   local args=("$@"); [[ ${#args[@]} -gt 0 ]] || args=(--extras)
   mkdir -p results/kvm
   local rc=0
-  GITHUB_SHA=$(git rev-parse HEAD) GITHUB_REF_NAME=$(git rev-parse --abbrev-ref HEAD) GITHUB_EVENT_NAME=kvm-lab \
+  # A run from a modified tree is marked in its ref: the sha alone would claim
+  # code that wasn't what ran.
+  local ref; ref=$(git rev-parse --abbrev-ref HEAD)
+  git diff --quiet HEAD -- ansible apps tools || ref+="+dirty"
+  GITHUB_SHA=$(git rev-parse HEAD) GITHUB_REF_NAME=$ref GITHUB_EVENT_NAME=kvm-lab \
     python tools/run_tests.py --results-dir results/kvm "${args[@]}" || rc=$?
   python tools/publish.py results/kvm/results.json site-kvm
   log "published to site-kvm/ (lab/kvm/lab.sh dashboard)"
@@ -287,9 +293,27 @@ cmd_rings() {
   "$REPO/tools/rings.sh" "$@"
 }
 
-cmd_watch() {  # untested draft (19 Nov 2026)
+cmd_watch() {
   load_env
   python3 "$REPO/tools/edgewatch.py"
+}
+
+# Cockpit with PCP metrics (live and history) on both nodes. Local lab only:
+# not part of site.yml, so CI measurements don't carry its overhead. RHEL
+# refuses root logins in Cockpit, so a 'demo' admin user gets a generated
+# password, kept in $STATE/cockpit.pass.
+cmd_cockpit() {
+  load_env
+  [[ -f $STATE/cockpit.pass ]] || (umask 077; python3 -c 'import secrets; print(secrets.token_urlsafe(12))' > "$STATE/cockpit.pass")
+  local pw; pw=$(cat "$STATE/cockpit.pass")
+  for n in "${NODES[@]}"; do
+    log "Cockpit + PCP on ushift-$n"
+    ssh "ushift-$n" "dnf -q -y install cockpit cockpit-pcp pcp-zeroconf >/dev/null && \
+      systemctl enable --now cockpit.socket pmcd pmlogger >/dev/null 2>&1 && \
+      { id demo >/dev/null 2>&1 || useradd -m -G wheel demo; } && chpasswd <<< 'demo:$pw'" \
+      || die "Cockpit setup failed on ushift-$n"
+  done
+  log "Cockpit: https://${IP[node01]}:9090 and https://${IP[node02]}:9090  user demo, password in $STATE/cockpit.pass"
 }
 
 cmd_down() {
@@ -310,6 +334,6 @@ cmd_down() {
 }
 
 case ${1:-} in
-  up|bastion|deploy|test|dashboard|offline|rings|watch|down) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,24p' "$0"; exit 2 ;;
+  up|bastion|deploy|test|dashboard|offline|rings|watch|cockpit|down) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,26p' "$0"; exit 2 ;;
 esac

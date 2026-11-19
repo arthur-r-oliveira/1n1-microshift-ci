@@ -49,7 +49,7 @@ mem = {l.split(":")[0]: int(l.split()[1]) for l in open("/proc/meminfo")}
 psi = {}
 for r in ("cpu", "memory", "io"):
     try: psi[r] = float(open(f"/proc/pressure/{r}").readline().split()[1].split("=")[1])
-    except Exception: psi[r] = None
+    except Exception: psi[r] = None  # RHEL 9 boots with psi=0 unless the kernel argument psi=1 is set
 st = os.statvfs("/var")
 reserved = ""
 try: reserved = json.load(open("/etc/kubernetes/openshift-workload-pinning"))["management"]["cpuset"]
@@ -107,7 +107,7 @@ def http(url, timeout=2, ctx=None):
     t = time.time()
     try:
         with urllib.request.urlopen(url, timeout=timeout, context=ctx) as r:
-            return r.status, r.read(300).decode(errors="replace"), (time.time() - t) * 1000
+            return r.status, r.read(8192).decode(errors="replace"), (time.time() - t) * 1000
     except urllib.error.HTTPError as e:
         return e.code, "", (time.time() - t) * 1000
     except Exception as e:
@@ -157,7 +157,6 @@ class Watch:
                        "[m]emory leak  [c]pu spike  [d]isk fill  [r]estart buggy pod  [q]uit", "1;37;44"), ""]
         lines.append(f" VIP {self.vip} served by: {vip}     PLC: {plc}")
         for h, s in zip(self.hosts, nodes):
-            name = s.get("pods") and h or h
             lines.append("")
             if "error" in s:
                 lines.append(color(f" {h}: unreachable ({s['error']})", "31"))
@@ -179,10 +178,12 @@ class Watch:
             ms_mem = int(s["ms_mem"]) / 2**20 if s["ms_mem"].isdigit() else 0
             lines.append(color(f" {h}", "1") + f"   {api_s}   {s['cond'].strip()}")
             lines.append("   CPU  " + "   ".join(cores) + "    (P = platform, Ring 1; A = apps)")
+            psi = s["psi"]
+            psi_s = ("PSI off (kernel arg psi=1 to enable)" if all(v is None for v in psi.values()) else
+                     f"PSI some avg10 cpu {psi['cpu']} mem {psi['memory']} io {psi['io']}")
             lines.append(f"   MEM  {bar(mem_pct)} {mem_pct:4.1f}% used, {s['mem_avail'] / 2**20:5.1f} GiB free   "
-                         f"microshift+etcd {ms_mem:6.0f} MiB   PSI some avg10 cpu {s['psi']['cpu']} mem {s['psi']['memory']} "
-                         f"io {s['psi']['io']}   /var free {s['var_free_pct']}%")
-            lines.append(f"   {'POD':42} {'CPU m':>6} {'MEM MiB':>8} {'RESTARTS':>8}  LAST END")
+                         f"microshift+etcd {ms_mem:6.0f} MiB   {psi_s}   /var free {s['var_free_pct']}%")
+            lines.append(f"   {'NAMESPACE/POD:CONTAINER':46} {'CPU m':>6} {'MEM MiB':>8} {'RESTARTS':>8}  LAST END")
             pp = {p["pod"] + "/" + p["name"]: p for p in (prev or {}).get("pods", [])}
             for p in sorted(s["pods"], key=lambda p: (p["ns"], p["pod"])):
                 key = p["pod"] + "/" + p["name"]
@@ -191,7 +192,8 @@ class Watch:
                     cpu_m = f"{(p['cpu_ns'] - pp[key]['cpu_ns']) / 1e6 / (s['t'] - prev['t']):6.0f}"
                 last = p.get("last", "")
                 last = color(last, "31") if "OOMKilled" in last else last
-                lines.append(f"   {(p['ns'] + '/' + p['pod'])[:42]:42} {cpu_m:>6} {p['mem'] / 2**20:8.0f} "
+                label = f"{p['ns']}/{p['pod'][:22]}:{p['name']}"
+                lines.append(f"   {label[:46]:46} {cpu_m:>6} {p['mem'] / 2**20:8.0f} "
                              f"{p.get('attempt', 0):>8}  {last}")
             self.prev[h] = s
         lines += ["", " events:"] + [f"   {x}" for x in self.log]
