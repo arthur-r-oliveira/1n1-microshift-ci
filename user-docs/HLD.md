@@ -240,7 +240,7 @@ The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/Do
 | 14 | The PLC **advertises the VIP** as its endpoint and listens on all addresses | Clients that read the endpoint from discovery get an address that survives a failover |
 | 15 | **Workload partitioning** instead of systemd resource limits on MicroShift | Pinning keeps app pods off the platform CPUs without giving the kernel a reason to kill etcd |
 | 16 | App PVCs in a **separate thin pool**, chosen by `storage.yml` and detected by `site.yml` | A full pool fails PVC writes only; the root filesystem (etcd, images, logs) is protected by ephemeral limits and `evictionHard` instead |
-| 17 | `DOTNET_GCHeapHardLimitPercent=0x64` for the runaway app | .NET aborts itself at about 75% of its memory limit (exit 134, seen once locally). At 100% the kernel's OOM kill fires, which is the fence T25a checks |
+| 17 | `DOTNET_GCHeapHardLimit=0x40000000` (1 GiB, above the 384Mi limit) for the runaway app | With the GC's own cap at or below the container limit, the leak ends in an in-process `OutOfMemoryException` or an abort, not the kernel's OOM kill that T25a checks (FAILURES.md #31) |
 
 ## 8. References
 

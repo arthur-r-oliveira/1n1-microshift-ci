@@ -9,6 +9,7 @@
 #   lab/kvm/lab.sh test [args] # tools/run_tests.py (default: --extras), then publish locally
 #   lab/kvm/lab.sh dashboard   # serve the local dashboard on 127.0.0.1
 #   lab/kvm/lab.sh offline     # single-file dashboard for Slack/Jira
+#   lab/kvm/lab.sh rings [1 2 3]  # dump each defense ring's config on both nodes
 #   lab/kvm/lab.sh down [--all] # remove the node VMs and disks (--all: bastion and network too)
 #
 # Inputs (never committed; see user-docs/OPERATIONS.md "Local KVM lab"):
@@ -281,6 +282,16 @@ cmd_offline() {
   python tools/offline_dashboard.py --site site-kvm -o dashboard-offline-kvm.html "$@"
 }
 
+cmd_rings() {
+  load_env
+  "$REPO/tools/rings.sh" "$@"
+}
+
+cmd_watch() {  # untested draft (19 Nov 2026)
+  load_env
+  python3 "$REPO/tools/edgewatch.py"
+}
+
 cmd_down() {
   need_libvirt
   local vms=("${NODES[@]}")
@@ -299,6 +310,6 @@ cmd_down() {
 }
 
 case ${1:-} in
-  up|bastion|deploy|test|dashboard|offline|down) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,23p' "$0"; exit 2 ;;
+  up|bastion|deploy|test|dashboard|offline|rings|watch|down) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,24p' "$0"; exit 2 ;;
 esac

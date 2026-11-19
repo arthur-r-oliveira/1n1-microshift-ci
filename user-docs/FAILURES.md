@@ -38,6 +38,8 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 28 | Test runner | T09/T09b failed without saying what diverged; run #212's Node 02 failure left no evidence | fixed (evidence), cause of #212 open |
 | 29 | Storage | `storage.yml` couldn't create the `apps` VG on the local KVM lab: no `pvs` | fixed |
 | 30 | Ansible | The CPU-pinning handler failed on fresh nodes: `try-restart keepalived` returns 5 before keepalived is installed | fixed |
+| 31 | Test runner | T25a: the leak hit .NET's own heap limit (`OutOfMemoryException`), not the kernel's OOM kill; the full heap then made T25c fail too | fixed |
+| 32 | Test runner | T25c missed a real eviction: on Kubernetes 1.35 the evicted pod ends `Succeeded`, not `Failed/Evicted` | fixed |
 
 ## Replication and application behaviour
 
@@ -221,6 +223,26 @@ Local test scripts killed leftovers with `pkill -f "src/plc.py"`. The calling sh
 **Fix:** the handler accepts rc 5 (`failed_when: rc not in [0, 5]`).
 
 **Guard:** every deploy on a fresh node (the CI lab tears down after each run, and the local KVM lab) runs this handler before keepalived is installed.
+
+### 31. T25a: leak ended in .NET's `OutOfMemoryException`, not an OOM kill (fixed)
+
+**Symptom:** first T25 run on the local KVM lab (19 Nov 2026, run `local-20261119162059`): T25a "no OOMKilled within 90s", then T25c "not evicted within 150s" with `/var` unchanged. T25b and T25d passed.
+
+**Root cause:** with `DOTNET_GCHeapHardLimitPercent=0x64` the GC still enforced its own heap ceiling. At about 281 MB it threw `OutOfMemoryException`; Kestrel caught it as a failed request and the process kept running with a full heap. A local podman check of the same setting had been OOM-killed. The outcome depends on runtime overhead, and a single local observation had been taken as settled. The disk fill then ran in the same pod: its first 1 MiB allocation failed, so nothing was written (the pod's `/tmp` emptyDir stayed at 0 bytes) and nothing was logged.
+
+**Fix:** `DOTNET_GCHeapHardLimit=0x40000000` (1 GiB, above the 384Mi limit): the kernel's cgroup OOM kill is the only possible end. Checked on Node 01: OOMKilled, exit 137, 7 s after the trigger. T25 now starts each phase from a new pod (`fresh_buggy_pod`).
+
+**Guard:** `test_deployment_hardening` asserts the GC limit is above the container limit; T25a gates on `OOMKilled`.
+
+### 32. T25c missed a real eviction (fixed)
+
+**Symptom:** second T25 run on the local KVM lab (19 Nov 2026): T25c "not evicted within 150s". The kubelet had evicted the pod about 60 s after the fill started: Event `Evicted`, `Usage of EmptyDir volume "tmp" exceeds the limit "256Mi"`.
+
+**Root cause:** T25c looked for a pod with phase `Failed` and reason `Evicted`. On Kubernetes 1.35 (MicroShift 4.22), the evicted .NET process exits 0 on SIGTERM, and the pod ends as phase `Succeeded` with no reason. Only the Event records the eviction.
+
+**Fix:** T25c reads the namespace's `Evicted` Events since the trigger (`eviction_messages`) and reports the kubelet's message. The cleanup deletes every pod that isn't Running.
+
+**Guard:** `test_eviction_messages_from_events`.
 
 ### 7. The cron fallback runs while continuous runs are paused (by design)
 

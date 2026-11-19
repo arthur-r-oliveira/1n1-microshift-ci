@@ -1,0 +1,371 @@
+################################################################################
+# ushift-node01   2026-11-19T16:31:06Z
+################################################################################
+
+=========== RING 1: CPU partitioning (platform on reserved CPUs) ===========
+
+--- CPUs on the node
+$ nproc; lscpu | grep -E '^(CPU\(s\)|On-line|NUMA node0)'
+4
+CPU(s):                                  4
+On-line CPU(s) list:                     0-3
+NUMA node0 CPU(s):                       0-3
+
+--- systemd CPUAffinity of platform services (drop-ins)
+$ systemctl show -p Id -p CPUAffinity microshift crio ovs-vswitchd ovsdb-server keepalived | paste - - -
+CPUAffinity=0-1	Id=microshift.service	
+CPUAffinity=0-1	Id=crio.service	
+CPUAffinity=0-1	Id=ovs-vswitchd.service	
+CPUAffinity=0-1	Id=ovsdb-server.service	
+CPUAffinity=0-1	Id=keepalived.service	
+
+--- Effective affinity of the running processes
+$ taskset -cp 33370  # microshift
+pid 33370's current affinity list: 0,1
+$ taskset -cp 27667  # crio
+pid 27667's current affinity list: 0,1
+$ taskset -cp 22783  # ovs-vswitchd
+pid 22783's current affinity list: 0
+$ taskset -cp 32553  # keepalived
+pid 32553's current affinity list: 0,1
+
+--- No sandboxing on microshift.service (by design: an OOM there would kill etcd)
+$ systemctl show microshift -p MemoryMax -p MemoryHigh -p ProtectSystem -p ProtectHome -p PrivateTmp
+MemoryHigh=infinity
+MemoryMax=infinity
+PrivateTmp=no
+ProtectHome=no
+ProtectSystem=no
+
+--- Drop-in files
+$ ls /etc/systemd/system/*.service.d/10-cpuaffinity.conf
+/etc/systemd/system/crio.service.d/10-cpuaffinity.conf
+/etc/systemd/system/keepalived.service.d/10-cpuaffinity.conf
+/etc/systemd/system/microshift.service.d/10-cpuaffinity.conf
+/etc/systemd/system/ovs-vswitchd.service.d/10-cpuaffinity.conf
+/etc/systemd/system/ovsdb-server.service.d/10-cpuaffinity.conf
+
+--- Workload pinning (management pods)
+$ cat /etc/kubernetes/openshift-workload-pinning; echo
+{"management": {"cpuset": "0-1"}}
+
+
+--- CRI-O workload partition
+$ cat /etc/crio/crio.conf.d/20-microshift-workload-partition.conf
+# Managed by Ansible (1n1-microshift-ci): MicroShift workload partitioning.
+# Pods annotated as management workloads, and pod infra containers, run on
+# the reserved CPUs.
+[crio.runtime]
+infra_ctr_cpuset = "0-1"
+
+[crio.runtime.workloads.management]
+activation_annotation = "target.workload.openshift.io/management"
+annotation_prefix = "resources.workload.openshift.io"
+resources = { "cpushares" = 0, "cpuset" = "0-1" }
+
+--- Kubelet CPU manager (live config and state)
+reservedSystemCPUs: "0-1"
+cpuManagerPolicy: "static"
+cpuManagerReconcilePeriod: "5s"
+$ cat /var/lib/kubelet/cpu_manager_state; echo
+{"policyName":"static","defaultCpuSet":"2-3","checksum":3728209010}
+
+=========== RING 2: storage isolation and eviction tripwires ===========
+
+--- Volume groups and thin pools
+$ vgs
+  VG   #PV #LV #SN Attr   VSize   VFree
+  apps   1   3   0 wz--n- <40.00g 2.00g
+$ lvs -o lv_name,vg_name,pool_lv,lv_size,data_percent,metadata_percent
+  LV                                   VG   Pool     LSize   Data%  Meta% 
+  786bc544-98ec-4c06-b041-4a0fe199c172 apps thinpool   1.00g 6.32         
+  b95e782c-f2a5-421c-ac30-93a96019100d apps thinpool   1.00g 6.32         
+  thinpool                             apps          <37.92g 0.33   10.58 
+
+--- LVMS device class
+$ cat /etc/microshift/lvmd.yaml
+# Managed by Ansible (1n1-microshift-ci)
+socket-name: /run/lvmd/lvmd.socket
+device-classes:
+  # The name stays 'default' so StorageClass topolvm-provisioner (store and
+  # PLC PVCs) keeps working whichever layout is in use.
+  - name: default
+    volume-group: apps
+    default: true
+    # Ring 2: app PVCs live in their own thin pool; a full pool fails PVC
+    # writes, never / or etcd.
+    type: thin
+    thin-pool:
+      name: thinpool
+      overprovision-ratio: 1.0
+
+--- StorageClasses and PVCs
+$ oc get sc
+NAME                            PROVISIONER   RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+topolvm-provisioner (default)   topolvm.io    Delete          WaitForFirstConsumer   true                   133m
+$ oc get pvc -A
+NAMESPACE          NAME         STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS          VOLUMEATTRIBUTESCLASS   AGE
+opcua-plc          plc-data     Bound    pvc-7bfd1007-31a4-4c0e-b6af-f354655344de   1Gi        RWO            topolvm-provisioner   <unset>                 12m
+replicated-store   store-data   Bound    pvc-b8092c79-f375-48ff-b904-a3606d88ea4e   1Gi        RWO            topolvm-provisioner   <unset>                 12m
+
+--- Root filesystem (OS, etcd, images, ephemeral storage, logs)
+$ df -h / /var | sort -u
+/dev/vda4       119G  7.5G  112G   7% /
+Filesystem      Size  Used Avail Use% Mounted on
+$ du -sh /var/lib/microshift /var/lib/containers /var/log/pods 2>/dev/null
+129M	/var/lib/microshift
+13G	/var/lib/containers
+780K	/var/log/pods
+
+--- Kubelet reservations and hard eviction (live config)
+systemReserved: {"cpu": "2", "ephemeral-storage": "2Gi", "memory": "1Gi"}
+evictionHard: {"imagefs.available": "15%", "memory.available": "500Mi", "nodefs.available": "15%", "nodefs.inodesFree": "10%"}
+evictionPressureTransitionPeriod: "30s"
+containerLogMaxSize: "50Mi"
+containerLogMaxFiles: 3
+
+--- Node capacity vs allocatable
+$ oc get node ushift-node01 -o jsonpath='{range .status.capacity}{end}capacity:    {.status.capacity}{"\n"}allocatable: {.status.allocatable}{"\n"}'
+capacity:    {"cpu":"4","ephemeral-storage":"124508140Ki","hugepages-1Gi":"0","hugepages-2Mi":"0","management.workload.openshift.io/cores":"4k","memory":"16041520Ki","pods":"250"}
+allocatable: {"cpu":"2","ephemeral-storage":"106224400649","hugepages-1Gi":"0","hugepages-2Mi":"0","management.workload.openshift.io/cores":"4k","memory":"14480944Ki","pods":"250"}
+
+--- Node pressure conditions
+$ oc get node ushift-node01 -o jsonpath='{range .status.conditions[*]}{.type}={.status}  {end}{"\n"}'
+MemoryPressure=False  DiskPressure=False  PIDPressure=False  Ready=True  
+
+=========== RING 3: namespace fence (dotnet-buggy-app) ===========
+
+--- LimitRange and ResourceQuota (used / hard)
+$ oc -n dotnet-buggy-app describe limitrange,resourcequota
+Name:       fence
+Namespace:  dotnet-buggy-app
+Type        Resource           Min  Max    Default Request  Default Limit  Max Limit/Request Ratio
+----        --------           ---  ---    ---------------  -------------  -----------------------
+Container   memory             -    512Mi  256Mi            384Mi          -
+Container   cpu                -    1      100m             500m           -
+Container   ephemeral-storage  -    1Gi    128Mi            512Mi          -
+Pod         memory             -    512Mi  -                -              -
+
+
+Name:                       fence
+Namespace:                  dotnet-buggy-app
+Resource                    Used   Hard
+--------                    ----   ----
+limits.cpu                  500m   1
+limits.ephemeral-storage    512Mi  1Gi
+limits.memory               384Mi  768Mi
+persistentvolumeclaims      0      0
+pods                        1      2
+requests.cpu                100m   500m
+requests.ephemeral-storage  128Mi  512Mi
+requests.memory             256Mi  512Mi
+requests.storage            0      0
+services.loadbalancers      0      0
+services.nodeports          1      1
+
+--- NetworkPolicy
+$ oc -n dotnet-buggy-app get networkpolicy fence -o jsonpath='{.spec}'; echo
+{"ingress":[{"ports":[{"port":8881,"protocol":"TCP"}]}],"podSelector":{},"policyTypes":["Ingress","Egress"]}
+
+--- Pod resources, QoS and last termination
+$ oc -n dotnet-buggy-app get pods -o custom-columns='POD:.metadata.name,PHASE:.status.phase,QOS:.status.qosClass,RESTARTS:.status.containerStatuses[0].restartCount,LAST:.status.containerStatuses[0].lastState.terminated.reason,EXIT:.status.containerStatuses[0].lastState.terminated.exitCode'
+POD                                 PHASE       QOS         RESTARTS   LAST     EXIT
+dotnet-buggy-app-5d559c74f7-pszbm   Succeeded   Burstable   0          <none>   <none>
+dotnet-buggy-app-5d559c74f7-xh5v7   Running     Burstable   0          <none>   <none>
+$ oc -n dotnet-buggy-app get deploy dotnet-buggy-app -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}{.spec.template.spec.containers[0].env}{"\n"}'
+{"limits":{"cpu":"500m","ephemeral-storage":"512Mi","memory":"384Mi"},"requests":{"cpu":"100m","ephemeral-storage":"128Mi","memory":"256Mi"}}
+[{"name":"ASPNETCORE_URLS","value":"http://+:8881"},{"name":"DOTNET_GCHeapHardLimit","value":"0x40000000"},{"name":"DOTNET_gcServer","value":"0"},{"name":"DOTNET_DbgEnableMiniDump","value":"0"},{"name":"DOTNET_EnableDiagnostics","value":"0"}]
+
+--- Neighbours (restart counts)
+$ oc -n opcua-plc get pods
+NAME                         READY   STATUS    RESTARTS   AGE
+opcua-plc-5dddf49f94-7dfbh   1/1     Running   0          12m
+$ oc -n replicated-store get pods
+NAME                                READY   STATUS    RESTARTS   AGE
+replicated-store-79594bf6f4-jpwgt   1/1     Running   0          12m
+
+################################################################################
+# ushift-node02   2026-11-19T16:31:17Z
+################################################################################
+
+=========== RING 1: CPU partitioning (platform on reserved CPUs) ===========
+
+--- CPUs on the node
+$ nproc; lscpu | grep -E '^(CPU\(s\)|On-line|NUMA node0)'
+4
+CPU(s):                                  4
+On-line CPU(s) list:                     0-3
+NUMA node0 CPU(s):                       0-3
+
+--- systemd CPUAffinity of platform services (drop-ins)
+$ systemctl show -p Id -p CPUAffinity microshift crio ovs-vswitchd ovsdb-server keepalived | paste - - -
+CPUAffinity=0-1	Id=microshift.service	
+CPUAffinity=0-1	Id=crio.service	
+CPUAffinity=0-1	Id=ovs-vswitchd.service	
+CPUAffinity=0-1	Id=ovsdb-server.service	
+CPUAffinity=0-1	Id=keepalived.service	
+
+--- Effective affinity of the running processes
+$ taskset -cp 33126  # microshift
+pid 33126's current affinity list: 0,1
+$ taskset -cp 27355  # crio
+pid 27355's current affinity list: 0,1
+$ taskset -cp 22480  # ovs-vswitchd
+pid 22480's current affinity list: 0
+$ taskset -cp 32313  # keepalived
+pid 32313's current affinity list: 0,1
+
+--- No sandboxing on microshift.service (by design: an OOM there would kill etcd)
+$ systemctl show microshift -p MemoryMax -p MemoryHigh -p ProtectSystem -p ProtectHome -p PrivateTmp
+MemoryHigh=infinity
+MemoryMax=infinity
+PrivateTmp=no
+ProtectHome=no
+ProtectSystem=no
+
+--- Drop-in files
+$ ls /etc/systemd/system/*.service.d/10-cpuaffinity.conf
+/etc/systemd/system/crio.service.d/10-cpuaffinity.conf
+/etc/systemd/system/keepalived.service.d/10-cpuaffinity.conf
+/etc/systemd/system/microshift.service.d/10-cpuaffinity.conf
+/etc/systemd/system/ovs-vswitchd.service.d/10-cpuaffinity.conf
+/etc/systemd/system/ovsdb-server.service.d/10-cpuaffinity.conf
+
+--- Workload pinning (management pods)
+$ cat /etc/kubernetes/openshift-workload-pinning; echo
+{"management": {"cpuset": "0-1"}}
+
+
+--- CRI-O workload partition
+$ cat /etc/crio/crio.conf.d/20-microshift-workload-partition.conf
+# Managed by Ansible (1n1-microshift-ci): MicroShift workload partitioning.
+# Pods annotated as management workloads, and pod infra containers, run on
+# the reserved CPUs.
+[crio.runtime]
+infra_ctr_cpuset = "0-1"
+
+[crio.runtime.workloads.management]
+activation_annotation = "target.workload.openshift.io/management"
+annotation_prefix = "resources.workload.openshift.io"
+resources = { "cpushares" = 0, "cpuset" = "0-1" }
+
+--- Kubelet CPU manager (live config and state)
+reservedSystemCPUs: "0-1"
+cpuManagerPolicy: "static"
+cpuManagerReconcilePeriod: "5s"
+$ cat /var/lib/kubelet/cpu_manager_state; echo
+{"policyName":"static","defaultCpuSet":"2-3","checksum":3728209010}
+
+=========== RING 2: storage isolation and eviction tripwires ===========
+
+--- Volume groups and thin pools
+$ vgs
+  VG   #PV #LV #SN Attr   VSize   VFree
+  apps   1   3   0 wz--n- <40.00g 2.00g
+$ lvs -o lv_name,vg_name,pool_lv,lv_size,data_percent,metadata_percent
+  LV                                   VG   Pool     LSize   Data%  Meta% 
+  3ff66e09-a3c8-4d9d-bd24-b6856f531629 apps thinpool   1.00g 6.32         
+  c9358aff-05da-4a04-a6d1-3f50e470eb54 apps thinpool   1.00g 6.32         
+  thinpool                             apps          <37.92g 0.33   10.58 
+
+--- LVMS device class
+$ cat /etc/microshift/lvmd.yaml
+# Managed by Ansible (1n1-microshift-ci)
+socket-name: /run/lvmd/lvmd.socket
+device-classes:
+  # The name stays 'default' so StorageClass topolvm-provisioner (store and
+  # PLC PVCs) keeps working whichever layout is in use.
+  - name: default
+    volume-group: apps
+    default: true
+    # Ring 2: app PVCs live in their own thin pool; a full pool fails PVC
+    # writes, never / or etcd.
+    type: thin
+    thin-pool:
+      name: thinpool
+      overprovision-ratio: 1.0
+
+--- StorageClasses and PVCs
+$ oc get sc
+NAME                            PROVISIONER   RECLAIMPOLICY   VOLUMEBINDINGMODE      ALLOWVOLUMEEXPANSION   AGE
+topolvm-provisioner (default)   topolvm.io    Delete          WaitForFirstConsumer   true                   134m
+$ oc get pvc -A
+NAMESPACE          NAME         STATUS   VOLUME                                     CAPACITY   ACCESS MODES   STORAGECLASS          VOLUMEATTRIBUTESCLASS   AGE
+opcua-plc          plc-data     Bound    pvc-464aca09-1f5e-4e0c-a22b-0e8cd1a56426   1Gi        RWO            topolvm-provisioner   <unset>                 12m
+replicated-store   store-data   Bound    pvc-69be80eb-400f-4b34-afee-bd660f0a838e   1Gi        RWO            topolvm-provisioner   <unset>                 12m
+
+--- Root filesystem (OS, etcd, images, ephemeral storage, logs)
+$ df -h / /var | sort -u
+/dev/vda4       119G  7.1G  112G   6% /
+Filesystem      Size  Used Avail Use% Mounted on
+$ du -sh /var/lib/microshift /var/lib/containers /var/log/pods 2>/dev/null
+129M	/var/lib/microshift
+13G	/var/lib/containers
+816K	/var/log/pods
+
+--- Kubelet reservations and hard eviction (live config)
+systemReserved: {"cpu": "2", "ephemeral-storage": "2Gi", "memory": "1Gi"}
+evictionHard: {"imagefs.available": "15%", "memory.available": "500Mi", "nodefs.available": "15%", "nodefs.inodesFree": "10%"}
+evictionPressureTransitionPeriod: "30s"
+containerLogMaxSize: "50Mi"
+containerLogMaxFiles: 3
+
+--- Node capacity vs allocatable
+$ oc get node ushift-node02 -o jsonpath='{range .status.capacity}{end}capacity:    {.status.capacity}{"\n"}allocatable: {.status.allocatable}{"\n"}'
+capacity:    {"cpu":"4","ephemeral-storage":"124508140Ki","hugepages-1Gi":"0","hugepages-2Mi":"0","management.workload.openshift.io/cores":"4k","memory":"16041520Ki","pods":"250"}
+allocatable: {"cpu":"2","ephemeral-storage":"106224400649","hugepages-1Gi":"0","hugepages-2Mi":"0","management.workload.openshift.io/cores":"4k","memory":"14480944Ki","pods":"250"}
+
+--- Node pressure conditions
+$ oc get node ushift-node02 -o jsonpath='{range .status.conditions[*]}{.type}={.status}  {end}{"\n"}'
+MemoryPressure=False  DiskPressure=False  PIDPressure=False  Ready=True  
+
+=========== RING 3: namespace fence (dotnet-buggy-app) ===========
+
+--- LimitRange and ResourceQuota (used / hard)
+$ oc -n dotnet-buggy-app describe limitrange,resourcequota
+Name:       fence
+Namespace:  dotnet-buggy-app
+Type        Resource           Min  Max    Default Request  Default Limit  Max Limit/Request Ratio
+----        --------           ---  ---    ---------------  -------------  -----------------------
+Container   cpu                -    1      100m             500m           -
+Container   ephemeral-storage  -    1Gi    128Mi            512Mi          -
+Container   memory             -    512Mi  256Mi            384Mi          -
+Pod         memory             -    512Mi  -                -              -
+
+
+Name:                       fence
+Namespace:                  dotnet-buggy-app
+Resource                    Used   Hard
+--------                    ----   ----
+limits.cpu                  500m   1
+limits.ephemeral-storage    512Mi  1Gi
+limits.memory               384Mi  768Mi
+persistentvolumeclaims      0      0
+pods                        1      2
+requests.cpu                100m   500m
+requests.ephemeral-storage  128Mi  512Mi
+requests.memory             256Mi  512Mi
+requests.storage            0      0
+services.loadbalancers      0      0
+services.nodeports          1      1
+
+--- NetworkPolicy
+$ oc -n dotnet-buggy-app get networkpolicy fence -o jsonpath='{.spec}'; echo
+{"ingress":[{"ports":[{"port":8881,"protocol":"TCP"}]}],"podSelector":{},"policyTypes":["Ingress","Egress"]}
+
+--- Pod resources, QoS and last termination
+$ oc -n dotnet-buggy-app get pods -o custom-columns='POD:.metadata.name,PHASE:.status.phase,QOS:.status.qosClass,RESTARTS:.status.containerStatuses[0].restartCount,LAST:.status.containerStatuses[0].lastState.terminated.reason,EXIT:.status.containerStatuses[0].lastState.terminated.exitCode'
+POD                                 PHASE     QOS         RESTARTS   LAST     EXIT
+dotnet-buggy-app-5d559c74f7-br4tk   Running   Burstable   0          <none>   <none>
+$ oc -n dotnet-buggy-app get deploy dotnet-buggy-app -o jsonpath='{.spec.template.spec.containers[0].resources}{"\n"}{.spec.template.spec.containers[0].env}{"\n"}'
+{"limits":{"cpu":"500m","ephemeral-storage":"512Mi","memory":"384Mi"},"requests":{"cpu":"100m","ephemeral-storage":"128Mi","memory":"256Mi"}}
+[{"name":"ASPNETCORE_URLS","value":"http://+:8881"},{"name":"DOTNET_GCHeapHardLimit","value":"0x40000000"},{"name":"DOTNET_gcServer","value":"0"},{"name":"DOTNET_DbgEnableMiniDump","value":"0"},{"name":"DOTNET_EnableDiagnostics","value":"0"}]
+
+--- Neighbours (restart counts)
+$ oc -n opcua-plc get pods
+NAME                         READY   STATUS    RESTARTS   AGE
+opcua-plc-5dddf49f94-9427w   1/1     Running   0          12m
+$ oc -n replicated-store get pods
+NAME                                READY   STATUS    RESTARTS   AGE
+replicated-store-79594bf6f4-4qqxw   1/1     Running   0          12m
+

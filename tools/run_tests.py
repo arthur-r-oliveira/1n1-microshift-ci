@@ -1214,6 +1214,25 @@ def is_evicted(pod):
     return st.get("phase") == "Failed" and st.get("reason") == "Evicted"
 
 
+def eviction_messages(events, since):
+    """Kubelet 'Evicted' messages from `oc get events -o json` at or after
+    epoch `since`. On Kubernetes 1.35 an evicted pod whose process exits 0 on
+    SIGTERM ends as phase Succeeded with no reason: the Event is the only
+    record of the eviction (FAILURES.md #32)."""
+    out = []
+    for e in events.get("items", []):
+        if e.get("reason") != "Evicted" or e.get("involvedObject", {}).get("kind") != "Pod":
+            continue
+        ts = e.get("lastTimestamp") or e.get("eventTime") or (e.get("metadata") or {}).get("creationTimestamp")
+        try:
+            t = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except (AttributeError, ValueError):
+            continue
+        if t >= since - 1:
+            out.append(e.get("message", ""))
+    return out
+
+
 def availability(samples):
     """(fraction of OK samples, longest outage in s) for one target's samples.
     An outage runs from its first failed sample to the next OK sample (or the
@@ -1299,6 +1318,14 @@ def buggy_running(h):
             and all(c.get("ready") for c in p["status"].get("containerStatuses", []))]
 
 
+def fresh_buggy_pod(h):
+    """Start each T25 phase from a new pod: a phase that leaves the app in a
+    bad state (e.g. a full heap) must not decide the next one (FAILURES.md #31)."""
+    out(h, f"{OC} -n {BUGGY_NS} delete pods --all --wait=true", timeout=180)
+    if not wait_until(lambda: buggy_running(h), 180, 2):
+        raise RuntimeError("dotnet-buggy-app did not come back Running/Ready on node01")
+
+
 def ns_restarts(h, ns):
     return sum(pod_restarts(p) for p in json.loads(out(h, f"{OC} -n {ns} get pods -o json"))["items"])
 
@@ -1363,6 +1390,7 @@ def t25_edge_collapse(ctx, prober):
             wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
 
         # T25a: memory leak -> OOMKilled inside the 384Mi limit
+        fresh_buggy_pod(h)
         before = buggy_running(h)[0]
         t_a = time.time()
         trigger(ctx, h, "/triggerMemoryLeak")
@@ -1379,7 +1407,7 @@ def t25_edge_collapse(ctx, prober):
                           + f"; neighbour restarts {hit}", t_oom if oom else None, "s", 90))
 
         # T25b: CPU spike -> throttled at 500m, platform CPUs untouched
-        wait_until(lambda: buggy_running(h), 180, 2)
+        fresh_buggy_pod(h)
         thr0 = throttled(h)
         t_b = time.time()
         code = trigger(ctx, h, "/triggerCpuSpike?seconds=60&threads=4")
@@ -1401,16 +1429,20 @@ def t25_edge_collapse(ctx, prober):
                               f"PLC longest gap {gap}s", gap, "s", plc_gap_limit))
 
         # T25c: disk fill -> evicted for ephemeral storage, node never under DiskPressure
-        wait_until(lambda: buggy_running(h), 180, 2)
+        fresh_buggy_pod(h)
         t_c = time.time()
         code = trigger(ctx, h, "/triggerDiskFill?mb=400&path=/tmp")
         if code == 404:
             res.append(result("T25c", "Edge collapse: disk fill is evicted before the node fills", EDGE_CLAIM,
                               "-", "skip", "image has no /triggerDiskFill (needs the upstream v2 image)"))
         else:
+            t_c_node = node_now(h)
+            ev_msgs = []
+
             def evicted_yet():
                 disk_pressure.append(node_condition(h, "DiskPressure"))
-                return any(is_evicted(p) for p in buggy_pods(h))
+                ev_msgs[:] = eviction_messages(json.loads(out(h, f"{OC} -n {BUGGY_NS} get events -o json")), t_c_node)
+                return bool(ev_msgs) or any(is_evicted(p) for p in buggy_pods(h))
             ev = wait_until(evicted_yet, 150, 3)
             t_ev = round(time.time() - t_c, 1)
             phases["disk"] = (t_c, time.time())
@@ -1419,10 +1451,11 @@ def t25_edge_collapse(ctx, prober):
             ok = ev and "True" not in disk_pressure and var1 > nodefs_min
             res.append(result("T25c", "Edge collapse: disk fill is evicted before the node fills", EDGE_CLAIM,
                               "-", "pass" if ok else "fail",
-                              (f"evicted after {t_ev}s" if ev else "not evicted within 150s")
+                              (f"evicted after {t_ev}s ({ev_msgs[0] if ev_msgs else 'phase Failed/Evicted'})"
+                               if ev else "not evicted within 150s")
                               + f"; DiskPressure seen: {'True' in disk_pressure}; /var free {var0}% -> {var1}%",
                               t_ev if ev else None, "s", 150))
-            ssh(h, f"{OC} -n {BUGGY_NS} delete pods --field-selector=status.phase==Failed")
+            ssh(h, f"{OC} -n {BUGGY_NS} delete pods --field-selector=status.phase!=Running")
     finally:
         t_end = time.time()
         api.stop()

@@ -165,7 +165,7 @@ The runaway workload for T25. Endpoints: `/triggerMemoryLeak` (1 MiB every 10 ms
 | NetworkPolicy | ingress on 8881 only; no egress |
 | `/tmp` | emptyDir, sizeLimit 256Mi (the disk-fill target) |
 
-NodePort 30881, node-local (the test triggers Node 01's pod). Minidumps are off; they would fill the ephemeral budget.
+NodePort 30881, node-local (the test triggers Node 01's pod). Minidumps are off; they would fill the ephemeral budget. `DOTNET_GCHeapHardLimit` is 1 GiB, above the container limit, so the leak always ends in the kernel's OOM kill. T25 restarts the pod before each phase, so one phase can't decide the next.
 
 ## 4. Tests (`tools/run_tests.py`)
 

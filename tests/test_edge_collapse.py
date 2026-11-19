@@ -2,6 +2,7 @@
 lvmd templates render to what the kubelet and TopoLVM expect, the buggy app's
 manifests fit inside their own fence, and T25's pure helpers read pod and
 probe data correctly. The lab side is T25 in tools/run_tests.py."""
+import datetime
 import re
 from pathlib import Path
 
@@ -155,9 +156,12 @@ def test_deployment_hardening():
     assert spec["securityContext"]["runAsNonRoot"] is True
     assert spec["automountServiceAccountToken"] is False
     env = {e["name"]: e["value"] for e in spec["containers"][0]["env"]}
-    # Without this, .NET aborts itself at ~75% of the limit (exit 134) and
-    # the kernel's OOM kill, the fence T25a checks, never happens.
-    assert int(env["DOTNET_GCHeapHardLimitPercent"], 16) == 100
+    # The GC limit must sit above the container limit, or the leak ends in
+    # an in-process OutOfMemoryException instead of the kernel's OOM kill
+    # (FAILURES.md #31).
+    limit = quantity(spec["containers"][0]["resources"]["limits"]["memory"])
+    assert int(env["DOTNET_GCHeapHardLimit"], 16) > limit
+    assert "DOTNET_GCHeapHardLimitPercent" not in env
     assert env["DOTNET_DbgEnableMiniDump"] == "0"
     tmp = next(v for v in spec["volumes"] if v["name"] == "tmp")
     assert quantity(tmp["emptyDir"]["sizeLimit"]) < quantity(spec["containers"][0]["resources"]["limits"]["ephemeral-storage"])
@@ -188,6 +192,20 @@ def test_pod_readers():
     assert run_tests.last_termination_reason(pod()) is None
     assert run_tests.is_evicted(pod(phase="Failed", reason="Evicted"))
     assert not run_tests.is_evicted(pod(phase="Failed", reason="Error"))
+
+
+def test_eviction_messages_from_events():
+    """K8s 1.35: the evicted pod ends Succeeded; only the Event says Evicted."""
+    ev = {"items": [
+        {"reason": "Evicted", "involvedObject": {"kind": "Pod"}, "lastTimestamp": "2026-11-19T16:31:15Z",
+         "message": 'Usage of EmptyDir volume "tmp" exceeds the limit "256Mi".'},
+        {"reason": "Evicted", "involvedObject": {"kind": "Pod"}, "lastTimestamp": "2026-11-19T16:00:00Z",
+         "message": "old"},
+        {"reason": "Started", "involvedObject": {"kind": "Pod"}, "lastTimestamp": "2026-11-19T16:31:16Z"},
+    ]}
+    since = datetime.datetime(2026, 11, 19, 16, 31, 0, tzinfo=datetime.timezone.utc).timestamp()
+    assert run_tests.eviction_messages(ev, since) == ['Usage of EmptyDir volume "tmp" exceeds the limit "256Mi".']
+    assert run_tests.eviction_messages({"items": []}, since) == []
 
 
 def S(t, ok):
