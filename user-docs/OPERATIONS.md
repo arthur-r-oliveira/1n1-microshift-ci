@@ -117,5 +117,17 @@ The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25
 | Share | `lab/kvm/lab.sh offline` | `dashboard-offline-kvm.html`: one file for Slack or Jira |
 | Remove | `lab/kvm/lab.sh down` (`--all` also removes the bastion and the network) | |
 
+**Your own shell:** the aliases exist only in the lab's SSH config. Run `export PATH=~/.config/ushift-lab/bin:$PATH` first, then `ssh ushift-node01` works (root, lab key). `~/.config/ushift-lab/ACCESS.md` lists the node IPs, the VIP, the app URLs and demo commands.
+
+**Known behaviour on the first deploy (19 Nov 2026, one lab):**
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Deploy waits at "Wait for Argo CD", pods in `ImagePullBackOff` | First pull of `argocd-rhel9` took 119 s from registry.redhat.io; the kubelet backs off between tries | Wait until the pods run (`oc -n openshift-gitops get pods`), then `lab/kvm/lab.sh deploy` again |
+| Deploy stops with "unreachable" after the laptop slept | Suspend pauses the VMs and drops Ansible's SSH sessions | `lab/kvm/lab.sh deploy` again; every step is idempotent |
+| `Could not resolve hostname ushift-node01` | Plain `ssh` without the lab wrappers | The `export PATH` above |
+
+The VIP NIC is `eth1` on the RHEL KVM guest image (classic interface names). `lab.sh up` finds it by MAC and writes it to `~/.config/ushift-lab/env`.
+
 The nodes are reached as `ushift-node01` and `ushift-node02`, not by IP. `run_tests.py` redacts each host name and its first label, so an IP as `NODE0_HOST` would redact its first octet everywhere.
 
