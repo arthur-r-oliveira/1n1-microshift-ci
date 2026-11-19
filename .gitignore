@@ -7,3 +7,6 @@ site/
 __pycache__/
 *.retry
 dashboard-offline*.html
+site-kvm/
+bootc/config.toml
+_build/

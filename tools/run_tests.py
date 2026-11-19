@@ -88,6 +88,7 @@ class Ctx:
         self.events = []  # (name, t_client) of every disruption, for the resource charts
         self.latency = {"store_write": [], "plc_write": []}  # client-side round trips (ms)
         self.keepalived_conf = {}  # what T03 found rendered: LVS block present, config hash
+        self.edge = {}  # T25 summary: API availability, PLC gap, VRRP changes
 
 
 # ---------------------------------------------------------------- helpers
@@ -1184,6 +1185,278 @@ def splitbrain_tests(ctx, prober):
 
 # ------------------------------------------------------------------- main
 
+# ------------------------------------------------------ edge collapse (T25)
+# Layered defense (user-docs/HLD.md): a runaway pod (DotNetBuggyApp) leaks
+# memory, burns CPU and fills its ephemeral storage on node01 while the API
+# server, the PLC and keepalived are watched. Not a KCS 7127121 claim.
+
+BUGGY_NS = "dotnet-buggy-app"
+BUGGY_PORT = 30881
+EDGE_CLAIM = "beyond KCS 7127121: a runaway pod stays inside its namespace fence"
+
+
+def pod_restarts(pod):
+    """Sum of container restart counts of one pod (from `oc get pod -o json`)."""
+    return sum(c.get("restartCount", 0) for c in pod.get("status", {}).get("containerStatuses", []))
+
+
+def last_termination_reason(pod):
+    """Reason of the last container termination (e.g. OOMKilled), or None."""
+    for c in pod.get("status", {}).get("containerStatuses", []):
+        term = (c.get("lastState") or {}).get("terminated")
+        if term:
+            return term.get("reason")
+    return None
+
+
+def is_evicted(pod):
+    st = pod.get("status", {})
+    return st.get("phase") == "Failed" and st.get("reason") == "Evicted"
+
+
+def availability(samples):
+    """(fraction of OK samples, longest outage in s) for one target's samples.
+    An outage runs from its first failed sample to the next OK sample (or the
+    last sample when it never recovered)."""
+    samples = sorted(samples, key=lambda s: s.t)
+    if not samples:
+        return 0.0, None
+    ok = sum(s.ok for s in samples)
+    gap, start = 0.0, None
+    for s in samples:
+        if not s.ok and start is None:
+            start = s.t
+        elif s.ok and start is not None:
+            gap, start = max(gap, s.t - start), None
+    if start is not None:
+        gap = max(gap, samples[-1].t - start)
+    return round(ok / len(samples), 4), round(gap, 2)
+
+
+KEEPALIVED_STATE_RE = re.compile(r"Entering (MASTER|BACKUP|FAULT) STATE")
+
+
+def keepalived_states(lines):
+    """VRRP state entries in journal lines [(t, msg)] -> [(t, state)]."""
+    return [(t, m.group(1)) for t, msg in lines if (m := KEEPALIVED_STATE_RE.search(msg))]
+
+
+class SshApiPoller:
+    """Fallback for API readiness when the runner can't reach :6443: runs
+    `oc get --raw /readyz` over SSH, once a second per node."""
+
+    def __init__(self, hosts, names, interval=1.0):
+        self.hosts, self.names, self.interval = hosts, names, interval
+        self.samples, self._stop = [], threading.Event()
+        self._lock = threading.Lock()
+        self._threads = [threading.Thread(target=self._run, args=(h,), daemon=True) for h in hosts]
+
+    def _run(self, h):
+        name = f"api-{self.names[h]}"
+        while not self._stop.is_set():
+            t = time.time()
+            try:
+                rc, so, se = ssh(h, f"timeout 5 {OC} get --raw /readyz", timeout=15)
+                ok, err = rc == 0 and so.startswith("ok"), "" if rc == 0 else f"rc={rc}"
+            except Exception as e:
+                ok, err = False, type(e).__name__
+            with self._lock:
+                self.samples.append(probe.Sample(t, name, ok, self.names[h] if ok else None,
+                                                 (time.time() - t) * 1000, err))
+            self._stop.wait(max(0.0, self.interval - (time.time() - t)))
+
+    def start(self):
+        for t in self._threads:
+            t.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        for t in self._threads:
+            t.join(20)
+
+    def snapshot(self, target=None, since=0.0):
+        with self._lock:
+            return sorted((s for s in self.samples if s.t >= since and (target is None or s.target == target)),
+                          key=lambda s: s.t)
+
+
+def api_watcher(ctx):
+    """Poll each node's /readyz from the runner (5/s); over SSH if :6443 is closed."""
+    targets = [probe.Target(f"api-{ctx.names[h]}", "https-status", ctx.node_ip[h], 6443, path="/readyz")
+               for h in (ctx.node0, ctx.node1)]
+    if all(probe.sample_once(t, 2.0).ok for t in targets):
+        return probe.Prober(targets, 0.2, 1.0).start(), "runner -> :6443/readyz every 200 ms"
+    return SshApiPoller([ctx.node0, ctx.node1], ctx.names).start(), "ssh oc get --raw /readyz every 1 s"
+
+
+def buggy_pods(h):
+    return json.loads(out(h, f"{OC} -n {BUGGY_NS} get pods -o json"))["items"]
+
+
+def buggy_running(h):
+    return [p for p in buggy_pods(h) if p["status"].get("phase") == "Running"
+            and all(c.get("ready") for c in p["status"].get("containerStatuses", []))]
+
+
+def ns_restarts(h, ns):
+    return sum(pod_restarts(p) for p in json.loads(out(h, f"{OC} -n {ns} get pods -o json"))["items"])
+
+
+def trigger(ctx, h, path):
+    """Fire a DotNetBuggyApp endpoint. Returns the HTTP status, or None when
+    the request was cut off (the leak endpoint never answers)."""
+    try:
+        with urllib.request.urlopen(f"http://{ctx.node_ip[h]}:{BUGGY_PORT}{path}", timeout=3) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except OSError:
+        return None
+
+
+def platform_state(h):
+    """MicroShift restarts, its PID and etcd's start time: any change means
+    the control plane was hit."""
+    return out(h, "systemctl show -p NRestarts -p MainPID --value microshift; "
+                  "systemctl show -p ActiveEnterTimestampMonotonic --value microshift-etcd.scope").split()
+
+
+def throttled(h):
+    """nr_throttled of the buggy app's container cgroup (cgroup v2)."""
+    cid = out(h, f"crictl ps -q --name '^app$' --label io.kubernetes.pod.namespace={BUGGY_NS} | head -1")
+    return int(out(h, f"cat $(find /sys/fs/cgroup -type d -name 'crio-{cid}*.scope' | head -1)/cpu.stat "
+                      f"| awk '$1==\"nr_throttled\" {{print $2}}'"))
+
+
+def node_condition(h, cond):
+    return out(h, f"{OC} get nodes -o jsonpath='{{.items[0].status.conditions[?(@.type==\"{cond}\")].status}}'")
+
+
+def var_free_pct(h):
+    return 100 - int(out(h, "df --output=pcent /var | tail -1").strip().rstrip("%"))
+
+
+def t25_edge_collapse(ctx, prober):
+    h, n0 = ctx.node0, ctx.names[ctx.node0]
+    rc, _, _ = ssh(h, f"{OC} -n {BUGGY_NS} get deploy dotnet-buggy-app")
+    if rc != 0:
+        return [result("T25", "Edge collapse: runaway pod fenced in its namespace", EDGE_CLAIM, "-", "skip",
+                       "dotnet-buggy-app not deployed (BUGGY_APP_ENABLED=false)")]
+    plc_gap_limit = float(env("EDGE_PLC_GAP_S", "2"))
+    api_gap_limit = float(env("EDGE_API_GAP_S", "2"))
+    nodefs_min = float(env("EDGE_NODEFS_MIN_PCT", "15"))
+    ensure_baseline(ctx, prober)
+    wait_plc_roles(ctx, ctx.node0)
+    if not wait_until(lambda: buggy_running(h), 180, 2):
+        raise RuntimeError("dotnet-buggy-app not Running/Ready on node01")
+    neighbours = {ns: ns_restarts(h, ns) for ns in ("opcua-plc", "replicated-store")}
+    plat0 = platform_state(h)
+    var0 = var_free_pct(h)
+    t_node0 = node_now(h)
+    api, api_how = api_watcher(ctx)
+    w = opcua_client.Watcher(ctx.vip).start() if opcua_client else None
+    res, phases = [], {}
+    disk_pressure = []
+    try:
+        if w:
+            wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
+
+        # T25a: memory leak -> OOMKilled inside the 384Mi limit
+        before = buggy_running(h)[0]
+        t_a = time.time()
+        trigger(ctx, h, "/triggerMemoryLeak")
+        oom = wait_until(lambda: any(last_termination_reason(p) == "OOMKilled" and pod_restarts(p) > pod_restarts(before)
+                                     for p in buggy_pods(h)), 90, 1)
+        t_oom = round(time.time() - t_a, 1)
+        record_event(ctx, prober, "edge-memory", t_a, node_now(h) - (time.time() - t_a))
+        phases["memory"] = (t_a, time.time())
+        hit = {ns: ns_restarts(h, ns) - n for ns, n in neighbours.items()}
+        ok = oom and not any(hit.values())
+        res.append(result("T25a", "Edge collapse: memory leak is OOMKilled inside its own limit",
+                          EDGE_CLAIM, "-", "pass" if ok else "fail",
+                          (f"OOMKilled after {t_oom}s" if oom else "no OOMKilled within 90s")
+                          + f"; neighbour restarts {hit}", t_oom if oom else None, "s", 90))
+
+        # T25b: CPU spike -> throttled at 500m, platform CPUs untouched
+        wait_until(lambda: buggy_running(h), 180, 2)
+        thr0 = throttled(h)
+        t_b = time.time()
+        code = trigger(ctx, h, "/triggerCpuSpike?seconds=60&threads=4")
+        if code == 404:
+            res.append(result("T25b", "Edge collapse: CPU spike is throttled inside its own limit", EDGE_CLAIM,
+                              "-", "skip", "image has no /triggerCpuSpike (needs the upstream v2 image)"))
+        else:
+            # Observe for the length of the spike: the load itself is the condition.
+            wait_until(lambda: time.time() - t_b > 62, 70, 1)
+            thr = throttled(h) - thr0
+            phases["cpu"] = (t_b, time.time())
+            record_event(ctx, prober, "edge-cpu", t_b, node_now(h) - (time.time() - t_b))
+            av = [availability(api.snapshot(t, t_b)) for t in (f"api-{ctx.names[x]}" for x in (ctx.node0, ctx.node1))]
+            gap = w.longest_gap(t_b, time.time()) if w else 0
+            ok = thr > 0 and all(g is not None and g <= api_gap_limit for _, g in av) and gap <= plc_gap_limit
+            res.append(result("T25b", "Edge collapse: CPU spike is throttled inside its own limit", EDGE_CLAIM,
+                              "-", "pass" if ok else "fail",
+                              f"HTTP {code}; throttled periods +{thr}; API availability/longest gap {av}; "
+                              f"PLC longest gap {gap}s", gap, "s", plc_gap_limit))
+
+        # T25c: disk fill -> evicted for ephemeral storage, node never under DiskPressure
+        wait_until(lambda: buggy_running(h), 180, 2)
+        t_c = time.time()
+        code = trigger(ctx, h, "/triggerDiskFill?mb=400&path=/tmp")
+        if code == 404:
+            res.append(result("T25c", "Edge collapse: disk fill is evicted before the node fills", EDGE_CLAIM,
+                              "-", "skip", "image has no /triggerDiskFill (needs the upstream v2 image)"))
+        else:
+            def evicted_yet():
+                disk_pressure.append(node_condition(h, "DiskPressure"))
+                return any(is_evicted(p) for p in buggy_pods(h))
+            ev = wait_until(evicted_yet, 150, 3)
+            t_ev = round(time.time() - t_c, 1)
+            phases["disk"] = (t_c, time.time())
+            record_event(ctx, prober, "edge-disk", t_c, node_now(h) - (time.time() - t_c))
+            var1 = var_free_pct(h)
+            ok = ev and "True" not in disk_pressure and var1 > nodefs_min
+            res.append(result("T25c", "Edge collapse: disk fill is evicted before the node fills", EDGE_CLAIM,
+                              "-", "pass" if ok else "fail",
+                              (f"evicted after {t_ev}s" if ev else "not evicted within 150s")
+                              + f"; DiskPressure seen: {'True' in disk_pressure}; /var free {var0}% -> {var1}%",
+                              t_ev if ev else None, "s", 150))
+            ssh(h, f"{OC} -n {BUGGY_NS} delete pods --field-selector=status.phase==Failed")
+    finally:
+        t_end = time.time()
+        api.stop()
+        if w:
+            w.stop()
+
+    # T25d: the whole event, seen from the control plane and the VIP
+    states = keepalived_states(journal(ctx.node0, t_node0) + journal(ctx.node1, t_node0))
+    plat1 = platform_state(h)
+    av = {t: availability(api.snapshot(t, t_a)) for t in (f"api-{ctx.names[x]}" for x in (ctx.node0, ctx.node1))}
+    gap = w.longest_gap(t_a, t_end) if w else None
+    vip_ok = vip_holders(ctx) == [ctx.node0] and not states
+    ok = (vip_ok and plat1 == plat0 and all(g is not None and g <= api_gap_limit for _, g in av.values())
+          and (gap is None or gap <= plc_gap_limit))
+    ctx.timelines["edge-collapse"] = {t: probe.timeline(api.snapshot(t, t_a), t_a - 3, t_end) for t in av}
+    if w:
+        ctx.timelines["edge-collapse"]["opcua-data"] = w.timeline(t_a - 3, t_end)
+    ctx.edge = {"api_probe": api_how, "api": {t: {"availability": a, "longest_gap_s": g} for t, (a, g) in av.items()},
+                "plc_longest_gap_s": gap, "vrrp_state_changes": [s for _, s in states],
+                "platform_unchanged": plat1 == plat0,
+                "phases_s": {k: round(b - a, 1) for k, (a, b) in phases.items()}}
+    res.append(result("T25d", "Edge collapse: control plane, PLC and VIP unaffected throughout", EDGE_CLAIM, "-",
+                      "pass" if ok else "fail",
+                      f"API ({api_how}) {av}; PLC longest gap {gap}s; VRRP state changes {[s for _, s in states]}; "
+                      f"microshift/etcd restarted: {plat1 != plat0}",
+                      max(g or 0 for _, g in av.values()), "s", api_gap_limit))
+    for _ in range(3):
+        if buggy_running(h):
+            break
+        ssh(h, f"{OC} -n {BUGGY_NS} delete pods --all --wait=false")
+        wait_until(lambda: buggy_running(h), 120, 2)
+    return res
+
+
 def environment_info(ctx):
     h = ctx.node0
     return {
@@ -1286,13 +1559,13 @@ def register_redactions(ctx):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--results-dir", default="results")
-    ap.add_argument("--extras", action="store_true", help="run disruptive scenarios beyond the docs (T12)")
+    ap.add_argument("--extras", action="store_true", help="run disruptive scenarios beyond the docs (T12, T17, T25)")
     ap.add_argument("--only", help="comma-separated test groups: "
-                                   "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links,extras")
+                                   "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links,extras,edge")
     args = ap.parse_args()
     ctx = Ctx(args)
     groups = set((args.only or "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links"
-                  + (",extras" if args.extras else ""))
+                  + (",extras,edge" if args.extras else ""))
                  .split(","))
 
     started = datetime.datetime.now(datetime.timezone.utc)
@@ -1333,7 +1606,8 @@ def main():
         run("links", t11_links, ctx)
         run("extras", t12_extras, ctx, prober)
         run("extras", t17_store_partition, ctx, prober)
-        if groups & {"failover", "stateful", "opcua", "splitbrain", "maintenance", "extras"}:
+        run("edge", t25_edge_collapse, ctx, prober)
+        if groups & {"failover", "stateful", "opcua", "splitbrain", "maintenance", "extras", "edge"}:
             try:
                 ensure_baseline(ctx, prober)
             except Exception as e:
@@ -1373,6 +1647,7 @@ def main():
         "opcua": ctx.opcua,
         "replication_mode": ctx.mode,
         "splitbrain": ctx.splitbrain,
+        "edge": ctx.edge,
         "app_metrics": appm,
         "resources": {"t0": t_run, "nodes": usage,
                       "events": [{"name": e["name"], "t": round(e["t"] - t_run, 1)} for e in ctx.events]},

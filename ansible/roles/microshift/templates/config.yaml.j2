@@ -8,3 +8,28 @@ apiServer:
 {% for vip in keepalived_vips | selectattr('address') %}
     - {{ vip.address }}
 {% endfor %}
+# Passed through to the kubelet (KubeletConfiguration). Layered defense, see
+# user-docs/HLD.md "Layered defense".
+kubelet:
+{% if microshift_workload_partitioning | bool %}
+  # Ring 1: platform services (microshift with etcd, crio, ovs, keepalived) and
+  # management pods stay on these CPUs; app pods share the rest.
+  reservedSystemCPUs: "{{ microshift_reserved_cpus }}"
+  cpuManagerPolicy: static
+  cpuManagerReconcilePeriod: 5s
+{% endif %}
+  # Ring 2: memory and disk kept out of pod allocatable.
+  systemReserved:
+    memory: "{{ microshift_system_reserved.memory }}"
+    ephemeral-storage: "{{ microshift_system_reserved['ephemeral-storage'] }}"
+  # Evict pods before / (shared with etcd) fills. evictionHard replaces the
+  # kubelet defaults as a whole, so every signal is listed.
+  evictionHard:
+    memory.available: "{{ microshift_eviction.memory }}"
+    nodefs.available: "{{ microshift_eviction.nodefs }}"
+    nodefs.inodesFree: "{{ microshift_eviction.inodes }}"
+    imagefs.available: "{{ microshift_eviction.imagefs }}"
+  evictionPressureTransitionPeriod: 30s
+  # A chatty runaway pod must not fill /var/log/pods.
+  containerLogMaxSize: {{ microshift_container_log_max_size }}
+  containerLogMaxFiles: {{ microshift_container_log_max_files }}

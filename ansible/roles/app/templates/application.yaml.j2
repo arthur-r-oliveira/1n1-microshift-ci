@@ -16,6 +16,10 @@ spec:
       namespace: {{ store_namespace }}
     - server: https://kubernetes.default.svc
       namespace: {{ plc_namespace }}
+{% if buggy_app_enabled | bool %}
+    - server: https://kubernetes.default.svc
+      namespace: {{ buggy_namespace }}
+{% endif %}
   clusterResourceWhitelist:
     - group: ""
       kind: Namespace
@@ -82,3 +86,28 @@ spec:
       selfHeal: true
     syncOptions:
       - CreateNamespace=true
+{% if buggy_app_enabled | bool %}
+---
+# Runaway workload for the edge-collapse test (T25), fenced by its own
+# LimitRange and ResourceQuota (apps/dotnet-buggy-app).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: dotnet-buggy-app
+  namespace: openshift-gitops
+spec:
+  project: failover-ci
+  source:
+    repoURL: {{ app_repo_url }}
+    targetRevision: {{ app_revision }}
+    path: apps/dotnet-buggy-app
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ buggy_namespace }}
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+{% endif %}

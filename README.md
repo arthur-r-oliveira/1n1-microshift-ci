@@ -219,6 +219,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T21 | OPC-UA: replication link cut | journal lag and convergence; informational |
 | T22 | OPC-UA: PLC state survives a pod restart | delete the standby PLC pod; its first log line shows what it loaded from the PVC |
 | T23 | OPC-UA: PLC failure on the active node | kill the PLC pod on Node 01; keepalived doesn't notice, the VIP stays; outage reported (informational) |
+| T25a–d | Edge collapse (extra, nightly) | DotNetBuggyApp leaks memory, spikes CPU and fills its disk on Node 01: it must be OOMKilled, throttled and evicted inside its namespace fence while the API server, the PLC and the VIP stay unaffected ([HLD §4.7](user-docs/HLD.md)) |
 | T24 | Split brain | all traffic between the nodes dropped for 30 s; clients for segment A (Node 01), segment B (Node 02) and the VIP. Islands: nothing lost, journals identical, conflicts logged. Single-writer: converged, discarded writes reported |
 
 ## Schedule
@@ -277,6 +278,10 @@ python3 -m pytest -q tests                                # unit tests, no lab n
 python3 tools/run_tests.py --results-dir results          # add --extras for T12; REPLICATION_MODE=islands for that mode
 python3 tools/publish.py results/results.json site && python3 -m http.server -d site
 ```
+
+### Local KVM lab
+
+`lab/kvm/lab.sh` builds the same two-node lab as RHEL 9.8 VMs on a KVM workstation, then deploys, tests and serves the dashboard on `127.0.0.1`. See [OPERATIONS.md §7](user-docs/OPERATIONS.md). For image-mode (bootc) nodes, see [IMAGE-MODE.md](user-docs/IMAGE-MODE.md).
 
 ## Contributing and license
 

@@ -15,6 +15,7 @@ import csv
 import http.client
 import re
 import socket
+import ssl
 import threading
 import time
 from dataclasses import dataclass
@@ -25,10 +26,11 @@ NODE_RE = re.compile(rb"node=(\S+)")
 @dataclass(frozen=True)
 class Target:
     name: str
-    kind: str  # "http" or "tcp"
+    kind: str  # "http", "tcp", or "https-status" (e.g. the API's /readyz)
     host: str
     port: int
     host_header: str | None = None
+    path: str = "/"
 
 
 @dataclass
@@ -49,10 +51,35 @@ def default_targets(vip, route_host):
     ]
 
 
+# The API server's serving cert is signed by MicroShift's own CA; /readyz is
+# readable anonymously and carries no secrets, so the cert isn't verified.
+_INSECURE_TLS = ssl.create_default_context()
+_INSECURE_TLS.check_hostname = False
+_INSECURE_TLS.verify_mode = ssl.CERT_NONE
+
+
+def status_ok(status, body):
+    """https-status targets: OK means HTTP 200 with a body starting 'ok'."""
+    return status == 200 and body.strip().startswith(b"ok")
+
+
 def sample_once(target, timeout):
     start = time.time()
     node, err = None, ""
     try:
+        if target.kind == "https-status":
+            conn = http.client.HTTPSConnection(target.host, target.port, timeout=timeout, context=_INSECURE_TLS)
+            try:
+                conn.request("GET", target.path)
+                resp = conn.getresponse()
+                body = resp.read(512)
+            finally:
+                conn.close()
+            if status_ok(resp.status, body):
+                node = target.name
+            else:
+                err = f"HTTP {resp.status}"
+            return Sample(start, target.name, not err, node, (time.time() - start) * 1000, err)
         if target.kind == "http":
             conn = http.client.HTTPConnection(target.host, target.port, timeout=timeout)
             try:
@@ -73,7 +100,7 @@ def sample_once(target, timeout):
             node = m.group(1).decode()
         elif not err:
             err = "no node in response"
-    except OSError as e:
+    except (OSError, http.client.HTTPException) as e:
         err = type(e).__name__
     ok = node is not None and not err
     return Sample(start, target.name, ok, node, (time.time() - start) * 1000, err)

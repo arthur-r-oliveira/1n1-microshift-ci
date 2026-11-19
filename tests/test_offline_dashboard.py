@@ -59,3 +59,16 @@ def test_index_html_shape_checked():
     site = {**SITE, "index.html": b"<html></html>"}
     with pytest.raises(SystemExit, match="changed shape"):
         offline_dashboard.build(site.__getitem__, "abc1234")
+
+
+def test_reads_a_local_site_directory(tmp_path):
+    """--site: the KVM lab publishes to a local directory, not gh-pages."""
+    site = tmp_path / "site-kvm"
+    for path, data in {k: v for k, v in SITE.items() if k != "data/findings.json"}.items():
+        (site / path).parent.mkdir(parents=True, exist_ok=True)
+        (site / path).write_bytes(data)
+    out = tmp_path / "out.html"
+    offline_dashboard.main(["--site", str(site), "--runs", "2", "-o", str(out)])
+    files = embedded(out.read_text())
+    assert set(files) == {"data/index.json", "data/runs/4.json", "data/runs/5.json"}
+    assert '"ref": "local site-kvm"' in out.read_text()

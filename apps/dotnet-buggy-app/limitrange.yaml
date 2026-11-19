@@ -1,0 +1,25 @@
+# Ring 3: every container gets limits even if a manifest forgets them, and no
+# container can ask for more than the fence allows.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: fence
+  namespace: dotnet-buggy-app
+spec:
+  limits:
+    - type: Container
+      default:
+        cpu: 500m
+        memory: 384Mi
+        ephemeral-storage: 512Mi
+      defaultRequest:
+        cpu: 100m
+        memory: 256Mi
+        ephemeral-storage: 128Mi
+      max:
+        cpu: "1"
+        memory: 512Mi
+        ephemeral-storage: 1Gi
+    - type: Pod
+      max:
+        memory: 512Mi

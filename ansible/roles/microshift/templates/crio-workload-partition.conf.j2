@@ -1,0 +1,10 @@
+# Managed by Ansible (1n1-microshift-ci): MicroShift workload partitioning.
+# Pods annotated as management workloads, and pod infra containers, run on
+# the reserved CPUs.
+[crio.runtime]
+infra_ctr_cpuset = "{{ microshift_reserved_cpus }}"
+
+[crio.runtime.workloads.management]
+activation_annotation = "target.workload.openshift.io/management"
+annotation_prefix = "resources.workload.openshift.io"
+resources = { "cpushares" = 0, "cpuset" = "{{ microshift_reserved_cpus }}" }

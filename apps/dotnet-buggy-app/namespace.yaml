@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dotnet-buggy-app
+  labels:
+    # Ring 3 of the layered defense (user-docs/HLD.md): a deliberately
+    # misbehaving workload, fenced by the LimitRange and ResourceQuota here.
+    edge-defense/fenced: "true"

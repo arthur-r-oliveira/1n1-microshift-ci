@@ -69,7 +69,7 @@ Never paste secrets into `.env.example`, chat tools or tickets. The pre-commit h
 ## 5. Host preparation (once per node)
 
 1. Register RHEL to the CDN.
-2. Run `ansible-playbook storage.yml` if VG `rhel` has no free space (drops the `/home` LV; homes move to `/var/home`).
+2. Run `ansible-playbook storage.yml` to give app PVCs their own thin pool. With a blank second disk, set `STORAGE_APPS_DISK=/dev/<disk>`: it becomes VG `apps`. Without one, the playbook drops the `/home` LV (homes move to `/var/home`) and carves the pool from VG `rhel`. Run the next deploy with `teardown_before`.
 3. Make sure an NTP server reachable from the nodes is in `NTP_SERVERS`.
 4. Provide the second NIC for the VIPs. It may come with a DHCP profile; `vip_nic` removes it. The VIP addresses must be reserved.
 
@@ -95,3 +95,27 @@ Never paste secrets into `.env.example`, chat tools or tickets. The pre-commit h
 - the GitHub run page: job summary, collapsible keepalived and client log groups;
 - the `results-<run_id>` and `junit-<run_id>` artifacts;
 - unredacted evidence on the runner in `~gha-runner/1n1-ci-evidence/<run_id>/`.
+
+## 7. Local KVM lab (`lab/kvm/lab.sh`)
+
+The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25) without the CI lab. Two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk) sit on a private NAT network. Each has a management NIC and a VIP NIC on the same subnet, as in the CI lab. Nothing is published to gh-pages.
+
+**Once:**
+1. `sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket virtnodedevd.socket`, then `sudo usermod -aG libvirt $USER`, then log in again.
+2. Download the RHEL 9.8 KVM guest image (qcow2) from the Customer Portal to `~/Downloads/rhel-9.8-x86_64-kvm.qcow2`, or set `RHEL_IMAGE`.
+3. Create an activation key (console.redhat.com → Inventory → Activation Keys). Write `RHSM_ORG=...` and `RHSM_ACTIVATION_KEY=...` to `~/.config/ushift-lab/rhsm.env`, mode 0600.
+4. `PULL_SECRET` comes from the environment or the repo's `.env`. Only that line of `.env` is read.
+
+**Run:**
+
+| Step | Command | Notes |
+|---|---|---|
+| VMs | `lab/kvm/lab.sh up` | cloud-init registers them; a lab-only SSH key and `ssh`/`scp` wrappers live in `~/.config/ushift-lab` |
+| Deploy | `lab/kvm/lab.sh deploy` | `storage.yml` (second disk → VG `apps`) and `site.yml`, `APP_DEPLOY_METHOD=direct` from this checkout, `BUGGY_APP_ENABLED=true`. A locally built `dotnet-memory-leak-app:v2-hardened` is loaded onto the nodes first |
+| Test | `lab/kvm/lab.sh test` (default `--extras`) or `lab/kvm/lab.sh test --only edge` | results in `results/kvm/`, raw evidence in `~/.config/ushift-lab/raw`, site in `site-kvm/` |
+| Dashboard | `lab/kvm/lab.sh dashboard` | `http://127.0.0.1:8088/`, localhost only |
+| Share | `lab/kvm/lab.sh offline` | `dashboard-offline-kvm.html`: one file for Slack or Jira |
+| Remove | `lab/kvm/lab.sh down` (`--all` also removes the bastion and the network) | |
+
+The nodes are reached as `ushift-node01` and `ushift-node02`, not by IP. `run_tests.py` redacts each host name and its first label, so an IP as `NODE0_HOST` would redact its first octet everywhere.
+

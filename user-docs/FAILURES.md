@@ -36,6 +36,8 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 26 | Deploy | `router-default exceeded its progress deadline`: 3 runs stopped at deploy on 26 Oct, cause not captured | open (diagnostics added) |
 | 27 | Dashboard | Pass rates looked worse and better than they were: red "Fail 99%" badges, runs that stopped early missing, old and new test definitions mixed | fixed |
 | 28 | Test runner | T09/T09b failed without saying what diverged; run #212's Node 02 failure left no evidence | fixed (evidence), cause of #212 open |
+| 29 | Storage | `storage.yml` couldn't create the `apps` VG on the local KVM lab: no `pvs` | fixed |
+| 30 | Ansible | The CPU-pinning handler failed on fresh nodes: `try-restart keepalived` returns 5 before keepalived is installed | fixed |
 
 ## Replication and application behaviour
 
@@ -199,6 +201,26 @@ Local test scripts killed leftovers with `pkill -f "src/plc.py"`. The calling sh
 
   It then fails as before, and the run is published as stopped at deploy.
 - **Open:** root cause. Candidates to check against the next dump: slow or failed image pull, the router's readiness probe, or OVN on a node still settling.
+
+### 29. `storage.yml` couldn't create the `apps` VG: no LVM tools (fixed)
+
+**Symptom:** the first deploy on the local KVM lab (19 Nov 2026) stopped at "Create the apps VG on the second disk" on both nodes: `Failed to find required executable "pvs"`. The blank-disk checks before it had passed.
+
+**Root cause:** the RHEL 9.8 KVM guest image has no LVM on its root disk, so `lvm2` isn't installed. The CI lab nodes have their root on VG `rhel`, so `lvm2` was always there and the gap never showed.
+
+**Fix:** `storage.yml` installs `lvm2` on package-mode hosts before touching any disk; `bootc/Containerfile` installs it in the image.
+
+**Guard:** the local KVM lab (`lab/kvm/lab.sh`) starts from the LVM-less guest image, so every local deploy exercises this path.
+
+### 30. CPU-pinning handler failed on fresh nodes (fixed)
+
+**Symptom:** the second local KVM deploy (19 Nov 2026) stopped in the `microshift` role on both nodes: `systemctl try-restart keepalived` → rc 5, "Unit keepalived.service not found".
+
+**Root cause:** the `CPUAffinity` drop-ins notify a keepalived restart, but on a fresh node the `keepalived` role, which installs it, runs later. `try-restart` skips stopped units but still fails when the unit doesn't exist.
+
+**Fix:** the handler accepts rc 5 (`failed_when: rc not in [0, 5]`).
+
+**Guard:** every deploy on a fresh node (the CI lab tears down after each run, and the local KVM lab) runs this handler before keepalived is installed.
 
 ### 7. The cron fallback runs while continuous runs are paused (by design)
 

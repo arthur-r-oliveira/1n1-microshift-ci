@@ -11,6 +11,34 @@ microshift_storage_driver: "{{ lookup('ansible.builtin.env', 'MICROSHIFT_STORAGE
 microshift_lvms_vg: rhel
 microshift_lvms_spare_gb: 5
 microshift_kubeconfig: /var/lib/microshift/resources/kubeadmin/kubeconfig
+# Thin pool for TopoLVM (storage.yml creates it): the 'apps' VG on a second disk
+# when STORAGE_APPS_DISK is set, else 'apps-thin' inside the root VG. Without
+# either, LVMS keeps the legacy thick layout in microshift_lvms_vg.
+microshift_lvms_apps_vg: apps
+microshift_lvms_apps_thinpool: thinpool
+microshift_lvms_root_thinpool: apps-thin
+# 1.0: no overcommit; a full pool fails PVC writes, never / or etcd.
+microshift_lvms_overprovision_ratio: 1.0
+
+# Layered defense (user-docs/HLD.md "Layered defense")
+# Ring 1: workload partitioning. Platform services and management pods run on
+# the reserved CPUs; app pods share the rest (4 vCPU: 2 + 2).
+microshift_workload_partitioning: >-
+  {{ lookup('ansible.builtin.env', 'WORKLOAD_PARTITIONING') | default('true', true) | bool }}
+microshift_reserved_cpus: "0-1"
+microshift_cpuaffinity_units: [microshift, crio, ovs-vswitchd, ovsdb-server, keepalived]
+# Ring 2: memory and disk kept out of pod allocatable, and hard eviction
+# before / (shared with etcd) fills. reservedSystemCPUs covers CPU.
+microshift_system_reserved:
+  memory: 1Gi
+  ephemeral-storage: 2Gi
+microshift_eviction:
+  memory: 500Mi
+  nodefs: "15%"
+  inodes: "10%"
+  imagefs: "15%"
+microshift_container_log_max_size: 50Mi
+microshift_container_log_max_files: 3
 
 # Keepalived (values follow KCS 7127121)
 # VRRP adverts run on the management NIC (re-read after MicroShift moves its
@@ -19,7 +47,7 @@ keepalived_vrrp_interface: "{{ ansible_default_ipv4.interface }}"
 keepalived_vips:
   - name: VIP1
     address: "{{ lookup('ansible.builtin.env', 'VIP_ADDRESS') }}"
-    interface: ens224
+    interface: "{{ lookup('ansible.builtin.env', 'VIP_INTERFACE') | default('ens224', true) }}"
     vrid: 51
     master: node01
     table: 224
@@ -29,7 +57,7 @@ keepalived_vips:
   # Reserved for an active/active layout (Node 02 primary); enable later.
   - name: VIP2
     address: "{{ lookup('ansible.builtin.env', 'VIP2_ADDRESS') }}"
-    interface: ens224
+    interface: "{{ lookup('ansible.builtin.env', 'VIP_INTERFACE') | default('ens224', true) }}"
     vrid: 52
     master: node02
     table: 225
@@ -64,6 +92,12 @@ app_repo_ssh_key: >-
      or (lookup('ansible.builtin.file', app_repo_ssh_key_file) if app_repo_ssh_key_file else '') }}
 app_revision: "{{ lookup('ansible.builtin.env', 'APP_REVISION') | default('main', true) }}"
 app_namespace: failover-probe
+# Workloads deployed by the app role; the buggy app only when enabled.
+app_workloads: >-
+  {{ [{'name': 'failover-probe', 'ns': app_namespace},
+      {'name': 'replicated-store', 'ns': store_namespace},
+      {'name': 'opcua-plc', 'ns': plc_namespace}]
+     + ([{'name': 'dotnet-buggy-app', 'ns': buggy_namespace}] if buggy_app_enabled | bool else []) }}
 app_route_host: failover-probe.apps.ci.local
 # Replicated store (stateful use case): NodePort for clients (via the VIP)
 # and for replication between the two instances.
@@ -74,6 +108,13 @@ store_nodeport: 30500
 plc_namespace: opcua-plc
 plc_nodeport: 30484
 plc_role_nodeport: 30485
+# Runaway workload for the edge-collapse test (T25), fenced by quota.
+# Off until the upstream image is public (it can't be pulled anonymously yet);
+# T25 reports 'skip' while it is off.
+buggy_app_enabled: >-
+  {{ lookup('ansible.builtin.env', 'BUGGY_APP_ENABLED') | default('false', true) | bool }}
+buggy_namespace: dotnet-buggy-app
+buggy_nodeport: 30881
 # How the store and the PLC reconcile after a split brain: single-writer
 # (higher epoch / current active wins, the other side's writes are discarded)
 # or islands (both sides keep serving their own segment; union merge on heal).

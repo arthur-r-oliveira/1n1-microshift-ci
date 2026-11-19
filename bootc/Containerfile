@@ -1,0 +1,57 @@
+# Image-mode (bootc) MicroShift node for the 1+1 pattern: RHEL 9.8 + MicroShift
+# from Red Hat repositories, keepalived from AppStream, and (optionally) every
+# container image the node needs embedded as physically bound images. The
+# per-node config (VIPs, peers, LVMS, partitioning) still comes from
+# ansible/site.yml, which skips its package steps on image-mode hosts.
+#
+# Pattern from github.com/arthur-r-oliveira/bootc-embedded-containers
+# (Containerfile.base, embed_image.sh). Build with bootc/build.sh on an
+# entitled RHEL host (the bastion VM), or with an activation key anywhere;
+# see user-docs/IMAGE-MODE.md.
+ARG RHEL_BOOTC=registry.redhat.io/rhel9/rhel-bootc:9.8
+FROM ${RHEL_BOOTC}
+
+ARG MICROSHIFT_VERSION=4.22
+ARG GITOPS_REPO=gitops-1.21-for-rhel-9
+ARG EMBED_IMAGES=true
+
+# Repos: on an entitled RHEL build host (the bastion) podman passes the
+# entitlement through. Elsewhere (e.g. a Fedora workstation) pass an
+# activation key as --secret id=rhsm (a file with RHSM_ORG and
+# RHSM_ACTIVATION_KEY): the build registers, installs and unregisters, and no
+# registration is left in the image.
+RUN --mount=type=secret,id=rhsm,required=false \
+    set -e; arch=$(uname -m); \
+    repos="rhocp-${MICROSHIFT_VERSION}-for-rhel-9-${arch}-rpms fast-datapath-for-rhel-9-${arch}-rpms ${GITOPS_REPO}-${arch}-rpms"; \
+    if [ -s /run/secrets/rhsm ]; then \
+      . /run/secrets/rhsm; export SMDEV_CONTAINER_OFF=1; \
+      subscription-manager register --org "$RHSM_ORG" --activationkey "$RHSM_ACTIVATION_KEY" >/dev/null; \
+      trap 'subscription-manager unregister >/dev/null 2>&1 || true; subscription-manager clean' EXIT; \
+      for r in $repos; do subscription-manager repos --enable "$r" >/dev/null; done; \
+    else \
+      for r in $repos; do dnf config-manager --set-enabled "$r"; done; \
+    fi; \
+    dnf install -y "microshift-${MICROSHIFT_VERSION}*" microshift-gitops openshift-clients \
+      keepalived tcpdump chrony cloud-init podman jq lvm2; \
+    dnf clean all; \
+    ln -s ../cloud-init.target /usr/lib/systemd/system/default.target.wants/cloud-init.target
+# MicroShift stays disabled: site.yml writes lvmd.yaml, config.yaml and the
+# partitioning files first, then enables it (the same order as package mode).
+
+# Physically bound images: pulled at build time into a read-only store that
+# CRI-O reads as an additional image store, so the node boots without a
+# registry. The MicroShift release list ships with microshift-release-info;
+# extra app images come from bootc/embed-images.txt (one reference per line).
+COPY bootc/embed-images.txt /usr/share/ushift/embed-images.txt
+RUN --mount=type=secret,id=pullsecret,dst=/run/secrets/pull-secret.json,required=false \
+    if [ "${EMBED_IMAGES}" = "true" ]; then \
+      set -e; mkdir -p /usr/lib/containers/storage; \
+      release=$(ls /usr/share/microshift/release/release-*.json | grep -m1 "$(uname -m)"); \
+      for img in $(jq -r '.images[]' "$release") $(grep -v '^#' /usr/share/ushift/embed-images.txt); do \
+        podman pull --authfile /run/secrets/pull-secret.json --root /usr/lib/containers/storage "$img"; \
+      done; \
+      sed -i '/^additionalimagestores.*/a\   "/usr/lib/containers/storage",' /etc/containers/storage.conf; \
+    fi
+
+# Homes already live in /var/home on image mode; storage.yml skips its /home move.
+RUN bootc container lint

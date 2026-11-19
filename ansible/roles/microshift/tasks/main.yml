@@ -3,6 +3,7 @@
   ansible.builtin.import_tasks: ipv6.yml
 
 - name: List enabled repositories
+  when: not (os_image_mode | default(false))
   ansible.builtin.command: subscription-manager repos --list-enabled
   register: microshift_enabled_repos
   changed_when: false
@@ -10,10 +11,11 @@
 - name: Enable MicroShift repositories
   ansible.builtin.command: subscription-manager repos --enable {{ item }}
   loop: "{{ microshift_repos }}"
-  when: item not in microshift_enabled_repos.stdout
+  when: not (os_image_mode | default(false)) and (item not in microshift_enabled_repos.stdout)
   changed_when: true
 
 - name: Install MicroShift and the OpenShift client
+  when: not (os_image_mode | default(false))
   ansible.builtin.dnf:
     name:
       - "microshift-{{ microshift_version }}*"
@@ -30,20 +32,48 @@
   no_log: true
   notify: Restart microshift
 
-- name: Check free space for LVMS
+- name: Configure LVMS
   when: microshift_storage_driver != 'none'
   block:
+    # storage.yml decides the layout; detect what it left behind so site.yml
+    # never needs to be told: apps VG thin pool > root VG thin pool > thick.
+    - name: Detect the LVMS thin pools
+      ansible.builtin.command: lvs --noheadings --separator / -o vg_name,lv_name -S 'lv_attr=~^t'
+      register: microshift_lvs
+      changed_when: false
+
+    - name: Choose the LVMS layout
+      vars:
+        microshift_pools: "{{ microshift_lvs.stdout_lines | map('trim') | list }}"
+        microshift_apps_pool: "{{ microshift_lvms_apps_vg }}/{{ microshift_lvms_apps_thinpool }}"
+        microshift_root_pool: "{{ microshift_lvms_vg }}/{{ microshift_lvms_root_thinpool }}"
+      ansible.builtin.set_fact:
+        microshift_lvms_layout: >-
+          {{ {'vg': microshift_lvms_apps_vg, 'thin': microshift_lvms_apps_thinpool}
+               if microshift_apps_pool in microshift_pools else
+             {'vg': microshift_lvms_vg, 'thin': microshift_lvms_root_thinpool}
+               if microshift_root_pool in microshift_pools else
+             {'vg': microshift_lvms_vg, 'thin': ''} }}
+
     - name: Read free space in the LVMS volume group
+      when: not microshift_lvms_layout.thin
       ansible.builtin.command: vgs --noheadings --units g --nosuffix -o vg_free {{ microshift_lvms_vg }}
       register: microshift_vg_free
       changed_when: false
 
-    - name: Require free space beyond the LVMS spare
+    - name: Require free space beyond the LVMS spare (thick layout)
+      when: not microshift_lvms_layout.thin
       ansible.builtin.assert:
         that: microshift_vg_free.stdout | trim | float > microshift_lvms_spare_gb
         fail_msg: >-
           VG {{ microshift_lvms_vg }} has {{ microshift_vg_free.stdout | trim }}G free; LVMS needs more than
           {{ microshift_lvms_spare_gb }}G. Run storage.yml first, or set MICROSHIFT_STORAGE_DRIVER=none.
+
+    - name: Show the LVMS layout
+      ansible.builtin.debug:
+        msg: >-
+          LVMS uses {{ microshift_lvms_layout.vg }}
+          {{ ('thin pool ' ~ microshift_lvms_layout.thin) if microshift_lvms_layout.thin else '(thick)' }}
 
     - name: Write the LVMS config
       ansible.builtin.template:
@@ -51,6 +81,9 @@
         dest: /etc/microshift/lvmd.yaml
         mode: "0644"
       notify: Restart microshift
+
+- name: Workload partitioning (Ring 1)
+  ansible.builtin.import_tasks: partitioning.yml
 
 - name: Write MicroShift config
   ansible.builtin.template:

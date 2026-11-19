@@ -179,6 +179,20 @@ Two views of the same applications:
 
 The dashboard shows them as time series with the disruptions marked, as percentile tables per run, and per replication mode across runs, so the cost of each mode is visible. No metrics stack is installed on the nodes: the poller only reads endpoints the applications already serve.
 
+### 4.7 Layered defense (edge collapse)
+
+A runaway pod on an edge node must not take the control plane, keepalived or the neighbouring apps down with it. Three rings, each enforced where the resource is managed:
+
+| Ring | Resource | Mechanism | Where |
+|---|---|---|---|
+| 1 | CPU | Workload partitioning: `reservedSystemCPUs` 0–1 for the kubelet, `CPUAffinity` drop-ins for microshift (with etcd), crio, ovs and keepalived, CRI-O pins management pods. App pods share CPUs 2–3 | `ansible/roles/microshift` (`config.yaml.j2`, `partitioning.yml`) |
+| 2 | Disk and memory | App PVCs in their own LVM thin pool (VG `apps` on a second disk, or a pool in the root VG); `systemReserved` memory and disk; `evictionHard` on memory, nodefs, inodes and imagefs; container log rotation | `storage.yml`, `lvmd.yaml.j2`, `config.yaml.j2` |
+| 3 | Namespace | LimitRange and ResourceQuota (CPU, memory, ephemeral storage, no PVCs), NetworkPolicy, Recreate strategy | `apps/dotnet-buggy-app/` |
+
+No systemd sandboxing (`MemoryMax`, `ProtectSystem`) on `microshift.service`: an OOM inside that unit would kill etcd. The drop-ins set `CPUAffinity` only, and a unit test enforces that.
+
+The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/DotNetBuggyApp), built on Red Hat Hardened .NET images. T25 (nightly) leaks memory, spikes CPU and fills ephemeral storage on Node 01. Meanwhile it watches the API server's `/readyz` on both nodes, the PLC through the VIP, keepalived's state and MicroShift's restarts. None of this is a KCS 7127121 claim. The results are reported as extras, and no finding is drawn from them until enough runs exist.
+
 ## 5. Non-functional design
 
 - **Repeatability:** a fresh install per run, a pinned controller toolchain (`tools/ci-setup.sh`), pinned collections, and pinned image tags for the workloads.
@@ -224,6 +238,9 @@ The dashboard shows them as time series with the disruptions marked, as percenti
 | 12 | **Switchable replication mode**, alternated per run | Single-writer and islands are both valid designs with different trade-offs; testing both on the same lab shows each one's cost |
 | 13 | Resource sampling from **cgroups via a transient unit**, no agent | Attributes usage to keepalived, MicroShift and each workload without installing anything that teardown would have to remove |
 | 14 | The PLC **advertises the VIP** as its endpoint and listens on all addresses | Clients that read the endpoint from discovery get an address that survives a failover |
+| 15 | **Workload partitioning** instead of systemd resource limits on MicroShift | Pinning keeps app pods off the platform CPUs without giving the kernel a reason to kill etcd |
+| 16 | App PVCs in a **separate thin pool**, chosen by `storage.yml` and detected by `site.yml` | A full pool fails PVC writes only; the root filesystem (etcd, images, logs) is protected by ephemeral limits and `evictionHard` instead |
+| 17 | `DOTNET_GCHeapHardLimitPercent=0x64` for the runaway app | .NET aborts itself at about 75% of its memory limit (exit 134, seen once locally). At 100% the kernel's OOM kill fires, which is the fence T25a checks |
 
 ## 8. References
 
