@@ -175,8 +175,19 @@ jobs:
         run: >-
           python -u tools/run_tests.py --results-dir results
           ${{ (inputs.run_extras || github.event.schedule == '10 3 * * *') && '--extras' || '' }}
+      - name: Keep the redacted results on the runner
+        # Publish runs on this same runner: it falls back to this copy when the
+        # artifact can't be stored (storage quota, FAILURES.md #35).
+        if: always()
+        run: |
+          d=~/1n1-ci-results/${{ github.run_id }}
+          if [ -f results/results.json ]; then
+            mkdir -p "$d" && cp results/results.json "$d/"
+          fi
+          find ~/1n1-ci-results -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null || true
       - name: Upload evidence
         if: always()
+        continue-on-error: true  # the runner keeps a copy (step above)
         uses: actions/upload-artifact@v4
         with:
           name: results-${{ github.run_id }}
@@ -188,6 +199,7 @@ jobs:
           retention-days: 14
       - name: Upload JUnit report
         if: always()
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: junit-${{ github.run_id }}
@@ -218,6 +230,12 @@ jobs:
         with:
           name: results-${{ github.run_id }}
           path: results
+      - name: Results kept on the runner (artifact unavailable)
+        run: |
+          d=~/1n1-ci-results/${{ github.run_id }}
+          if [ ! -f results/results.json ] && [ -f "$d/results.json" ]; then
+            mkdir -p results && cp "$d/results.json" results/ && echo "using the runner's copy of the results"
+          fi
       - name: Results of a run that stopped before the tests
         env:
           LINT: ${{ needs.lint.result }}

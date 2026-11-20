@@ -42,7 +42,7 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 32 | Test runner | T25c missed a real eviction: on Kubernetes 1.35 the evicted pod ends `Succeeded`, not `Failed/Evicted` | fixed |
 | 33 | OPC-UA PLC | Islands: two setpoints from one node in the same millisecond tied in last-write-wins; the earlier value could stick | fixed |
 | 34 | CI | First CI run on the KVM runner: ssh couldn't resolve the node aliases; the runner ignored its `.path` | fixed |
-| 35 | CI | Publish stopped at "Upload dashboard": artifact storage quota full | fixed (non-fatal, shorter retention) |
+| 35 | CI | Artifact storage quota full: publish stopped at "Upload dashboard", then run #1139 published a stub although its tests passed | fixed (results handed over on the runner) |
 
 ## Replication and application behaviour
 
@@ -309,9 +309,11 @@ Scheduled runs were skipped or late. Each run now dispatches the next one (`next
 
 **Root cause:** artifacts from more than 1100 runs, kept 30 days. The dashboard artifact copies what `gh-pages` already holds.
 
-**Fix:** "Upload dashboard" is `continue-on-error`; all artifacts are kept 14 days. The 563 failed or cancelled runs deleted on 19–20 Nov free their artifacts once GitHub recalculates usage (every 6–12 h). The test job's evidence artifact is still needed by publish.
+**Fix:** "Upload dashboard" is `continue-on-error`; all artifacts are kept 14 days. The 563 failed or cancelled runs deleted on 19–20 Nov free their artifacts once GitHub recalculates usage (every 6–12 h).
 
-**Guard:** the gh-pages push no longer depends on the dashboard artifact.
+The same quota then broke run #1139 one step earlier: its tests passed (verdict pass, 0 failures), but "Upload evidence" failed, so publish couldn't download the results and published a stub. Its results were rebuilt from the runner's raw evidence with the lab's redaction rules, checked with `publish.leaks`, and republished. Second fix: the test job keeps the redacted `results.json` in `~/1n1-ci-results/<run_id>` on the runner, and publish, which runs on the same runner, uses that copy when the artifact is missing. Evidence and JUnit uploads are `continue-on-error`.
+
+**Guard:** neither the gh-pages push nor the published results depend on artifact storage.
 
 ## Behaviour by design, reported as findings
 
