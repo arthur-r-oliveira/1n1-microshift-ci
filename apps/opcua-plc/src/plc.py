@@ -201,7 +201,10 @@ def vv():
 
 
 def lww_newer(a, b):
-    return (a["ts"], a["origin"]) > (b["ts"], b["origin"])
+    # ts has millisecond resolution: two writes from one origin in the same
+    # millisecond tie on (ts, origin); oseq, the origin's own order, breaks it
+    # (FAILURES.md #33). The store orders its records the same way.
+    return (a["ts"], a["origin"], a["oseq"]) > (b["ts"], b["origin"], b["oseq"])
 
 
 def i_setpoint(e, record):

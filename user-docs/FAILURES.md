@@ -40,6 +40,7 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 30 | Ansible | The CPU-pinning handler failed on fresh nodes: `try-restart keepalived` returns 5 before keepalived is installed | fixed |
 | 31 | Test runner | T25a: the leak hit .NET's own heap limit (`OutOfMemoryException`), not the kernel's OOM kill; the full heap then made T25c fail too | fixed |
 | 32 | Test runner | T25c missed a real eviction: on Kubernetes 1.35 the evicted pod ends `Succeeded`, not `Failed/Evicted` | fixed |
+| 33 | OPC-UA PLC | Islands: two setpoints from one node in the same millisecond tied in last-write-wins; the earlier value could stick | fixed |
 
 ## Replication and application behaviour
 
@@ -279,6 +280,16 @@ Applications showed `Unknown`. Argo CD now uses a read-only deploy key over SSH.
 ### 18. GitHub cron didn't fire every 20 minutes (fixed)
 
 Scheduled runs were skipped or late. Each run now dispatches the next one (`next` job, `GITHUB_TOKEN`); the cron stays as a fallback.
+
+### 33. PLC last-write-wins tied on same-millisecond writes (fixed)
+
+**Symptom:** `test_split_local.py::test_plc_split_brain[islands-4-4]` failed about 1 run in 8 on 20 Nov 2026 (`assert 2002.0 == 2003.0`): after the merge, node02's next-to-last setpoint won over its last one. It predates the layered-defense work; it showed up while running the suite repeatedly before a merge.
+
+**Root cause:** islands entries carry `ts` rounded to milliseconds, and `lww_newer` compared `(ts, origin)`. Two setpoints written by one node within the same millisecond compared equal, so the later one didn't replace the earlier. On the lab, writes come once a second, so it needs a burst to show; the localhost test writes in a tight loop. The store already ordered by `(ts, origin, oseq)`.
+
+**Fix:** `lww_newer` compares `(ts, origin, oseq)`; `oseq` is the origin's own write order.
+
+**Guard:** `test_lww_same_millisecond_same_origin`; `test_split_local` passed 20 runs in a row afterwards.
 
 ## Behaviour by design, reported as findings
 
