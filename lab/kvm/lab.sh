@@ -331,6 +331,8 @@ After=network-online.target
 
 [Service]
 WorkingDirectory=$RUNNER_DIR
+# run.sh inherits this PATH (it ignores .path): the lab ssh wrappers come first.
+Environment=PATH=$STATE/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=$RUNNER_DIR/run.sh
 Restart=always
 RestartSec=30
