@@ -47,7 +47,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  subgraph bastion["Bastion VM"]
+  subgraph bastion["Runner host (KVM workstation since 19 Nov 2026)"]
     runner["Actions runner<br/>Ansible · run_tests.py · resources.py"]
     clients["Clients<br/>probe.py · store_client.py · opcua_client.py"]
     seg["Segment clients (T24)<br/>A → Node 01 · B → Node 02"]
@@ -193,7 +193,7 @@ No systemd sandboxing (`MemoryMax`, `ProtectSystem`) on `microshift.service`: an
 
 The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/DotNetBuggyApp), built on Red Hat Hardened .NET images. T25 (nightly) leaks memory, spikes CPU and fills ephemeral storage on Node 01. Meanwhile it watches the API server's `/readyz` on both nodes, the PLC through the VIP, keepalived's state and MicroShift's restarts. None of this is a KCS 7127121 claim. The results are reported as extras, and no finding is drawn from them until enough runs exist.
 
-**Results so far:** four T25 runs on the local KVM lab on 19 Nov 2026, no CI runs. These are single-lab observations, so they're unconfirmed, and `findings.json` has no entry yet.
+**Results so far:** five T25 runs on the local KVM lab on 19 Nov 2026, the last one inside a full-suite run; no CI runs yet. These are single-lab observations, so they're unconfirmed, and `findings.json` has no entry yet.
 
 | Run | Code | T25a | T25b | T25c | T25d | Notes |
 |---|---|---|---|---|---|---|
@@ -201,8 +201,9 @@ The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/Do
 | `local-20261119162849` | `5e0c338` + #31 fix, uncommitted | pass | pass | fail | pass | Real eviction missed: the pod ended `Succeeded` (#32) |
 | `local-20261119163402` | `5e0c338` + #31/#32 fixes, uncommitted | pass | pass | pass | pass | OOMKilled 5.7 s; 575 throttled periods; evicted 48.9 s |
 | `local-20261119183445` | `9a97291`, after a host reboot | pass | pass | pass | pass | OOMKilled 7.0 s; 596 throttled periods; evicted 33.8 s |
+| `local-20261119235348` | `1ec10a1`, full suite (T01–T25 with extras) | pass | pass | pass | pass | OOMKilled 5.8 s; 476 throttled periods; evicted 45.1 s. Whole suite: 21 pass, 0 fail (T11, T24 warn; T09 skipped: direct deploy) |
 
-The control-plane view held in all four runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab.sh test` now marks such runs `+dirty` in their ref.
+The control-plane view held in all five runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab.sh test` now marks such runs `+dirty` in their ref.
 
 ## 5. Non-functional design
 
@@ -226,8 +227,9 @@ The control-plane view held in all four runs: API `/readyz` was 100% available o
 
 ## 6. Environment and constraints
 
-- Two RHEL 9.8 VMs (4 vCPU, 16 GB), each with a management NIC and a dedicated VIP NIC on the same subnet; one bastion VM (RHEL 9) for the runner.
-- The repository is **private** for now, so GitHub Pages isn't available. The dashboard is served from the bastion on the lab network, and uploaded as an artifact on every run.
+- **Since 19 Nov 2026 (the KVM lab):** two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk for VG `apps`) on the maintainer's Fedora workstation (`lab/kvm/lab.sh`). Each has a management NIC and a VIP NIC (`eth1`) on one private NAT subnet. The GitHub runner (`kvm-ushift-lab`, label `ushift-lab`) runs on the same workstation as a user service and starts at boot. CI runs only while the workstation is powered on.
+- **Before (runs up to early Nov 2026):** two RHEL 9.8 VMs (4 vCPU, 16 GB) with a management NIC and a VIP NIC (`ens224`), plus a bastion VM for the runner. The bastion runner went offline. Compare results across the two labs by date and commit, not as one series.
+- The repository is **private** for now, so GitHub Pages isn't available. The dashboard is the `gh-pages` branch, the per-run artifact, and (KVM lab) `lab/kvm/lab.sh dashboard` on the workstation.
 - The lab blocks the public NTP pool, so an internal NTP server is configured.
 - Nodes need access to the Red Hat CDN and registries, quay.io, GitHub (Argo CD) and PyPI (the PLC dependency).
 

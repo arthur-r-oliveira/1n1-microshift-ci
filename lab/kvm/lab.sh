@@ -12,6 +12,7 @@
 #   lab/kvm/lab.sh rings [1 2 3]  # dump each defense ring's config on both nodes
 #   lab/kvm/lab.sh watch       # one screen: nodes + pods, keys trigger the runaway app
 #   lab/kvm/lab.sh cockpit     # Cockpit + PCP on both nodes (local lab only)
+#   lab/kvm/lab.sh runner      # make this host the CI lab: GitHub runner (label ushift-lab)
 #   lab/kvm/lab.sh down [--all] # remove the node VMs and disks (--all: bastion and network too)
 #
 # Inputs (never committed; see user-docs/OPERATIONS.md "Local KVM lab"):
@@ -299,6 +300,51 @@ cmd_cockpit() {
   log "Cockpit: https://${IP[node01]}:9090 and https://${IP[node02]}:9090  user demo, password in $STATE/cockpit.pass"
 }
 
+# Make this workstation the CI lab (OPERATIONS.md §4): a self-hosted GitHub
+# runner with label ushift-lab as a systemd *user* service (linger: starts at
+# boot, no sudo), the lab ssh wrappers on its PATH, and VM autostart. Only
+# main reaches it; pull requests run lint on GitHub-hosted runners.
+RUNNER_REPO=${RUNNER_REPO:-arthur-r-oliveira/1n1-microshift-ci}
+RUNNER_DIR=${RUNNER_DIR:-$HOME/.local/share/ushift-lab-runner}
+cmd_runner() {
+  need_libvirt
+  command -v gh >/dev/null || die "gh CLI needed (logged in as a repo admin)"
+  lab_path
+  if [[ ! -x $RUNNER_DIR/run.sh ]]; then
+    local v; v=$(gh api repos/actions/runner/releases/latest --jq .tag_name | sed 's/^v//')
+    mkdir -p "$RUNNER_DIR"
+    log "downloading actions runner $v"
+    curl -fsSL "https://github.com/actions/runner/releases/download/v$v/actions-runner-linux-x64-$v.tar.gz" | tar -C "$RUNNER_DIR" -xz
+  fi
+  if [[ ! -f $RUNNER_DIR/.runner ]]; then
+    local token; token=$(gh api -X POST "repos/$RUNNER_REPO/actions/runners/registration-token" --jq .token)
+    (cd "$RUNNER_DIR" && ./config.sh --unattended --url "https://github.com/$RUNNER_REPO" --token "$token" \
+       --name kvm-ushift-lab --labels ushift-lab --work _work --replace >/dev/null)
+  fi
+  # The workflow's ssh/ansible must reach the nodes through the lab aliases.
+  echo "$STATE/bin:/usr/local/bin:/usr/bin:/bin" > "$RUNNER_DIR/.path"
+  mkdir -p "$HOME/.config/systemd/user"
+  cat > "$HOME/.config/systemd/user/ushift-lab-runner.service" <<EOF
+[Unit]
+Description=GitHub Actions runner for the 1+1 MicroShift KVM lab
+After=network-online.target
+
+[Service]
+WorkingDirectory=$RUNNER_DIR
+ExecStart=$RUNNER_DIR/run.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable --now ushift-lab-runner.service
+  loginctl enable-linger "$USER" || log "could not enable linger: run 'sudo loginctl enable-linger $USER' so the runner starts at boot"
+  for n in "${NODES[@]}"; do virsh autostart "ushift-$n" >/dev/null; done
+  log "runner: $(systemctl --user is-active ushift-lab-runner.service); VMs autostart; linger=$(loginctl show-user "$USER" -p Linger --value)"
+}
+
 cmd_down() {
   need_libvirt
   local vms=("${NODES[@]}")
@@ -317,6 +363,6 @@ cmd_down() {
 }
 
 case ${1:-} in
-  up|bastion|deploy|test|dashboard|offline|rings|watch|cockpit|down) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,26p' "$0"; exit 2 ;;
+  up|bastion|deploy|test|dashboard|offline|rings|watch|cockpit|runner|down) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,27p' "$0"; exit 2 ;;
 esac
