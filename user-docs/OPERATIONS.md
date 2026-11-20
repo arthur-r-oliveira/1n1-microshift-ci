@@ -36,7 +36,7 @@ Pass the same `REPLICATION_MODE` to the deploy and to `run_tests.py`: the apps r
 ## 2. Dashboard
 
 - **Lab:** KVM lab: `lab/kvm/lab.sh dashboard` on the workstation (local runs; CI runs land in `gh-pages`). Earlier: `http://<bastion>:8008/`, served by httpd on the runner host from `/var/www/1n1-dashboard`. Updated by every run's publish job. The **Overview** tab covers all runs; **Run details** has the per-run deep dive (`#run=<run_id>` links to one run).
-- **Artifact:** each run uploads `dashboard-<run_id>`: `gh run download <id> -R $R -n dashboard-<id> -D /tmp/dash && python3 -m http.server -d /tmp/dash`.
+- **Artifact:** none since 20 Nov 2026 (FAILURES.md #35): the site is the `gh-pages` branch, or the offline copy below.
 - **GitHub Pages:** available once the repository is public (or on a plan with private Pages). The data is kept in the `gh-pages` branch either way.
 - **Offline copy** (to attach to Slack or Jira): `git fetch origin gh-pages && python3 tools/offline_dashboard.py`. It writes `dashboard-offline.html`, one file that opens from disk with no network. It has the full overview and the details of the latest 30 runs (about 1.2 MB). `--runs 0` includes the details of every run (about 9 MB for 265 runs); `--run <id>` adds one run. Time ranges count from the build time shown in the header.
 

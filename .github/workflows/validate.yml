@@ -38,7 +38,9 @@ on:
 
 # One shared lab: never run two pipelines against the nodes at once.
 concurrency:
-  group: ushift-lab
+  # Lab runs share one group (one lab); pull requests only lint, on GitHub's
+  # runners, so they get their own group and aren't bumped by lab runs.
+  group: ${{ github.event_name == 'pull_request' && format('lint-{0}', github.ref) || 'ushift-lab' }}
   cancel-in-progress: false
 
 permissions:
@@ -276,17 +278,6 @@ jobs:
           else
             echo "no writable $LAB_DASHBOARD_DIR on this runner, skipping"
           fi
-      - name: Upload dashboard
-        # A copy of what gh-pages holds: never block the push below (e.g. when
-        # the artifact storage quota is full, FAILURES.md #35).
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: dashboard-${{ github.run_id }}
-          path: |
-            site/
-            !site/.git
-          retention-days: 14
       - name: Push gh-pages
         # The run history lives in data/ files, so the branch is kept as a
         # single commit instead of growing by one commit per run.

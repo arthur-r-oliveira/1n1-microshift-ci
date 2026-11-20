@@ -313,7 +313,9 @@ Scheduled runs were skipped or late. Each run now dispatches the next one (`next
 
 The same quota then broke run #1139 one step earlier: its tests passed (verdict pass, 0 failures), but "Upload evidence" failed, so publish couldn't download the results and published a stub. Its results were rebuilt from the runner's raw evidence with the lab's redaction rules, checked with `publish.leaks`, and republished. Second fix: the test job keeps the redacted `results.json` in `~/1n1-ci-results/<run_id>` on the runner, and publish, which runs on the same runner, uses that copy when the artifact is missing. Evidence and JUnit uploads are `continue-on-error`.
 
-**Guard:** neither the gh-pages push nor the published results depend on artifact storage.
+Root cause in numbers (20 Nov): 1707 artifacts, 4.22 GB, of which the `dashboard-*` artifacts were 4.18 GB (569 × about 7 MB, each a full copy of the site gh-pages already holds). They were deleted, and the workflow no longer uploads the dashboard. `results-*` (37.5 MB) and `junit-*` (2.2 MB) stay.
+
+**Guard:** neither the gh-pages push nor the published results depend on artifact storage, and the largest artifact is gone.
 
 ## Behaviour by design, reported as findings
 
