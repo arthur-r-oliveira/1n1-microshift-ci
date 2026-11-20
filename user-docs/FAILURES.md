@@ -41,6 +41,8 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 31 | Test runner | T25a: the leak hit .NET's own heap limit (`OutOfMemoryException`), not the kernel's OOM kill; the full heap then made T25c fail too | fixed |
 | 32 | Test runner | T25c missed a real eviction: on Kubernetes 1.35 the evicted pod ends `Succeeded`, not `Failed/Evicted` | fixed |
 | 33 | OPC-UA PLC | Islands: two setpoints from one node in the same millisecond tied in last-write-wins; the earlier value could stick | fixed |
+| 34 | CI | First CI run on the KVM runner: ssh couldn't resolve the node aliases; the runner ignored its `.path` | fixed |
+| 35 | CI | Publish stopped at "Upload dashboard": artifact storage quota full | fixed (non-fatal, shorter retention) |
 
 ## Replication and application behaviour
 
@@ -290,6 +292,26 @@ Scheduled runs were skipped or late. Each run now dispatches the next one (`next
 **Fix:** `lww_newer` compares `(ts, origin, oseq)`; `oseq` is the origin's own write order.
 
 **Guard:** `test_lww_same_millisecond_same_origin`; `test_split_local` passed 20 runs in a row afterwards.
+
+### 34. KVM runner: ssh couldn't resolve the node aliases (fixed)
+
+**Symptom:** run #1135 (20 Nov 2026), the first on the KVM runner: deploy and teardown failed in under a second, "Could not resolve hostname" for both nodes.
+
+**Root cause:** the nodes are SSH-config aliases (`ushift-node01`), known only to the lab `ssh` wrapper. `lab.sh runner` put the wrapper on PATH through the runner's `.path` file, but `run.sh` started from a systemd unit ignores `.path` and inherits systemd's minimal PATH.
+
+**Fix:** the user unit sets `Environment=PATH=` with the wrappers first. Checked: a clean environment with that PATH reaches both nodes with `ansible -m ping`.
+
+**Guard:** every CI run on the KVM runner starts by reaching the nodes (mask step, then deploy).
+
+### 35. Publish stopped at "Upload dashboard": artifact quota full (fixed)
+
+**Symptom:** run #1135: publish failed with "Artifact storage quota has been hit", before "Push gh-pages".
+
+**Root cause:** artifacts from more than 1100 runs, kept 30 days. The dashboard artifact copies what `gh-pages` already holds.
+
+**Fix:** "Upload dashboard" is `continue-on-error`; all artifacts are kept 14 days. The 563 failed or cancelled runs deleted on 19–20 Nov free their artifacts once GitHub recalculates usage (every 6–12 h). The test job's evidence artifact is still needed by publish.
+
+**Guard:** the gh-pages push no longer depends on the dashboard artifact.
 
 ## Behaviour by design, reported as findings
 

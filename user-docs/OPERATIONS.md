@@ -55,7 +55,7 @@ Never paste secrets into `.env.example`, chat tools or tickets. The pre-commit h
 **Since 19 Nov 2026: the KVM workstation.** `lab/kvm/lab.sh runner` sets it up. It is idempotent, so re-run it after a reinstall:
 - Downloads the GitHub Actions runner to `~/.local/share/ushift-lab-runner` and registers it as `kvm-ushift-lab` with label `ushift-lab`.
 - Runs it as the **user** service `ushift-lab-runner.service` with linger, so it starts at boot without sudo. `systemctl --user status ushift-lab-runner`; logs with `journalctl --user -u ushift-lab-runner`.
-- Puts the lab `ssh`/`scp` wrappers first on the runner's PATH (`.path`), so Ansible and the tests reach `ushift-node01`/`ushift-node02`.
+- Puts the lab `ssh`/`scp` wrappers first on the runner's PATH, through `Environment=PATH=` in the unit: `run.sh` ignores the runner's `.path` (FAILURES.md #34). Ansible and the tests then reach `ushift-node01`/`ushift-node02`.
 - Sets both VMs to autostart with the host.
 
 Repo settings for this lab:

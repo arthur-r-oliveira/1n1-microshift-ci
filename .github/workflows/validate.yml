@@ -185,7 +185,7 @@ jobs:
             results/
             !results/raw/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
       - name: Upload JUnit report
         if: always()
         uses: actions/upload-artifact@v4
@@ -193,7 +193,7 @@ jobs:
           name: junit-${{ github.run_id }}
           path: results/junit.xml
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 14
 
   publish:
     needs: [lint, deploy, test]
@@ -259,13 +259,16 @@ jobs:
             echo "no writable $LAB_DASHBOARD_DIR on this runner, skipping"
           fi
       - name: Upload dashboard
+        # A copy of what gh-pages holds: never block the push below (e.g. when
+        # the artifact storage quota is full, FAILURES.md #35).
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: dashboard-${{ github.run_id }}
           path: |
             site/
             !site/.git
-          retention-days: 30
+          retention-days: 14
       - name: Push gh-pages
         # The run history lives in data/ files, so the branch is kept as a
         # single commit instead of growing by one commit per run.
