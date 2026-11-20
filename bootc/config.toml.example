@@ -1,0 +1,11 @@
+# bootc-image-builder settings for the node qcow2. Copy to bootc/config.toml
+# (git-ignored) and put your public key in. Root SSH for Ansible comes from
+# cloud-init (lab/kvm/lab.sh writes the seed); this user is for consoles.
+[[customizations.user]]
+name = "redhat"
+key = "ssh-ed25519 AAAA... replace-me"
+groups = ["wheel"]
+
+[[customizations.filesystem]]
+mountpoint = "/"
+minsize = "60 GiB"

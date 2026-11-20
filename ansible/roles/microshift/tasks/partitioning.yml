@@ -1,0 +1,56 @@
+---
+# Ring 1 of the layered defense: MicroShift workload partitioning. Platform
+# services are pinned with CPUAffinity drop-ins, management pods through CRI-O,
+# and the kubelet reserves the same CPUs (config.yaml.j2). Turning it off
+# removes every file so the previous baseline can be compared by commit.
+- name: Write the workload pinning file
+  ansible.builtin.template:
+    src: workload-pinning.j2
+    dest: /etc/kubernetes/openshift-workload-pinning
+    mode: "0644"
+  when: microshift_workload_partitioning | bool
+  notify: Reset the CPU manager state
+
+- name: Write the CRI-O workload partition config
+  ansible.builtin.template:
+    src: crio-workload-partition.conf.j2
+    dest: /etc/crio/crio.conf.d/20-microshift-workload-partition.conf
+    mode: "0644"
+  when: microshift_workload_partitioning | bool
+  notify: Restart crio
+
+- name: Create systemd drop-in directories
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ item }}.service.d
+    state: directory
+    mode: "0755"
+  loop: "{{ microshift_cpuaffinity_units }}"
+  when: microshift_workload_partitioning | bool
+
+- name: Pin platform services to the reserved CPUs
+  ansible.builtin.template:
+    src: cpuaffinity.conf.j2
+    dest: /etc/systemd/system/{{ item }}.service.d/10-cpuaffinity.conf
+    mode: "0644"
+  loop: "{{ microshift_cpuaffinity_units }}"
+  when: microshift_workload_partitioning | bool
+  notify: [Reload systemd, Restart crio, Restart microshift, Restart keepalived if running]
+
+- name: Remove workload partitioning
+  when: not (microshift_workload_partitioning | bool)
+  block:
+    - name: Remove the pinning file and the CRI-O config
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/kubernetes/openshift-workload-pinning
+        - /etc/crio/crio.conf.d/20-microshift-workload-partition.conf
+      notify: [Reset the CPU manager state, Restart crio]
+
+    - name: Remove the CPUAffinity drop-ins
+      ansible.builtin.file:
+        path: /etc/systemd/system/{{ item }}.service.d/10-cpuaffinity.conf
+        state: absent
+      loop: "{{ microshift_cpuaffinity_units }}"
+      notify: [Reload systemd, Restart crio, Restart microshift, Restart keepalived if running]

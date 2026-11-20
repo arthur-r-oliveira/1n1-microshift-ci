@@ -26,7 +26,7 @@ import sys
 import time
 
 CG = "/sys/fs/cgroup"
-APPS = ("failover-probe", "replicated-store", "opcua-plc")
+APPS = ("failover-probe", "replicated-store", "opcua-plc", "dotnet-buggy-app")
 CLK = os.sysconf("SC_CLK_TCK")
 DISK_RE = re.compile(r"^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+)$")
 

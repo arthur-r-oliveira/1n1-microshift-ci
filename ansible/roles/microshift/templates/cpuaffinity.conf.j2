@@ -1,0 +1,5 @@
+# Managed by Ansible (1n1-microshift-ci): pin this platform service to the
+# reserved CPUs. CPUAffinity only: no MemoryMax or sandboxing here, an OOM
+# inside microshift.service would take etcd down with it.
+[Service]
+CPUAffinity={{ microshift_reserved_cpus | replace(',', ' ') }}

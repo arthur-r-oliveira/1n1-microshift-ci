@@ -13,13 +13,16 @@
     - net.ipv6.conf.default.disable_ipv6
 
 - name: Read default kernel arguments
+  when: not (os_image_mode | default(false))
   ansible.builtin.command: grubby --info=DEFAULT
   register: microshift_grubby
   changed_when: false
 
 - name: Remove the ipv6.disable kernel argument
   ansible.builtin.command: grubby --update-kernel=ALL --remove-args=ipv6.disable=1
-  when: "'ipv6.disable=1' in microshift_grubby.stdout or 'ipv6.disable=1' in ansible_cmdline | string"
+  when:
+    - not (os_image_mode | default(false))
+    - "'ipv6.disable=1' in microshift_grubby.stdout or 'ipv6.disable=1' in ansible_cmdline | string"
   register: microshift_ipv6_karg
   changed_when: true
 

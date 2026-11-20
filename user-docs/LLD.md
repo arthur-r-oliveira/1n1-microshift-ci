@@ -41,6 +41,23 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 | `TEARDOWN_KEEP_IMAGES` | Keep the CRI-O image cache on teardown (default true) | variable |
 | `REPLICATION_MODE` | `single-writer` (default) or `islands`; written into the `store-peer` and `plc-peer` ConfigMaps | workflow step: odd run numbers single-writer, even islands; dispatch input `replication_mode` overrides |
 
+### 1.3a Layered defense inputs
+
+| Variable | Default | Effect |
+|---|---|---|
+| `WORKLOAD_PARTITIONING` | `true` | Ring 1: `reservedSystemCPUs`, static CPU manager, CRI-O management partition, `CPUAffinity` drop-ins. `false` removes every file |
+| `microshift_reserved_cpus` | `0-1` | Platform CPUs (4 vCPU nodes: 2 for the platform, 2 for apps) |
+| `microshift_system_reserved` | 1Gi memory, 2Gi ephemeral storage | Kept out of pod allocatable |
+| `microshift_eviction` | memory 500Mi, nodefs 15%, inodes 10%, imagefs 15% | `evictionHard`; every signal is listed because the map replaces the kubelet defaults |
+| `STORAGE_APPS_DISK` | empty | `storage.yml`: blank disk → VG `apps` + thin pool `thinpool`. Empty: thin pool `apps-thin` in the root VG after the `/home` move |
+| `BUGGY_APP_ENABLED` | `false` | Deploy `apps/dotnet-buggy-app` (off until its image is public) |
+
+The partitioning handlers run in a fixed order: reload systemd, then stop MicroShift and delete `/var/lib/kubelet/cpu_manager_state`, then restart crio, then start MicroShift. The kubelet refuses to start when the CPU manager policy changes and the old state file is still there.
+
+`site.yml` detects the storage layout from `lvs`: the `apps` VG pool, then the root VG pool, then thick LVs in the root VG (the layout before this change). The `lvmd.yaml` device class stays `default`, so StorageClass `topolvm-provisioner` keeps working. Switching layouts needs `teardown_before`, because existing PVs point at LVs in the old place.
+
+On image-mode hosts (`/run/ostree-booted`), `site.yml` skips the subscription-manager, dnf and grubby tasks and checks instead that the image ships the packages. See [IMAGE-MODE.md](IMAGE-MODE.md).
+
 ### 1.4 Teardown: what is removed and what is kept
 
 **Removed:**
@@ -136,11 +153,25 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
   - the setpoint is the entry with the highest `(ts, origin)`;
   - two entries are concurrent when neither writer's version vector covers the other, and each concurrent pair is logged in `setpoint_conflict_log` [VV].
 
+### 3.4 dotnet-buggy-app (DotNetBuggyApp, `hi/aspnet-runtime:8.0`)
+
+The runaway workload for T25. Endpoints: `/triggerMemoryLeak` (1 MiB every 10 ms, never answers), `/triggerCpuSpike?seconds&threads` and `/triggerDiskFill?mb&path`. The last two return 202 and run in the background. The fence:
+
+| Object | Values |
+|---|---|
+| Container limits | cpu 500m, memory 384Mi, ephemeral storage 512Mi (requests 100m / 256Mi / 128Mi) |
+| LimitRange | the same as defaults; max 1 CPU / 512Mi / 1Gi per container, 512Mi per pod |
+| ResourceQuota | 2 pods; limits 1 CPU, 768Mi, 1Gi ephemeral; **0 PVCs**, 0 storage, 1 NodePort, 0 load balancers |
+| NetworkPolicy | ingress on 8881 only; no egress |
+| `/tmp` | emptyDir, sizeLimit 256Mi (the disk-fill target) |
+
+NodePort 30881, node-local (the test triggers Node 01's pod). Minidumps are off; they would fill the ephemeral budget. `DOTNET_GCHeapHardLimit` is 1 GiB, above the container limit, so the leak always ends in the kernel's OOM kill. T25 restarts the pod before each phase, so one phase can't decide the next.
+
 ## 4. Tests (`tools/run_tests.py`)
 
 ### 4.1 Groups
 
-`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `gitops`, `maintenance` and `links` run every time. `extras` runs nightly or with `--extras` (T12, T17). Each group catches its own exceptions and reports them as `ERR-<group>`.
+`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `gitops`, `maintenance` and `links` run every time. `extras` and `edge` run nightly or with `--extras` (T12, T17, T25). Each group catches its own exceptions and reports them as `ERR-<group>`.
 
 ### 4.2 Metrics
 
@@ -186,6 +217,10 @@ RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the
 | T21 | OPC-UA replication link cut | port 30484 dropped between the nodes for 20 s | Informational: lag, convergence |
 | T22 | PLC state survives a pod restart | delete the standby PLC pod | The replacement's first log line (written after reading the PVC, before any peer contact) shows the journal and counter it had |
 | T23 | PLC failure on the active node isn't seen by keepalived | force-delete the PLC pod on Node 01 | Informational: VIP holder and the client's outage until the pod is back |
+| T25a | Edge collapse (extra): memory; each T25 phase starts from a new pod | `/triggerMemoryLeak` on Node 01 | `OOMKilled` within 90 s; opcua-plc and store restart counts unchanged |
+| T25b | Edge collapse (extra): CPU | `/triggerCpuSpike?seconds=60&threads=4` | The container's `nr_throttled` grows; API `/readyz` longest gap ≤ 2 s on both nodes (`EDGE_API_GAP_S`); PLC longest gap ≤ 2 s (`EDGE_PLC_GAP_S`) |
+| T25c | Edge collapse (extra): disk | `/triggerDiskFill?mb=400&path=/tmp` | Kubelet `Evicted` Event within 150 s (on Kubernetes 1.35 the evicted pod ends `Succeeded`, FAILURES.md #32); node never `DiskPressure`; `/var` free stays above 15% (`EDGE_NODEFS_MIN_PCT`) |
+| T25d | Edge collapse (extra): whole event | – | No VRRP state change on either node, VIP still on Node 01, MicroShift `NRestarts`/PID and etcd's start time unchanged, API and PLC gaps within the limits |
 | T24 | Split brain | all traffic between the nodes dropped on both nodes at once (`INPUT`/`OUTPUT` plus raw `PREROUTING`), 30 s (`SPLIT_SECONDS`); clients for segment A (Node 01), segment B (Node 02) and the VIP | Islands: both islands served, 0 acked writes lost (PLC and store), journals identical, setpoints equal, ≥ 1 conflict logged, single ACTIVE and reconvergence measured. Single-writer: converged on Node 01's history and every lost write reported as discarded (warning when writes were discarded, fail otherwise). VIP contention on the flat lab network is reported, not gated |
 
 Every disruption goes through `disruption()` and `record_event()`, which collect the probe samples, both nodes' keepalived journals and the store/PLC status lines.
@@ -197,6 +232,7 @@ Every disruption goes through `disruption()` and `record_event()`, which collect
 | `test_plc_replication.py` | Single-writer: epoch rule, the standby-defers rule after a split, persistence. Islands: union merge, LWW and conflict logging, causal writes aren't conflicts, tie-break, idempotent and out-of-order merges, G-counter, persistence |
 | `test_store_replication.py` | Gaps, standby-defers, an active keeping its log, islands union with identical order, persistence |
 | `test_app_metrics.py` | Percentiles, series with rates and gaps for unreachable instances, the index summary |
+| `test_edge_collapse.py` | `config.yaml.j2` with partitioning on and off, all four eviction signals, log rotation bounds, `lvmd.yaml.j2` for the three layouts, `CPUAffinity`-only drop-ins, the buggy app's limits against its LimitRange and quota, T25's pod and availability helpers, the `https-status` probe |
 | `test_split_local.py` | Two real store and PLC processes on localhost with a TCP proxy that cuts the link (`split_proxy.py`): a split with both sides active, then a heal, in both modes |
 
 Each test loads its own copy of the app module with its own data directory (`conftest.py`), so no state leaks between tests.

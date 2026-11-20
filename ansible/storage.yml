@@ -1,108 +1,218 @@
 ---
-# Helper: free space in the root VG for MicroShift LVMS (TopoLVM) by dropping
-# the separate /home logical volume. User homes move to /var/home (on the root
-# LV) and /home becomes a symlink to it, as on RHEL image mode.
+# Helper: storage layout for MicroShift LVMS (TopoLVM). App PVCs get their own
+# thin pool so a full pool fails PVC writes, never / or etcd (Ring 2 of the
+# layered defense, user-docs/HLD.md).
 #
-#   ansible-playbook storage.yml            # then: ansible-playbook site.yml
+#   STORAGE_APPS_DISK=/dev/vdb ansible-playbook storage.yml   # second disk
+#   ansible-playbook storage.yml                              # single disk
+#   ansible-playbook site.yml                                 # then deploy
 #
-# Idempotent: does nothing once the home LV is gone.
-- name: Move /home to /var/home and remove the home LV
+# With STORAGE_APPS_DISK: the blank disk becomes VG 'apps' with thin pool
+# 'apps/thinpool'; the root VG keeps the OS, etcd and ephemeral storage. The
+# disk is never guessed: it must be named and blank (or already in 'apps').
+#
+# Without it: drop the separate /home LV (homes move to /var/home on the root
+# LV and /home becomes a symlink, as on RHEL image mode), then carve thin pool
+# 'apps-thin' from the root VG's free space, keeping the LVMS spare.
+#
+# Idempotent: each step checks what is already there. site.yml detects the
+# result; it falls back to thick LVs in the root VG when neither pool exists.
+- name: Prepare storage for LVMS
   hosts: microshift_nodes
   become: true
   vars:
-    storage_vg: rhel
+    storage_vg: "{{ microshift_lvms_vg }}"
     storage_home_lv: home
+    storage_apps_disk: "{{ lookup('ansible.builtin.env', 'STORAGE_APPS_DISK') }}"
   tasks:
-    - name: Check whether the home LV still exists
-      ansible.builtin.command: lvs --noheadings -o lv_name {{ storage_vg }}/{{ storage_home_lv }}
-      register: storage_home_lv_check
-      changed_when: false
-      failed_when: false
+    - name: Check whether this is an image-mode (bootc) host
+      ansible.builtin.stat:
+        path: /run/ostree-booted
+      register: storage_ostree
 
-    - name: Migrate /home
-      when: storage_home_lv_check.rc == 0
+    # Guest images without LVM on the root disk (e.g. the RHEL KVM guest
+    # image) don't ship lvm2; image-mode hosts get it from the image.
+    - name: Install the LVM tools
+      when: not storage_ostree.stat.exists
+      ansible.builtin.dnf:
+        name: lvm2
+        state: present
+
+    - name: Second disk for app PVCs
+      when: storage_apps_disk | length > 0
       block:
-        - name: Install SELinux and rsync tools
-          ansible.builtin.dnf:
-            name: [policycoreutils-python-utils, rsync]
-            state: present
+        - name: Check whether the apps VG exists
+          ansible.builtin.command: vgs --noheadings -o vg_name {{ microshift_lvms_apps_vg }}
+          register: storage_apps_vg_check
+          changed_when: false
+          failed_when: false
 
-        - name: Label /var/home like /home
-          ansible.builtin.command: semanage fcontext -a -e /home /var/home
-          register: storage_fcontext
-          changed_when: storage_fcontext.rc == 0
-          failed_when: storage_fcontext.rc != 0 and 'already' not in storage_fcontext.stderr
+        - name: Inspect the apps disk
+          when: storage_apps_vg_check.rc != 0
+          ansible.builtin.command: lsblk -nro TYPE,FSTYPE {{ storage_apps_disk }}
+          register: storage_apps_lsblk
+          changed_when: false
 
-        - name: Create /var/home
+        - name: Look for signatures on the apps disk
+          when: storage_apps_vg_check.rc != 0
+          ansible.builtin.command: wipefs -n {{ storage_apps_disk }}
+          register: storage_apps_wipefs
+          changed_when: false
+
+        - name: Refuse a disk that is not blank
+          when: storage_apps_vg_check.rc != 0
+          ansible.builtin.assert:
+            that:
+              - storage_apps_lsblk.stdout_lines | length == 1
+              - storage_apps_lsblk.stdout | trim == 'disk'
+              - storage_apps_wipefs.stdout | trim | length == 0
+            fail_msg: >-
+              {{ storage_apps_disk }} has partitions or signatures; refusing to use it.
+              Wipe it by hand if it really is the spare disk.
+
+        - name: Create the apps VG on the second disk
+          when: storage_apps_vg_check.rc != 0
+          community.general.lvg:
+            vg: "{{ microshift_lvms_apps_vg }}"
+            pvs: "{{ storage_apps_disk }}"
+
+        - name: Check whether the apps thin pool exists
+          ansible.builtin.command: >-
+            lvs --noheadings -o lv_name {{ microshift_lvms_apps_vg }}/{{ microshift_lvms_apps_thinpool }}
+          register: storage_apps_pool_check
+          changed_when: false
+          failed_when: false
+
+        # 95%: room for the pool's metadata spare.
+        - name: Create the apps thin pool
+          when: storage_apps_pool_check.rc != 0
+          ansible.builtin.command: >-
+            lvcreate --type thin-pool -l 95%FREE -n {{ microshift_lvms_apps_thinpool }} {{ microshift_lvms_apps_vg }}
+          changed_when: true
+
+    - name: Thin pool in the root VG (single disk)
+      when: storage_apps_disk | length == 0
+      block:
+        - name: Check whether the home LV still exists
+          ansible.builtin.command: lvs --noheadings -o lv_name {{ storage_vg }}/{{ storage_home_lv }}
+          register: storage_home_lv_check
+          changed_when: false
+          failed_when: false
+
+        # Image-mode hosts already keep homes in /var/home and can't dnf.
+        - name: Migrate /home
+          when: storage_home_lv_check.rc == 0 and not storage_ostree.stat.exists
+          block:
+            - name: Install SELinux and rsync tools
+              ansible.builtin.dnf:
+                name: [policycoreutils-python-utils, rsync]
+                state: present
+
+            - name: Label /var/home like /home
+              ansible.builtin.command: semanage fcontext -a -e /home /var/home
+              register: storage_fcontext
+              changed_when: storage_fcontext.rc == 0
+              failed_when: storage_fcontext.rc != 0 and 'already' not in storage_fcontext.stderr
+
+            - name: Create /var/home
+              ansible.builtin.file:
+                path: /var/home
+                state: directory
+                mode: "0755"
+
+            - name: Copy home directories to /var/home
+              ansible.builtin.command: rsync -aAXH /home/ /var/home/  # noqa: command-instead-of-module -- local copy on the node
+              changed_when: true
+
+            - name: Restore SELinux labels on /var/home
+              ansible.builtin.command: restorecon -R /var/home
+              changed_when: true
+
+            - name: Unmount /home and remove it from fstab
+              ansible.posix.mount:
+                path: /home
+                state: absent
+
+            - name: Remove the home LV
+              community.general.lvol:
+                vg: "{{ storage_vg }}"
+                lv: "{{ storage_home_lv }}"
+                state: absent
+                force: true
+
+        - name: Check whether /home is already a symlink
+          ansible.builtin.stat:
+            path: /home
+          register: storage_home_stat
+
+        # The mount module usually removes the mount point already; an empty
+        # directory left behind is replaced by the symlink.
+        - name: Remove a leftover empty /home directory
           ansible.builtin.file:
-            path: /var/home
-            state: directory
-            mode: "0755"
-
-        - name: Copy home directories to /var/home
-          ansible.builtin.command: rsync -aAXH /home/ /var/home/  # noqa: command-instead-of-module -- local copy on the node
-          changed_when: true
-
-        - name: Restore SELinux labels on /var/home
-          ansible.builtin.command: restorecon -R /var/home
-          changed_when: true
-
-        - name: Unmount /home and remove it from fstab
-          ansible.posix.mount:
             path: /home
             state: absent
+          when: storage_home_stat.stat.isdir | default(false) and not storage_home_stat.stat.islnk
 
-        - name: Remove the home LV
-          community.general.lvol:
-            vg: "{{ storage_vg }}"
-            lv: "{{ storage_home_lv }}"
-            state: absent
-            force: true
+        - name: Link /home to /var/home
+          ansible.builtin.file:
+            src: var/home
+            dest: /home
+            state: link
 
-    - name: Check whether /home is already a symlink
-      ansible.builtin.stat:
-        path: /home
-      register: storage_home_stat
+        - name: List users with homes under /home
+          ansible.builtin.getent:
+            database: passwd
 
-    # The mount module usually removes the mount point already; an empty
-    # directory left behind is replaced by the symlink.
-    - name: Remove a leftover empty /home directory
-      ansible.builtin.file:
-        path: /home
-        state: absent
-      when: storage_home_stat.stat.isdir | default(false) and not storage_home_stat.stat.islnk
+        - name: Point existing users at /var/home
+          ansible.builtin.user:
+            name: "{{ item.key }}"
+            home: "/var{{ item.value[4] }}"
+            move_home: false
+          loop: "{{ ansible_facts.getent_passwd | dict2items }}"
+          loop_control:
+            label: "{{ item.key }}"
+          when: item.value[4].startswith('/home/')
 
-    - name: Link /home to /var/home
-      ansible.builtin.file:
-        src: var/home
-        dest: /home
-        state: link
+        - name: New users get homes under /var/home
+          ansible.builtin.lineinfile:
+            path: /etc/default/useradd
+            regexp: '^HOME='
+            line: HOME=/var/home
 
-    - name: List users with homes under /home
-      ansible.builtin.getent:
-        database: passwd
 
-    - name: Point existing users at /var/home
-      ansible.builtin.user:
-        name: "{{ item.key }}"
-        home: "/var{{ item.value[4] }}"
-        move_home: false
-      loop: "{{ ansible_facts.getent_passwd | dict2items }}"
-      loop_control:
-        label: "{{ item.key }}"
-      when: item.value[4].startswith('/home/')
+        - name: Check whether the root VG thin pool exists
+          ansible.builtin.command: lvs --noheadings -o lv_name {{ storage_vg }}/{{ microshift_lvms_root_thinpool }}
+          register: storage_root_pool_check
+          changed_when: false
+          failed_when: false
 
-    - name: New users get homes under /var/home
-      ansible.builtin.lineinfile:
-        path: /etc/default/useradd
-        regexp: '^HOME='
-        line: HOME=/var/home
+        - name: Read free space in the root VG
+          when: storage_root_pool_check.rc != 0
+          ansible.builtin.command: vgs --noheadings --units g --nosuffix -o vg_free {{ storage_vg }}
+          register: storage_root_free
+          changed_when: false
 
-    - name: Report free space in the VG
-      ansible.builtin.command: vgs --noheadings --units g -o vg_free {{ storage_vg }}
-      register: storage_vg_free
+        - name: Require room for a thin pool beyond the LVMS spare
+          when: storage_root_pool_check.rc != 0
+          ansible.builtin.assert:
+            that: storage_root_free.stdout | trim | float > microshift_lvms_spare_gb + 1
+            fail_msg: >-
+              {{ storage_vg }} has {{ storage_root_free.stdout | trim }}G free; a thin pool needs more than
+              {{ microshift_lvms_spare_gb + 1 }}G. Add a second disk and set STORAGE_APPS_DISK instead.
+
+        - name: Create the root VG thin pool, keeping the spare free
+          when: storage_root_pool_check.rc != 0
+          ansible.builtin.command: >-
+            lvcreate --type thin-pool
+            -L {{ ((storage_root_free.stdout | trim | float) - microshift_lvms_spare_gb) | round(1, 'floor') }}G
+            -n {{ microshift_lvms_root_thinpool }} {{ storage_vg }}
+          changed_when: true
+
+    - name: Report the thin pools
+      ansible.builtin.command: lvs --noheadings -o vg_name,lv_name,lv_size -S 'lv_attr=~^t'
+      register: storage_pools
       changed_when: false
 
-    - name: Show free space
+    - name: Show the thin pools
       ansible.builtin.debug:
-        msg: "{{ storage_vg }} free: {{ storage_vg_free.stdout | trim }}"
+        var: storage_pools.stdout_lines

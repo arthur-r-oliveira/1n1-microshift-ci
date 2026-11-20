@@ -60,6 +60,9 @@ env:
   # roll the workloads mid-test.
   APP_REVISION: ${{ github.sha }}
   KEEPALIVED_VIRTUAL_SERVER: ${{ inputs.keepalived_virtual_server && 'true' || 'false' }}
+  # Layered defense (HLD §4.7): Ring 1 partitioning, and the runaway app T25 needs.
+  WORKLOAD_PARTITIONING: ${{ vars.WORKLOAD_PARTITIONING || 'true' }}
+  BUGGY_APP_ENABLED: ${{ vars.BUGGY_APP_ENABLED || 'false' }}
   ANSIBLE_FORCE_COLOR: "1"
   TEARDOWN_KEEP_IMAGES: ${{ vars.TEARDOWN_KEEP_IMAGES || 'true' }}
   # Per-task timing in the deploy/teardown logs (install duration).
@@ -109,7 +112,11 @@ jobs:
           for h in "$NODE0_HOST" "$NODE1_HOST"; do
             echo "::add-mask::${h%%.*}"
             echo "::add-mask::${h#*.}"
-            for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
+            # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
+            ips=$( { getent ahostsv4 "$h" | awk '{print $1}'; ssh -G "$h" 2>/dev/null | awk '$1 == "hostname" {print $2}'; } )
+            for ip in $(echo "$ips" | sort -u); do
+              echo "::add-mask::$ip"
+            done
           done
       - name: Replication mode
         # Odd run numbers test single-writer, even ones islands (unless chosen).
@@ -147,7 +154,11 @@ jobs:
           for h in "$NODE0_HOST" "$NODE1_HOST"; do
             echo "::add-mask::${h%%.*}"
             echo "::add-mask::${h#*.}"
-            for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
+            # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
+            ips=$( { getent ahostsv4 "$h" | awk '{print $1}'; ssh -G "$h" 2>/dev/null | awk '$1 == "hostname" {print $2}'; } )
+            for ip in $(echo "$ips" | sort -u); do
+              echo "::add-mask::$ip"
+            done
           done
       - name: Replication mode
         # Odd run numbers test single-writer, even ones islands (unless chosen).
@@ -288,7 +299,11 @@ jobs:
           for h in "$NODE0_HOST" "$NODE1_HOST"; do
             echo "::add-mask::${h%%.*}"
             echo "::add-mask::${h#*.}"
-            for ip in $(getent ahostsv4 "$h" | awk '{print $1}' | sort -u); do echo "::add-mask::$ip"; done
+            # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
+            ips=$( { getent ahostsv4 "$h" | awk '{print $1}'; ssh -G "$h" 2>/dev/null | awk '$1 == "hostname" {print $2}'; } )
+            for ip in $(echo "$ips" | sort -u); do
+              echo "::add-mask::$ip"
+            done
           done
       - name: Remove the MicroShift stack
         working-directory: ansible

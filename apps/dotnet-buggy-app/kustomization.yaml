@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: dotnet-buggy-app
+resources:
+  - namespace.yaml
+  - limitrange.yaml
+  - resourcequota.yaml
+  - networkpolicy.yaml
+  - deployment.yaml
+  - service.yaml
+# DotNetBuggyApp branch edge-stressors (92031eb), Containerfile.hi, tag
+# v2-hardened, pinned by digest: the tested build, whatever the tag does later.
+images:
+  - name: quay.io/rhn_support_arolivei/dotnet-memory-leak-app
+    digest: sha256:a8c2cc1bb4b6577022907bab1e2b94e249a950b3753f0679b4be6066184031c0

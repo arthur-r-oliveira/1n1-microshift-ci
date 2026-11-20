@@ -1,5 +1,34 @@
 ---
+# Handlers run in the order listed here, not in the order notified.
+- name: Reload systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+
+# The kubelet refuses to start when cpuManagerPolicy changes and the old
+# state file is still there; it must go while MicroShift is stopped.
+- name: Reset the CPU manager state
+  ansible.builtin.shell: |
+    set -e
+    systemctl stop microshift
+    rm -f /var/lib/kubelet/cpu_manager_state
+  changed_when: true
+  notify: Restart microshift
+
+- name: Restart crio
+  ansible.builtin.systemd_service:
+    name: crio
+    state: restarted
+
 - name: Restart microshift
   ansible.builtin.systemd_service:
     name: microshift
     state: restarted
+
+# keepalived is installed by a later role; on a fresh node there is nothing
+# to restart yet.
+- name: Restart keepalived if running
+  ansible.builtin.command: systemctl try-restart keepalived  # noqa: command-instead-of-module -- the module has no try-restart
+  register: microshift_keepalived_restart
+  changed_when: microshift_keepalived_restart.rc == 0
+  # rc 5: unit not installed yet (fresh node); FAILURES.md #30.
+  failed_when: microshift_keepalived_restart.rc not in [0, 5]

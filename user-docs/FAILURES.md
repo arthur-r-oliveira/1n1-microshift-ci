@@ -36,6 +36,11 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 26 | Deploy | `router-default exceeded its progress deadline`: 3 runs stopped at deploy on 26 Oct, cause not captured | open (diagnostics added) |
 | 27 | Dashboard | Pass rates looked worse and better than they were: red "Fail 99%" badges, runs that stopped early missing, old and new test definitions mixed | fixed |
 | 28 | Test runner | T09/T09b failed without saying what diverged; run #212's Node 02 failure left no evidence | fixed (evidence), cause of #212 open |
+| 29 | Storage | `storage.yml` couldn't create the `apps` VG on the local KVM lab: no `pvs` | fixed |
+| 30 | Ansible | The CPU-pinning handler failed on fresh nodes: `try-restart keepalived` returns 5 before keepalived is installed | fixed |
+| 31 | Test runner | T25a: the leak hit .NET's own heap limit (`OutOfMemoryException`), not the kernel's OOM kill; the full heap then made T25c fail too | fixed |
+| 32 | Test runner | T25c missed a real eviction: on Kubernetes 1.35 the evicted pod ends `Succeeded`, not `Failed/Evicted` | fixed |
+| 33 | OPC-UA PLC | Islands: two setpoints from one node in the same millisecond tied in last-write-wins; the earlier value could stick | fixed |
 
 ## Replication and application behaviour
 
@@ -200,6 +205,46 @@ Local test scripts killed leftovers with `pkill -f "src/plc.py"`. The calling sh
   It then fails as before, and the run is published as stopped at deploy.
 - **Open:** root cause. Candidates to check against the next dump: slow or failed image pull, the router's readiness probe, or OVN on a node still settling.
 
+### 29. `storage.yml` couldn't create the `apps` VG: no LVM tools (fixed)
+
+**Symptom:** the first deploy on the local KVM lab (19 Nov 2026) stopped at "Create the apps VG on the second disk" on both nodes: `Failed to find required executable "pvs"`. The blank-disk checks before it had passed.
+
+**Root cause:** the RHEL 9.8 KVM guest image has no LVM on its root disk, so `lvm2` isn't installed. The CI lab nodes have their root on VG `rhel`, so `lvm2` was always there and the gap never showed.
+
+**Fix:** `storage.yml` installs `lvm2` on package-mode hosts before touching any disk; `bootc/Containerfile` installs it in the image.
+
+**Guard:** the local KVM lab (`lab/kvm/lab.sh`) starts from the LVM-less guest image, so every local deploy exercises this path.
+
+### 30. CPU-pinning handler failed on fresh nodes (fixed)
+
+**Symptom:** the second local KVM deploy (19 Nov 2026) stopped in the `microshift` role on both nodes: `systemctl try-restart keepalived` → rc 5, "Unit keepalived.service not found".
+
+**Root cause:** the `CPUAffinity` drop-ins notify a keepalived restart, but on a fresh node the `keepalived` role, which installs it, runs later. `try-restart` skips stopped units but still fails when the unit doesn't exist.
+
+**Fix:** the handler accepts rc 5 (`failed_when: rc not in [0, 5]`).
+
+**Guard:** every deploy on a fresh node (the CI lab tears down after each run, and the local KVM lab) runs this handler before keepalived is installed.
+
+### 31. T25a: leak ended in .NET's `OutOfMemoryException`, not an OOM kill (fixed)
+
+**Symptom:** first T25 run on the local KVM lab (19 Nov 2026, run `local-20261119162059`): T25a "no OOMKilled within 90s", then T25c "not evicted within 150s" with `/var` unchanged. T25b and T25d passed.
+
+**Root cause:** with `DOTNET_GCHeapHardLimitPercent=0x64` the GC still enforced its own heap ceiling. At about 281 MB it threw `OutOfMemoryException`; Kestrel caught it as a failed request and the process kept running with a full heap. A local podman check of the same setting had been OOM-killed. The outcome depends on runtime overhead, and a single local observation had been taken as settled. The disk fill then ran in the same pod: its first 1 MiB allocation failed, so nothing was written (the pod's `/tmp` emptyDir stayed at 0 bytes) and nothing was logged.
+
+**Fix:** `DOTNET_GCHeapHardLimit=0x40000000` (1 GiB, above the 384Mi limit): the kernel's cgroup OOM kill is the only possible end. Checked on Node 01: OOMKilled, exit 137, 7 s after the trigger. T25 now starts each phase from a new pod (`fresh_buggy_pod`).
+
+**Guard:** `test_deployment_hardening` asserts the GC limit is above the container limit; T25a gates on `OOMKilled`.
+
+### 32. T25c missed a real eviction (fixed)
+
+**Symptom:** second T25 run on the local KVM lab (19 Nov 2026): T25c "not evicted within 150s". The kubelet had evicted the pod about 60 s after the fill started: Event `Evicted`, `Usage of EmptyDir volume "tmp" exceeds the limit "256Mi"`.
+
+**Root cause:** T25c looked for a pod with phase `Failed` and reason `Evicted`. On Kubernetes 1.35 (MicroShift 4.22), the evicted .NET process exits 0 on SIGTERM, and the pod ends as phase `Succeeded` with no reason. Only the Event records the eviction.
+
+**Fix:** T25c reads the namespace's `Evicted` Events since the trigger (`eviction_messages`) and reports the kubelet's message. The cleanup deletes every pod that isn't Running.
+
+**Guard:** `test_eviction_messages_from_events`.
+
 ### 7. The cron fallback runs while continuous runs are paused (by design)
 
 `CONTINUOUS_RUNS=false` stops the chained `next` job only. The `*/20 * * * *` schedule still starts runs, and those tear the lab down at the end. A scheduled run did run while continuous runs were paused for the local lab tests of this MVP, and one can start in the middle of a local test. Before testing locally for a long time, also disable the workflow (`gh workflow disable validate.yml`) and enable it again afterwards. See [OPERATIONS.md](OPERATIONS.md).
@@ -235,6 +280,16 @@ Applications showed `Unknown`. Argo CD now uses a read-only deploy key over SSH.
 ### 18. GitHub cron didn't fire every 20 minutes (fixed)
 
 Scheduled runs were skipped or late. Each run now dispatches the next one (`next` job, `GITHUB_TOKEN`); the cron stays as a fallback.
+
+### 33. PLC last-write-wins tied on same-millisecond writes (fixed)
+
+**Symptom:** `test_split_local.py::test_plc_split_brain[islands-4-4]` failed about 1 run in 8 on 20 Nov 2026 (`assert 2002.0 == 2003.0`): after the merge, node02's next-to-last setpoint won over its last one. It predates the layered-defense work; it showed up while running the suite repeatedly before a merge.
+
+**Root cause:** islands entries carry `ts` rounded to milliseconds, and `lww_newer` compared `(ts, origin)`. Two setpoints written by one node within the same millisecond compared equal, so the later one didn't replace the earlier. On the lab, writes come once a second, so it needs a burst to show; the localhost test writes in a tight loop. The store already ordered by `(ts, origin, oseq)`.
+
+**Fix:** `lww_newer` compares `(ts, origin, oseq)`; `oseq` is the origin's own write order.
+
+**Guard:** `test_lww_same_millisecond_same_origin`; `test_split_local` passed 20 runs in a row afterwards.
 
 ## Behaviour by design, reported as findings
 

@@ -1,0 +1,20 @@
+# Ring 3: the namespace as a whole. No PVCs, so the app can never touch the
+# TopoLVM thin pool the store and the PLC use.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: fence
+  namespace: dotnet-buggy-app
+spec:
+  hard:
+    pods: "2"
+    requests.cpu: 500m
+    limits.cpu: "1"
+    requests.memory: 512Mi
+    limits.memory: 768Mi
+    requests.ephemeral-storage: 512Mi
+    limits.ephemeral-storage: 1Gi
+    persistentvolumeclaims: "0"
+    requests.storage: "0"
+    services.nodeports: "1"
+    services.loadbalancers: "0"

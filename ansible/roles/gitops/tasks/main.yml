@@ -1,15 +1,17 @@
 ---
 - name: List enabled repositories
+  when: not (os_image_mode | default(false))
   ansible.builtin.command: subscription-manager repos --list-enabled
   register: gitops_enabled_repos
   changed_when: false
 
 - name: Enable the GitOps repository
   ansible.builtin.command: subscription-manager repos --enable {{ gitops_repo }}
-  when: gitops_repo not in gitops_enabled_repos.stdout
+  when: not (os_image_mode | default(false)) and (gitops_repo not in gitops_enabled_repos.stdout)
   changed_when: true
 
 - name: Install microshift-gitops
+  when: not (os_image_mode | default(false))
   ansible.builtin.dnf:
     name: microshift-gitops
     state: present

@@ -35,7 +35,7 @@ Pass the same `REPLICATION_MODE` to the deploy and to `run_tests.py`: the apps r
 
 ## 2. Dashboard
 
-- **Lab:** `http://<bastion>:8008/`, served by httpd on the runner host from `/var/www/1n1-dashboard`. Updated by every run's publish job. The **Overview** tab covers all runs; **Run details** has the per-run deep dive (`#run=<run_id>` links to one run).
+- **Lab:** KVM lab: `lab/kvm/lab.sh dashboard` on the workstation (local runs; CI runs land in `gh-pages`). Earlier: `http://<bastion>:8008/`, served by httpd on the runner host from `/var/www/1n1-dashboard`. Updated by every run's publish job. The **Overview** tab covers all runs; **Run details** has the per-run deep dive (`#run=<run_id>` links to one run).
 - **Artifact:** each run uploads `dashboard-<run_id>`: `gh run download <id> -R $R -n dashboard-<id> -D /tmp/dash && python3 -m http.server -d /tmp/dash`.
 - **GitHub Pages:** available once the repository is public (or on a plan with private Pages). The data is kept in the `gh-pages` branch either way.
 - **Offline copy** (to attach to Slack or Jira): `git fetch origin gh-pages && python3 tools/offline_dashboard.py`. It writes `dashboard-offline.html`, one file that opens from disk with no network. It has the full overview and the details of the latest 30 runs (about 1.2 MB). `--runs 0` includes the details of every run (about 9 MB for 265 runs); `--run <id>` adds one run. Time ranges count from the build time shown in the header.
@@ -50,26 +50,33 @@ Pass the same `REPLICATION_MODE` to the deploy and to `run_tests.py`: the apps r
 
 Never paste secrets into `.env.example`, chat tools or tickets. The pre-commit hook (`git config core.hooksPath .githooks`) and the CI secret scan block registry auth blobs, tokens and keys.
 
-## 4. Runner (bastion)
+## 4. Runner
 
-- **Service:** `systemctl status actions.runner.arthur-r-oliveira-1n1-microshift-ci.bastion-ushift-lab`. Runs as the user `gha-runner`, whose SSH key is authorized for root on both nodes.
-- **Re-register** (e.g. after the repository was recreated):
-  ```bash
-  TOKEN=$(gh api -X POST repos/$R/actions/runners/registration-token --jq .token)
-  # on the bastion, as root:
-  cd /home/gha-runner/actions-runner && ./svc.sh stop; rm -f .runner .credentials .credentials_rsaparams
-  sudo -u gha-runner ./config.sh --unattended --url https://github.com/$R --token "$TOKEN" \
-       --name bastion-ushift-lab --labels ushift-lab --work _work --replace
-  ./svc.sh start
-  ```
-- **SELinux:** if the service fails with `203/EXEC`, label the start script:
-  `semanage fcontext -a -t bin_t '/home/gha-runner/actions-runner/runsvc\.sh'; restorecon -v /home/gha-runner/actions-runner/runsvc.sh`.
-- **Toolchain:** the workflow builds it under `~gha-runner/.cache/1n1-ci` (`tools/ci-setup.sh`). Delete that directory to force a rebuild.
+**Since 19 Nov 2026: the KVM workstation.** `lab/kvm/lab.sh runner` sets it up. It is idempotent, so re-run it after a reinstall:
+- Downloads the GitHub Actions runner to `~/.local/share/ushift-lab-runner` and registers it as `kvm-ushift-lab` with label `ushift-lab`.
+- Runs it as the **user** service `ushift-lab-runner.service` with linger, so it starts at boot without sudo. `systemctl --user status ushift-lab-runner`; logs with `journalctl --user -u ushift-lab-runner`.
+- Puts the lab `ssh`/`scp` wrappers first on the runner's PATH (`.path`), so Ansible and the tests reach `ushift-node01`/`ushift-node02`.
+- Sets both VMs to autostart with the host.
+
+Repo settings for this lab:
+
+| Kind | Name | Value |
+|---|---|---|
+| Secret | `NODE0_HOST`, `NODE1_HOST` | `ushift-node01`, `ushift-node02` (SSH aliases) |
+| Secret | `VIP_ADDRESS` | the lab VIP (see `~/.config/ushift-lab/env`) |
+| Variable | `VIP_INTERFACE` | `eth1` |
+| Variable | `BUGGY_APP_ENABLED` | `true` |
+
+`NTP_SERVERS` is unset, so chrony uses its default pool.
+
+CI runs only while the workstation is on. A run interrupted by suspend fails or hangs. The next run's deploy and teardown recover the lab; cancel a hung run with `gh run cancel <id> -R $R`.
+
+**Before: the bastion VM.** The runner `bastion-ushift-lab` ran as `gha-runner` on a RHEL bastion. It went offline in Nov 2026, and its registration was removed when the KVM lab took over. To bring a bastion back, register it with the same label and set the secrets back to that lab's hosts (values in `.env`).
 
 ## 5. Host preparation (once per node)
 
 1. Register RHEL to the CDN.
-2. Run `ansible-playbook storage.yml` if VG `rhel` has no free space (drops the `/home` LV; homes move to `/var/home`).
+2. Run `ansible-playbook storage.yml` to give app PVCs their own thin pool. With a blank second disk, set `STORAGE_APPS_DISK=/dev/<disk>`: it becomes VG `apps`. Without one, the playbook drops the `/home` LV (homes move to `/var/home`) and carves the pool from VG `rhel`. Run the next deploy with `teardown_before`.
 3. Make sure an NTP server reachable from the nodes is in `NTP_SERVERS`.
 4. Provide the second NIC for the VIPs. It may come with a DHCP profile; `vip_nic` removes it. The VIP addresses must be reserved.
 
@@ -95,3 +102,42 @@ Never paste secrets into `.env.example`, chat tools or tickets. The pre-commit h
 - the GitHub run page: job summary, collapsible keepalived and client log groups;
 - the `results-<run_id>` and `junit-<run_id>` artifacts;
 - unredacted evidence on the runner in `~gha-runner/1n1-ci-evidence/<run_id>/`.
+
+## 7. Local KVM lab (`lab/kvm/lab.sh`)
+
+The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25) without the CI lab. Two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk) sit on a private NAT network. Each has a management NIC and a VIP NIC on the same subnet, as in the CI lab. Nothing is published to gh-pages.
+
+**Once:**
+1. `sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket virtnodedevd.socket`, then `sudo usermod -aG libvirt $USER`, then log in again.
+2. Download the RHEL 9.8 KVM guest image (qcow2) from the Customer Portal to `~/Downloads/rhel-9.8-x86_64-kvm.qcow2`, or set `RHEL_IMAGE`.
+3. Create an activation key (console.redhat.com → Inventory → Activation Keys). Write `RHSM_ORG=...` and `RHSM_ACTIVATION_KEY=...` to `~/.config/ushift-lab/rhsm.env`, mode 0600.
+4. `PULL_SECRET` comes from the environment or the repo's `.env`. Only that line of `.env` is read.
+
+**Run:**
+
+| Step | Command | Notes |
+|---|---|---|
+| VMs | `lab/kvm/lab.sh up` | cloud-init registers them; a lab-only SSH key and `ssh`/`scp` wrappers live in `~/.config/ushift-lab` |
+| Deploy | `lab/kvm/lab.sh deploy` | `storage.yml` (second disk → VG `apps`) and `site.yml`, `APP_DEPLOY_METHOD=direct` from this checkout, `BUGGY_APP_ENABLED=true`. The nodes pull DotNetBuggyApp from quay.io by digest |
+| Test | `lab/kvm/lab.sh test` (default `--extras`) or `lab/kvm/lab.sh test --only edge` | results in `results/kvm/`, raw evidence in `~/.config/ushift-lab/raw`, site in `site-kvm/` |
+| Dashboard | `lab/kvm/lab.sh dashboard` | `http://127.0.0.1:8088/`, localhost only |
+| Share | `lab/kvm/lab.sh offline` | `dashboard-offline-kvm.html`: one file for Slack or Jira |
+| Ring dump | `lab/kvm/lab.sh rings [1 2 3]` | each ring's live config on both nodes, as raw CLI output |
+| Live view | `lab/kvm/lab.sh watch` | one screen: per-core CPU (platform vs app cores), memory, MicroShift+etcd memory, per-pod CPU/memory/last end, API latency, VIP, PLC roles. Keys `m` `c` `d` trigger the runaway app on Node 01, `r` restarts it, `q` quits |
+| Cockpit + PCP | `lab/kvm/lab.sh cockpit` | `https://<node>:9090`, user `demo`, password in `~/.config/ushift-lab/cockpit.pass`. Local lab only: not in `site.yml`, so CI runs don't carry its overhead. PSI is off on RHEL 9 unless the kernel argument `psi=1` is set |
+| Remove | `lab/kvm/lab.sh down` (`--all` also removes the bastion and the network) | |
+
+**Your own shell:** the aliases exist only in the lab's SSH config. Run `export PATH=~/.config/ushift-lab/bin:$PATH` first, then `ssh ushift-node01` works (root, lab key). `~/.config/ushift-lab/ACCESS.md` lists the node IPs, the VIP, the app URLs and demo commands.
+
+**Known behaviour on the first deploy (19 Nov 2026, one lab):**
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Deploy waits at "Wait for Argo CD", pods in `ImagePullBackOff` | First pull of `argocd-rhel9` took 119 s from registry.redhat.io; the kubelet backs off between tries | Wait until the pods run (`oc -n openshift-gitops get pods`), then `lab/kvm/lab.sh deploy` again |
+| Deploy stops with "unreachable" after the laptop slept | Suspend pauses the VMs and drops Ansible's SSH sessions | `lab/kvm/lab.sh deploy` again; every step is idempotent |
+| `Could not resolve hostname ushift-node01` | Plain `ssh` without the lab wrappers | The `export PATH` above |
+
+The VIP NIC is `eth1` on the RHEL KVM guest image (classic interface names). `lab.sh up` finds it by MAC and writes it to `~/.config/ushift-lab/env`.
+
+The nodes are reached as `ushift-node01` and `ushift-node02`, not by IP. `run_tests.py` redacts each host name and its first label, so an IP as `NODE0_HOST` would redact its first octet everywhere.
+

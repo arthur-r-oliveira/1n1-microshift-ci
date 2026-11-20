@@ -1,0 +1,88 @@
+# DotNetBuggyApp (github.com/arthur-r-oliveira/DotNetBuggyApp): the runaway
+# workload for the edge-collapse test (T25). Endpoints: /triggerMemoryLeak,
+# /triggerCpuSpike, /triggerDiskFill, /healthz, /readyz.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dotnet-buggy-app
+  namespace: dotnet-buggy-app
+  labels:
+    app: dotnet-buggy-app
+spec:
+  replicas: 1
+  # A rolling update would need a second pod's worth of quota.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: dotnet-buggy-app
+  template:
+    metadata:
+      labels:
+        app: dotnet-buggy-app
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: app
+          # Built on the Red Hat Hardened ASP.NET runtime; the tag is pinned
+          # in kustomization.yaml (images:).
+          image: quay.io/rhn_support_arolivei/dotnet-memory-leak-app
+          env:
+            - name: ASPNETCORE_URLS
+              value: "http://+:8881"
+            # The GC caps its heap below the cgroup limit by default; the leak
+            # then ends in an in-process OutOfMemoryException (the pod keeps
+            # running with a full heap) or an abort, depending on runtime
+            # overhead. A 1 GiB GC limit, above the 384Mi container limit,
+            # leaves the kernel's cgroup OOM kill (OOMKilled, exit 137) as the
+            # only outcome, which is the fence T25a checks. FAILURES.md #31.
+            - name: DOTNET_GCHeapHardLimit
+              value: "0x40000000"
+            - name: DOTNET_gcServer
+              value: "0"
+            # Minidumps of a 384Mi process would fill the ephemeral budget.
+            - name: DOTNET_DbgEnableMiniDump
+              value: "0"
+            - name: DOTNET_EnableDiagnostics
+              value: "0"
+          ports:
+            - name: http
+              containerPort: 8881
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+              ephemeral-storage: 128Mi
+            limits:
+              cpu: 500m
+              memory: 384Mi
+              ephemeral-storage: 512Mi
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        # /triggerDiskFill writes here; past sizeLimit the kubelet evicts the
+        # pod (ephemeral storage), long before the node runs short.
+        - name: tmp
+          emptyDir:
+            sizeLimit: 256Mi

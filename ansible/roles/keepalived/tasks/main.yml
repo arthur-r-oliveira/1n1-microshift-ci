@@ -4,12 +4,14 @@
     gather_subset: [network]
 
 - name: Install keepalived from the RHEL AppStream repository
+  when: not (os_image_mode | default(false))
   ansible.builtin.dnf:
     name: keepalived
     state: present
     enablerepo: rhel-9-for-x86_64-appstream-rpms
 
 - name: Install tcpdump (gratuitous ARP evidence for the tests)
+  when: not (os_image_mode | default(false))
   ansible.builtin.dnf:
     name: tcpdump
     state: present

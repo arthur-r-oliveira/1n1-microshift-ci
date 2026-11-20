@@ -4,6 +4,7 @@
     tools/offline_dashboard.py                       # latest 30 runs in detail -> dashboard-offline.html
     tools/offline_dashboard.py --runs 0 -o all.html  # every run in detail (large: ~8 MB)
     tools/offline_dashboard.py --run 40463993208     # make sure this run is included
+    tools/offline_dashboard.py --site site-kvm       # a local site (KVM lab, lab/kvm/run.sh)
 
 The file opens from disk (file://) with no network, so it can be attached to
 Slack messages and Jira tickets. It reads the site from a gh-pages ref
@@ -53,7 +54,7 @@ function offlineNote(text) {
 }
 document.querySelector("header.top > div").append(Object.assign(document.createElement("p"), {
   className: "muted",
-  textContent: `Offline copy, built ${OFFLINE_META.built} from gh-pages ${OFFLINE_META.ref}. ` +
+  textContent: `Offline copy, built ${OFFLINE_META.built} from ${OFFLINE_META.ref}. ` +
     `Overview: all ${OFFLINE_META.total} runs. Run details: ${OFFLINE_META.detailed} runs.`,
 }));
 document.querySelector("header.top > div").append(Object.assign(document.createElement("p"), {
@@ -92,7 +93,7 @@ def build(read, ref_label, keep_runs=30, extra_runs=(), now=None):
     files = {"data/index.json": index_raw}
     try:
         files["data/findings.json"] = read("data/findings.json")
-    except subprocess.CalledProcessError:
+    except (subprocess.CalledProcessError, FileNotFoundError):
         pass
     for rid in chosen:
         files[f"data/runs/{rid}.json"] = read(f"data/runs/{rid}.json")
@@ -124,12 +125,18 @@ def build(read, ref_label, keep_runs=30, extra_runs=(), now=None):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--ref", default="origin/gh-pages", help="gh-pages ref to read (default: %(default)s)")
+    p.add_argument("--site", help="read a local site directory instead (publish.py output, e.g. the KVM lab's)")
     p.add_argument("--runs", type=int, default=30, help="latest runs to include in detail; 0 = all (default: %(default)s)")
     p.add_argument("--run", action="append", default=[], help="also include this run id (repeatable)")
     p.add_argument("-o", "--output", default="dashboard-offline.html", help="output file (default: %(default)s)")
     a = p.parse_args(argv)
-    sha = subprocess.run(["git", "rev-parse", "--short", a.ref], check=True, capture_output=True, text=True).stdout.strip()
-    html, meta = build(lambda path: git_show(a.ref, path), sha, a.runs, a.run)
+    if a.site:
+        site = Path(a.site)
+        html, meta = build(lambda path: (site / path).read_bytes(), f"local {site.name}", a.runs, a.run)
+    else:
+        sha = subprocess.run(["git", "rev-parse", "--short", a.ref], check=True, capture_output=True,
+                             text=True).stdout.strip()
+        html, meta = build(lambda path: git_show(a.ref, path), f"gh-pages {sha}", a.runs, a.run)
     Path(a.output).write_text(html, encoding="utf-8", newline="\n")
     size = Path(a.output).stat().st_size / 1e6
     print(f"{a.output}: {size:.1f} MB, {meta['total']} runs in the overview, {meta['detailed']} in detail")

@@ -1,16 +1,8 @@
 # 1+1 MicroShift failover CI
 
 [![Validate](https://github.com/arthur-r-oliveira/1n1-microshift-ci/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/arthur-r-oliveira/1n1-microshift-ci/actions/workflows/validate.yml)
-[![Lab pass rate](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/pass-rate.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
-[![Last lab run](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/last-run.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
-[![Planned failover](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/failover.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
 [![KCS 7127121](https://img.shields.io/badge/guidance-KCS%207127121-cc0000)](https://access.redhat.com/solutions/7127121)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-
-<!-- The pass-rate, last-run and failover badges read data/badges/*.json from the dashboard on GitHub
-     Pages (written by tools/publish.py on every run). They render once the repository is public and
-     Pages is enabled; until then they show as invalid. Pass rate: last 7 days, current test
-     definitions, runs that stopped before the tests counted as not passed. -->
 
 ## Why
 
@@ -45,7 +37,7 @@ The guidance under test is [KCS 7127121](https://access.redhat.com/solutions/712
 flowchart TB
   gh["GitHub<br/>repo · Actions · Pages dashboard"]
 
-  subgraph bastion["Bastion VM · lab network"]
+  subgraph bastion["Runner host · lab network"]
     direction LR
     runner["Actions runner<br/>Ansible · run_tests.py"]
     clients["Clients via the VIP<br/>probe.py · store_client.py · opcua_client.py"]
@@ -106,7 +98,7 @@ flowchart LR
   trig["every 20 min · nightly 03:10 UTC (+extras)<br/>push to main · manual dispatch"] --> lint
   lint["lint<br/>secret scan · yamllint · ansible-lint<br/>unit tests (pytest)"] --> deploy
   deploy["deploy<br/>fresh install: VIP NIC, MicroShift + LVMS,<br/>keepalived, GitOps, workloads<br/>replication mode: odd run single-writer, even islands"] --> test
-  test["test<br/>T01–T24 against the live pair<br/>+ resource sampling on both nodes"] --> publish
+  test["test<br/>T01–T25 against the live pair<br/>+ resource sampling on both nodes"] --> publish
   publish["publish<br/>redacted results → Pages dashboard"] --> teardown
   teardown["teardown (always)<br/>remove MicroShift, LVMS LVs, keepalived"] --> next
   next["next<br/>queue the next run"]
@@ -176,7 +168,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | Path | What |
 |---|---|
 | `ansible/site.yml` | Roles: `vip_nic`, `microshift`, `keepalived`, `gitops`, `app` |
-| `ansible/storage.yml` | Helper: frees the root VG for LVMS by dropping the `/home` LV (homes move to `/var/home`, `/home` becomes a symlink) |
+| `ansible/storage.yml` | One-time host preparation for LVMS: a thin pool for app PVCs, as VG `apps` on a second disk (`STORAGE_APPS_DISK`) or carved from VG `rhel` after moving `/home` to `/var/home` |
 | `ansible/teardown.yml` | Removes the MicroShift stack (data, LVMS LVs, packages, keepalived, configs); runs at the end of every CI run |
 | `apps/failover-probe/` | nginx (`hi/nginx:1.30`) + Python TCP responder (`hi/python:3.15`) that answer `node=<name>`, exposed as Route :80, NodePort 30080 (HTTP) and 30400 (TCP). Synced by Argo CD on each node. |
 | `apps/opcua-plc/` | Simulated OPC-UA PLC (`src/plc.py`) on Red Hat Hardened Images, LVMS PVC, NodePorts 30484 (OPC-UA) and 30485 (role hook). Synced by Argo CD. |
@@ -220,31 +212,34 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T22 | OPC-UA: PLC state survives a pod restart | delete the standby PLC pod; its first log line shows what it loaded from the PVC |
 | T23 | OPC-UA: PLC failure on the active node | kill the PLC pod on Node 01; keepalived doesn't notice, the VIP stays; outage reported (informational) |
 | T24 | Split brain | all traffic between the nodes dropped for 30 s; clients for segment A (Node 01), segment B (Node 02) and the VIP. Islands: nothing lost, journals identical, conflicts logged. Single-writer: converged, discarded writes reported |
+| T25a–d | Edge collapse (extra, nightly) | DotNetBuggyApp leaks memory, spikes CPU and fills its disk on Node 01: it must be OOMKilled, throttled and evicted inside its namespace fence while the API server, the PLC and the VIP stay unaffected ([HLD §4.7](user-docs/HLD.md)) |
 
 ## Schedule
 
 - **Continuously:** each run queues the next one when it finishes (job `next`), giving about 3 runs per hour back to back. Runs alternate between the single-writer and islands replication modes. This stops when a run is cancelled or lint fails, or when the repo variable `CONTINUOUS_RUNS` is `false`.
 - Every 20 minutes (`*/20 * * * *`) as a safety net. GitHub doesn't reliably fire frequent cron schedules.
-- Nightly at 03:10 UTC: the same plus the disruptive extras (T12, T17).
+- Nightly at 03:10 UTC: the same plus the disruptive extras (T12, T17, T25).
 - Also on pushes to `main` and on manual dispatch. Runs never overlap (concurrency group `ushift-lab`); while one runs, at most one more waits.
 - The dashboard keeps the last 500 runs (about a week). `gh-pages` is a single commit that each publish replaces. Artifacts are kept for 30 days.
 
 ## Lab topology and host prerequisites
+
+Since 19 Nov 2026 the CI lab is the KVM lab on the maintainer's workstation: `lab/kvm/lab.sh` builds it and `lab/kvm/lab.sh runner` makes it the CI runner ([OPERATIONS.md §4, §7](user-docs/OPERATIONS.md)). There the VIP NIC is `eth1` and VG `apps` sits on a second disk. The names below are from the earlier lab.
 
 - Two RHEL 9.8 nodes registered to the Red Hat CDN, with root SSH access from the runner.
 - **Management NIC** (`ens192`) carries SSH, VRRP adverts and MicroShift's `br-ex`.
 - **VIP NIC** (`ens224`) has no address of its own: `vip_nic` removes its DHCP connection before MicroShift installs, otherwise MicroShift could build `br-ex` on the wrong NIC. Keepalived adds VIP1 (and later VIP2, primary on Node 02) there as a /32, with source policy routing and `arp_ignore`/`arp_announce`.
 - **Time sync:** the `timesync` role points chrony at `NTP_SERVERS` (env/secret). The lab blocks the public NTP pool, and unsynchronized node clocks had drifted 2 s apart, which skews cross-node timings.
 - **IPv6** stays disabled via sysctl. The `ipv6.disable=1` kernel argument is removed (with a reboot if needed), because OVN-Kubernetes crashes without `/proc/sys/net/ipv6`.
-- **Storage**: LVMS needs free space in VG `rhel`. Run `ansible/storage.yml` once on hosts whose VG is full, or set `MICROSHIFT_STORAGE_DRIVER=none`.
+- **Storage**: app PVCs get their own LVM thin pool (Ring 2). Run `ansible/storage.yml` once: with a blank second disk (`STORAGE_APPS_DISK`, the KVM lab's choice) it becomes VG `apps`; otherwise the pool is carved from VG `rhel`. `site.yml` detects the layout; `MICROSHIFT_STORAGE_DRIVER=none` disables LVMS.
 - **Argo CD**: microshift-gitops ships no `default` AppProject, so the workloads use a project scoped to this repo and their two namespaces.
 - **Ports**: Route :80, NodePorts 30080 (HTTP), 30400 (TCP), 30500 (replicated store), 30484 (OPC-UA PLC) and 30485 (PLC role hook).
 
 ## Setup (once)
 
-1. **Self-hosted runner** on a RHEL host in the lab network (here: a bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci-setup.sh`: ansible-core 2.20, ansible-lint, yamllint, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
+1. **Self-hosted runner** on a host that reaches the nodes (KVM lab: `lab/kvm/lab.sh runner` on the workstation; earlier: a RHEL bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci-setup.sh`: ansible-core 2.20, ansible-lint, yamllint, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
 2. **Repo secrets** (masked in logs): `NODE0_HOST`, `NODE1_HOST`, `VIP_ADDRESS` (VIP1), optional `VIP2_ADDRESS`, `PULL_SECRET` (from console.redhat.com/openshift/install/pull-secret) and `ARGOCD_REPO_SSH_KEY`: the private key of a **read-only deploy key** on this repo, which Argo CD on each node uses to clone over SSH (works for private and public repos).
-3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`), `APP_DEPLOY_METHOD=direct` to skip Argo CD.
+3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`; KVM lab `eth1`), `APP_DEPLOY_METHOD=direct` to skip Argo CD, `BUGGY_APP_ENABLED=true` to deploy the runaway app T25 needs, `WORKLOAD_PARTITIONING` (default `true`).
 4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch). While the repo is private on a plan without private Pages, the publish job still updates the `gh-pages` branch, uploads the site as a `dashboard-<run_id>` artifact, and copies it to `/var/www/1n1-dashboard` on the runner host if that directory exists (here served by httpd on port 8008, lab network only; override with the `LAB_DASHBOARD_DIR` repo variable).
 5. **Runner safety**: this is a public repo with a self-hosted runner. Pull requests run only the `lint` job, on a GitHub-hosted runner; the lab jobs run only for `main`. Also set Settings → Actions → "Require approval for all outside collaborators", and restrict the runner's group to this repository. See [SECURITY.md](SECURITY.md).
 
@@ -254,7 +249,7 @@ Each run produces, all from the redacted results:
 - `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs, replication mode, split-brain metrics, application metrics, resource usage per layer).
 - `results/junit.xml`: JUnit XML with one suite per test group and one testcase per test ID. Measured values are in `<properties>`, details and evidence in `<system-out>`. It's also uploaded on its own as the `junit-<run_id>` artifact.
 - A job summary table on the GitHub Actions run page.
-- Badge data for this README (`data/badges/*.json` on the dashboard): lab pass rate, last run, planned-failover median.
+- Badge data (`data/badges/*.json` on the dashboard): lab pass rate, last run, planned-failover median, in shields.io endpoint format. Not linked from this README while GitHub Pages is unavailable (private repository).
 - Runs that stop before the tests (lint or deploy failed) are still published, as verdict `error` with the stage that failed, so the pass rate counts them.
 - The overview shows two pass rates: **all runs** (runs that stopped before the tests count as not passed; this is the headline and the README badge) and **tests ran** (only runs that reached the tests, so it answers whether the guidance held when it was tested). A stop before the tests is not necessarily a lab problem: the deploy can fail on MicroShift itself (FAILURES.md #26).
 - Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.
@@ -277,6 +272,10 @@ python3 -m pytest -q tests                                # unit tests, no lab n
 python3 tools/run_tests.py --results-dir results          # add --extras for T12; REPLICATION_MODE=islands for that mode
 python3 tools/publish.py results/results.json site && python3 -m http.server -d site
 ```
+
+### Local KVM lab
+
+`lab/kvm/lab.sh` builds the same two-node lab as RHEL 9.8 VMs on a KVM workstation, then deploys, tests and serves the dashboard on `127.0.0.1`. See [OPERATIONS.md §7](user-docs/OPERATIONS.md). For image-mode (bootc) nodes, see [IMAGE-MODE.md](user-docs/IMAGE-MODE.md).
 
 ## Contributing and license
 

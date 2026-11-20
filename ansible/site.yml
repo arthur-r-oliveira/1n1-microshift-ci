@@ -9,6 +9,28 @@
           - microshift_pull_secret | length > 0
           - keepalived_active_vips | length > 0
         fail_msg: PULL_SECRET and VIP_ADDRESS must be set in the environment.
+
+    # Image mode (bootc, user-docs/IMAGE-MODE.md): the packages come with the
+    # image, so repo and dnf tasks are skipped and only their presence is checked.
+    - name: Check whether this is an image-mode (bootc) host
+      ansible.builtin.stat:
+        path: /run/ostree-booted
+      register: site_ostree
+
+    - name: Record the OS mode
+      ansible.builtin.set_fact:
+        os_image_mode: "{{ site_ostree.stat.exists }}"
+
+    - name: Read installed packages (image mode)
+      when: os_image_mode
+      ansible.builtin.package_facts:
+
+    - name: Require the packages the image must ship (image mode)
+      when: os_image_mode
+      ansible.builtin.assert:
+        that: item in ansible_facts.packages
+        fail_msg: "{{ item }} is not in the bootc image; rebuild it from bootc/Containerfile."
+      loop: [microshift, microshift-gitops, openshift-clients, keepalived, tcpdump]
   roles:
     - timesync
     - vip_nic

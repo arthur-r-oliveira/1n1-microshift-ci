@@ -1,9 +1,11 @@
 ---
 # Remove the MicroShift stack so the next run installs it from scratch.
 # Removed: MicroShift data and packages, LVMS volumes, microshift-gitops,
-# keepalived (and with it the VIP), and the configs this repo writes.
+# keepalived (and with it the VIP), and the configs this repo writes (including
+# the workload partitioning drop-ins). Image-mode hosts keep their packages.
 # Kept (one-time host preparation): enabled repos, the VIP NIC connection,
-# IPv6 sysctls/kernel arguments, the /home -> /var/home move, and by default
+# IPv6 sysctls/kernel arguments, the /home -> /var/home move, the LVMS thin
+# pools (storage.yml), and by default
 # the container image cache (TEARDOWN_KEEP_IMAGES=false makes
 # microshift-cleanup-data wipe it too).
 - name: Remove the MicroShift stack
@@ -11,7 +13,7 @@
   become: true
   vars:
     teardown_keep_images: "{{ lookup('ansible.builtin.env', 'TEARDOWN_KEEP_IMAGES') | default('true', true) | bool }}"
-    teardown_vg: rhel
+    teardown_vgs: ["{{ microshift_lvms_vg }}", "{{ microshift_lvms_apps_vg }}"]
   tasks:
     - name: Stop keepalived (releases the VIP)
       ansible.builtin.systemd_service:
@@ -44,22 +46,33 @@
       changed_when: teardown_umount.stdout | length > 0
 
     - name: List LVMS (TopoLVM) logical volumes
-      # TopoLVM names its LVs by UUID; the OS LVs (root, swap) are left alone.
+      # TopoLVM names its LVs by UUID, thick or thin; the OS LVs (root, swap)
+      # and the thin pools themselves (storage.yml) are left alone.
       ansible.builtin.shell: >-
         set -o pipefail;
-        lvs --noheadings -o lv_name {{ teardown_vg }} | awk '$1 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1}'
+        lvs --noheadings -o vg_name,lv_name 2>/dev/null
+        | awk -v vgs=" {{ teardown_vgs | join(' ') }} "
+        'index(vgs, " " $1 " ") && $2 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1 "/" $2}'
       register: teardown_lvms_lvs
       changed_when: false
 
     - name: Remove LVMS logical volumes
       community.general.lvol:
-        vg: "{{ teardown_vg }}"
-        lv: "{{ item }}"
+        vg: "{{ item.split('/')[0] }}"
+        lv: "{{ item.split('/')[1] }}"
         state: absent
         force: true
       loop: "{{ teardown_lvms_lvs.stdout_lines }}"
 
+    - name: Check whether this is an image-mode (bootc) host
+      ansible.builtin.stat:
+        path: /run/ostree-booted
+      register: teardown_ostree
+
+    # Image-mode hosts ship these packages in the image; only package-mode
+    # hosts remove them.
     - name: Remove MicroShift, GitOps, the OpenShift client and keepalived
+      when: not teardown_ostree.stat.exists
       ansible.builtin.dnf:
         name: [microshift, "microshift-*", openshift-clients, keepalived]
         state: absent
@@ -81,3 +94,14 @@
         - /run/keepalived-app-role
         - /var/lib/kubelet
         - /root/.kube/config
+        - /etc/kubernetes/openshift-workload-pinning
+        - /etc/crio/crio.conf.d/20-microshift-workload-partition.conf
+        - /etc/systemd/system/microshift.service.d/10-cpuaffinity.conf
+        - /etc/systemd/system/crio.service.d/10-cpuaffinity.conf
+        - /etc/systemd/system/ovs-vswitchd.service.d/10-cpuaffinity.conf
+        - /etc/systemd/system/ovsdb-server.service.d/10-cpuaffinity.conf
+        - /etc/systemd/system/keepalived.service.d/10-cpuaffinity.conf
+
+    - name: Reload systemd after removing the drop-ins
+      ansible.builtin.systemd_service:
+        daemon_reload: true

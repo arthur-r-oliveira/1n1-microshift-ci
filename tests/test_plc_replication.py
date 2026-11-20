@@ -171,3 +171,13 @@ def test_mode_switch_ignores_the_other_modes_journal(plc):
     isl = plc("node01", "islands")
     isl.load()
     assert isl.vv() == {"node01": 1}
+
+
+def test_lww_same_millisecond_same_origin(plc):
+    """Two setpoints from one node in the same millisecond: the later one
+    (higher oseq) wins. Before FAILURES.md #33 they tied and the earlier
+    value stuck, which made test_split_local flaky."""
+    m = plc("islands", "node02")
+    first = {"ts": 1.000, "origin": "node02", "oseq": 3}
+    second = {"ts": 1.000, "origin": "node02", "oseq": 4}
+    assert m.lww_newer(second, first) and not m.lww_newer(first, second)
