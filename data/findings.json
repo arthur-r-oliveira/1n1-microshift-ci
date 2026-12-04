@@ -1,0 +1,95 @@
+{
+ "_comment": "Doc review findings for the KCS author. Static review of docs/; measured results live in the test runs.",
+ "findings": [
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "Uses 'ACTIVE' / 'ACTIVE STATE'. Keepalived's VRRP states are MASTER, BACKUP and FAULT, and its logs say 'Entering MASTER STATE'. Use MASTER so readers can match the doc to keepalived.conf and the journal.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "'real_server configurations for both nodes … on port 80 for TCP health checks': real_server only exists inside an LVS virtual_server block, which turns on IPVS load balancing of VIP:80. VRRP failover doesn't need it. Recommend removing the mention, or documenting the full virtual_server setup and what it changes in the data path. Its effect on failover time isn't established: an earlier comparison here rested on five runs with a different client path and is withdrawn. A controlled comparison (keepalived_virtual_server true vs false, interleaved, 20+ runs each) is pending.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "major",
+   "text": "The 'health check' link points to greenboot workload health checks, which run at boot to decide whether to roll back an update. That isn't a keepalived vrrp_script. The article should include a sample check script (e.g. 'systemctl is-active microshift' plus a router probe).",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "SELinux isn't mentioned. Under enforcing mode, RHEL's policy gives check scripts that need wider access (systemctl, curl) the type keepalived_unconfined_script_exec_t, which /usr/libexec/keepalived/ carries. The CI installs its scripts there; a script left elsewhere hasn't been tested, so the exact failure is unverified. Recommend documenting the location or label, plus 'enable_script_security' and 'script_user'.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "VRRP multicast vs unicast isn't covered. Where the network filters VRRP multicast (IP protocol 112), neither node hears the other and both become MASTER (split brain). Document unicast_src_ip/unicast_peer and the firewalld rule for VRRP when firewalld is active. The CI uses unicast and hasn't tested multicast.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "'exiting with status 1' — any non-zero exit fails a vrrp_script. Also, 'systemctl stop microshift' leaves the workload pods running under CRI-O, so the check must test the MicroShift service itself and not only app reachability, or failover won't trigger.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "info",
+   "text": "GitOps: microshift-gitops comes from the gitops-1.x-for-rhel-9 repo and needs a MicroShift restart to deploy Argo CD. Each node runs its own Argo CD and syncs on its own schedule, so the nodes are eventually consistent, not lock-step.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "info",
+   "text": "Claims ~3 s failover for a web service or NodePort without saying which failure it describes. Measured here (19 runs, 26 Oct 2026, MicroShift 4.22.19, keepalived 2.2.8): when Node 01 disappears without warning (T20: no priority-0 advert reaches Node 02), Node 02 becomes MASTER 2.65–3.58 s after the loss (median 3.05 s). That is VRRP's master-down interval, 3 × advert_int + (256 − 99)/256 = 3.61 s counted from the last advert received (RFC 3768 §6.1). For a planned MicroShift stop, Node 01 sends a priority-0 advert and Node 02 answers after 1.02–2.94 s (median 2.07 s), of which 0–2 s is the 2 s check interval. So ~3 s is right for an unplanned loss and conservative for planned maintenance; the article should name both cases. T05/T06 gate the planned case at 4 s (FAILOVER_THRESHOLD_S); T20 measures the unplanned one.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "The Environment section names no tested versions. CI covers MicroShift 4.22 on RHEL 9.8 with keepalived from the rhel-9 AppStream repo (see the run header).",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "text": "Host prerequisite not covered: MicroShift's OVN-Kubernetes needs the kernel's IPv6 stack present even when IPv6 is unused. Hosts hardened with the 'ipv6.disable=1' kernel argument crash-loop ovnkube-master. Disable IPv6 with sysctl (net.ipv6.conf.all.disable_ipv6=1) instead.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "info",
+   "text": "Client side, through the VIP (19 runs): after an unplanned loss of Node 01 the web service (Route) is unreachable for 2.8–3.7 s (median 3.2 s), which matches the article's 'approximately 3 seconds'. During a planned stop clients see only 0.7–0.9 s without an answer, because 'systemctl stop microshift' leaves Node 01's pods serving until the VIP moves. The article could say that planned maintenance is nearly invisible to clients while a node failure costs about 3 s.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "info",
+   "text": "Unconfirmed, seen once and not reproduced: while systemd was restarting keepalived (2.2.8-6.el9) with notify/track scripts in flight, keepalived's VRRP process appeared to send SIGTERM to PID 1; systemd re-executed and dropped D-Bus connections, so the restart failed. The CI now applies config changes with 'systemctl reload keepalived' (SIGHUP, no shutdown) and keeps scripts far inside their vrrp_script timeout. Worth a bug report if it recurs with a captured journal.",
+   "doc_url": "https://access.redhat.com/solutions/7127121"
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "major",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "Split brain isn't covered. When the nodes can't reach each other (VRRP adverts lost both ways), both become MASTER and both applications keep serving. Measured in T24: on a flat network both nodes claim the VIP; in a plant each segment keeps talking to its own node. The article should state that the application must decide what happens on heal: discard one side's writes (single writer, e.g. the node that holds the VIP afterwards wins) or merge both (per-origin sequence numbers, version vectors, a policy for conflicting values). The CI tests both, alternating per run. Note that this lab carries VRRP on the management NIC and the VIP on a second NIC, which makes such a split more likely than in a single-NIC setup."
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "minor",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "An application failure on the active node doesn't trigger a failover: the check script tests MicroShift and the router, not the workload. Measured in T23: when the PLC pod on Node 01 is killed, the VIP stays and clients wait until the pod restarts on the same node. Worth a sentence and an example of a check that also probes the application's port (with the trade-off: a failing app on both nodes then drops both to FAULT)."
+  },
+  {
+   "doc": "KCS 7127121",
+   "severity": "info",
+   "doc_url": "https://access.redhat.com/solutions/7127121",
+   "text": "Unconfirmed: seen in local lab runs, not in 120 CI runs (T18 RTO at most 3.58 s). After a planned failover, a server with long-lived client sessions (OPC-UA) kept serving on the old node for about 3.7 s, until its 3 s role lease expired, because it missed keepalived's FAULT notification; Node 02 was already active. Client-visible outage stayed about 1.9 s; RTO rose to about 6 s. Root cause open (FAILURES.md #1). If confirmed, the article should say that applications must not rely on the notify hook alone to stop serving."
+  }
+ ]
+}
