@@ -197,11 +197,11 @@ The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/Do
 
 | Run | Code | T25a | T25b | T25c | T25d | Notes |
 |---|---|---|---|---|---|---|
-| `local-20261119162059` | `5e0c338` | fail | pass | fail | pass | Leak hit .NET's own heap limit; the full heap broke the disk fill (FAILURES.md #31) |
-| `local-20261119162849` | `5e0c338` + #31 fix, uncommitted | pass | pass | fail | pass | Real eviction missed: the pod ended `Succeeded` (#32) |
-| `local-20261119163402` | `5e0c338` + #31/#32 fixes, uncommitted | pass | pass | pass | pass | OOMKilled 5.7 s; 575 throttled periods; evicted 48.9 s |
-| `local-20261119183445` | `9a97291`, after a host reboot | pass | pass | pass | pass | OOMKilled 7.0 s; 596 throttled periods; evicted 33.8 s |
-| `local-20261119235348` | `1ec10a1`, full suite (T01–T25 with extras) | pass | pass | pass | pass | OOMKilled 5.8 s; 476 throttled periods; evicted 45.1 s. Whole suite: 21 pass, 0 fail (T11, T24 warn; T09 skipped: direct deploy) |
+| `local-20261119162059` | `83c9da9` | fail | pass | fail | pass | Leak hit .NET's own heap limit; the full heap broke the disk fill (FAILURES.md #31) |
+| `local-20261119162849` | `83c9da9` + #31 fix, uncommitted | pass | pass | fail | pass | Real eviction missed: the pod ended `Succeeded` (#32) |
+| `local-20261119163402` | `83c9da9` + #31/#32 fixes, uncommitted | pass | pass | pass | pass | OOMKilled 5.7 s; 575 throttled periods; evicted 48.9 s |
+| `local-20261119183445` | `9c7d9e1`, after a host reboot | pass | pass | pass | pass | OOMKilled 7.0 s; 596 throttled periods; evicted 33.8 s |
+| `local-20261119235348` | `99219d6`, full suite (T01–T25 with extras) | pass | pass | pass | pass | OOMKilled 5.8 s; 476 throttled periods; evicted 45.1 s. Whole suite: 21 pass, 0 fail (T11, T24 warn; T09 skipped: direct deploy) |
 
 The control-plane view held in all five runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab.sh test` now marks such runs `+dirty` in their ref.
 

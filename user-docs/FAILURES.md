@@ -195,7 +195,7 @@ Local test scripts killed leftovers with `pkill -f "src/plc.py"`. The calling sh
 
 ### 26. Deploy stopped: `router-default exceeded its progress deadline` (open)
 
-- **Symptom:** runs #216, #221 and #226 (26 Oct, `167c39f`) stopped in the deploy job on both nodes: `oc rollout status deployment/router-default` reported `exceeded its progress deadline` after 30 retries. That's 3 of about 28 runs that day. Teardown worked, and the next runs passed. All three started before any pull-secret change.
+- **Symptom:** runs #216, #221 and #226 (26 Oct, `527f43c`) stopped in the deploy job on both nodes: `oc rollout status deployment/router-default` reported `exceeded its progress deadline` after 30 retries. That's 3 of about 28 runs that day. Teardown worked, and the next runs passed. All three started before any pull-secret change.
 - **Evidence:** none beyond the message. The task didn't capture pod status or events, and the runs weren't published (item 27).
 - **Change:** when the router or DNS wait fails, the `microshift` role now dumps:
   - all pods;
