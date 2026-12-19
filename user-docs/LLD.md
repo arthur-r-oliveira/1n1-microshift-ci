@@ -288,8 +288,8 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 
 | Job | Condition | What it does |
 |---|---|---|
-| `gate` | always; GitHub-hosted runner | Scheduled runs: passes only the cron entry that is 16:30 Europe/Lisbon that day (`30 15 * * 1` in summer time, `30 16 * * 1` in winter time); other events pass |
-| `lint` | gate passed; GitHub-hosted runner | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
+| `gate` | always; GitHub-hosted runner, RHEL 9 UBI container | Scheduled runs: passes only the cron entry that is 16:30 Europe/Lisbon that day (`30 15 * * 1` in summer time, `30 16 * * 1` in winter time); other events pass |
+| `lint` | gate passed; GitHub-hosted runner, steps in a RHEL 9 UBI container (`ubi9/python-312`) | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
 | `deploy` | after lint; not a PR; `main` only | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
 | `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` on scheduled runs or on request); uploads results and JUnit |
 | `publish` | `main`, not a PR, not cancelled, gate passed; also when lint, deploy or test failed | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory. Writes `run_logs_since` to the index so the dashboard hides Actions links of runs whose logs were deleted. A run without results gets a stub (`publish.py --stub <stage>`: verdict `error`, the stage that failed), which `publish.py` only counts in `index.early_stops.by_stage` (no per-run entry); it also folds early stops published before Dec 2026 into those counts. Full-history checkout, so `publish.py` can tell each run's test-definition version (`tools/test_versions.json`) from git ancestry |

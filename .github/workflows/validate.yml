@@ -81,6 +81,7 @@ jobs:
     # (see on.schedule). Match the cron string, not the clock: GitHub often
     # starts scheduled runs late. Every other event passes.
     runs-on: ubuntu-24.04
+    container: registry.access.redhat.com/ubi9/python-312  # RHEL 9 userland (tzdata included)
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
@@ -99,15 +100,20 @@ jobs:
 
   lint:
     # GitHub-hosted: needs no lab, so pull requests (forks included) never
-    # touch the self-hosted runner.
+    # touch the self-hosted runner. GitHub only hosts Ubuntu VMs, so the steps
+    # run in a RHEL 9 container (UBI, Python 3.12, git). Not a Red Hat Hardened
+    # Image: those have no shell to run steps in.
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-24.04
+    container:
+      image: registry.access.redhat.com/ubi9/python-312
+      options: --user 0  # write access to the mounted workspace
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Trust the workspace for git
+        # It is owned by the host's runner user; ansible-lint runs git in it.
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: Secret scan
         run: python3 tools/secret_scan.py
       - name: Toolchain
