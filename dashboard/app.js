@@ -149,7 +149,14 @@ function renderRunMeta() {
   m.append(document.createTextNode(`${RUN.started.replace("T", " ").replace("+00:00", "")} UTC · ${RUN.event} · commit ${shortSha(RUN.sha)} · `));
   m.append(el("span", { class: "mode-tag", title: "replication mode" }, RUN.replication_mode || "single-writer"));
   m.append(document.createTextNode(" · "));
-  if (RUN.run_url) m.append(el("a", { href: RUN.run_url }, "workflow run & artifacts"));
+  if (logsAvailable(RUN)) m.append(el("a", { href: RUN.run_url }, "workflow run & artifacts"));
+  else if (RUN.run_url) m.append(el("span", { class: "muted" }, "workflow logs no longer available"));
+}
+
+// Runs before index.run_logs_since lost their Actions history (history rewrite).
+function logsAvailable(r) {
+  const since = INDEX.run_logs_since;
+  return Boolean(r.run_url) && (!since || Date.parse(r.started) >= Date.parse(since));
 }
 
 function renderTiles() {
@@ -786,7 +793,7 @@ function renderHistory() {
     const a = el("a", { href: `#run=${r.run_id}` }, `#${r.run_number || r.run_id}`);
     a.addEventListener("click", (e) => { e.preventDefault(); openRun(r.run_id); });
     c.append(a);
-    if (r.run_url) {
+    if (logsAvailable(r)) {
       c.append(document.createTextNode(" "));
       c.append(el("a", { href: r.run_url, class: "muted" }, "logs"));
     }
@@ -810,7 +817,7 @@ function renderHistory() {
 
 // ------------------------------------------------------------- overview
 
-let RANGE_H = 168;  // hours; 0 = all runs
+let RANGE_H = 2160;  // hours (90 days, ~13 weekly runs); 0 = all runs
 let MODE = "";  // replication mode filter; "" = both
 let VER = null;  // test-definition version filter; null = all versions
 
@@ -888,10 +895,7 @@ function renderOvTiles() {
   box.replaceChildren();
   const runs = inRange();
   const pass = runs.filter((r) => r.verdict === "pass").length;
-  const errored = runs.filter((r) => r.verdict === "error").length;
   const lastInRange = runs[runs.length - 1];
-  const ran = runs.filter((r) => r.verdict !== "error");
-  const lastRan = ran[ran.length - 1];
   const day = INDEX.runs.filter((r) => Date.parse(r.started) >= Date.now() - 86400e3).length;
   const web = runs.map((r) => r.downtime_s?.["route-http"]);
   const lostRuns = runs.filter((r) => typeof r.store_lost === "number");
@@ -901,12 +905,9 @@ function renderOvTiles() {
     + (VER !== null ? ` (test definitions v${VER})` : "");
   box.append(
     statTile("Runs", runs.length, "", `${day} in the last 24 h`),
-    statTile("Pass rate, all runs", pct(pass, runs.length), "",
-      `${pass} passed · ${runs.length - pass - errored} failed · ${errored} stopped before the tests`,
+    statTile("Pass rate", pct(pass, runs.length), "",
+      `${pass} passed · ${runs.length - pass} failed`,
       rateStatus(pass, runs.length, lastInRange && lastInRange.verdict !== "pass")),
-    statTile("Pass rate, tests ran", pct(pass, ran.length), "",
-      `${pass} of ${ran.length} runs that reached the tests`,
-      rateStatus(pass, ran.length, lastRan && lastRan.verdict !== "pass")),
     statTile("Web failover downtime, median", quantile(web, 0.5)?.toFixed(2), "s",
       `p95 ${quantile(web, 0.95)?.toFixed(2) ?? "—"} s · doc claims ~3 s`),
     statTile("OPC-UA failover RTO, median", quantile(runs.map((r) => r.opcua_rto_failover_s), 0.5)?.toFixed(2), "s",
@@ -917,6 +918,12 @@ function renderOvTiles() {
     statTile("Last run", last ? `#${last.run_number || last.run_id}` : null, "",
       last ? `${STATUS_LABEL[last.verdict]} · ${timeAgo(last.started)}` : "no runs yet", last?.verdict),
   );
+  const early = Object.entries(INDEX.early_stops?.by_stage || {});
+  if (early.length) {
+    const n = early.reduce((a, [, c]) => a + c, 0);
+    $("#ov-meta").textContent += ` · ${n} runs stopped before the tests (all time: ${
+      early.map(([s, c]) => `${s} ${c}`).join(", ")}; last ${INDEX.early_stops.last?.slice(0, 10) || "?"}) are counted here, not published; see the workflow logs`;
+  }
 }
 
 function renderStrip() {
@@ -928,7 +935,7 @@ function renderStrip() {
     return;
   }
   const legend = el("div", { class: "legend" });
-  for (const [label, cls] of [["Pass", "pass"], ["Fail", "fail"], ["Stopped before the tests", "error"]]) {
+  for (const [label, cls] of [["Pass", "pass"], ["Fail", "fail"]]) {
     const item = el("span");
     item.append(el("span", { class: `sw rect cell-${cls}` }));
     item.append(document.createTextNode(label));
@@ -1028,10 +1035,7 @@ function renderModeTable() {
     const sum = (f) => sb.reduce((n, m) => n + (f(m) || 0), 0);
     const tr = el("tr");
     tr.append(el("td", {}, mode), el("td", { class: "num" }, String(runs.length)));
-    const ran = runs.filter((r) => r.verdict !== "error");
-    const lastRan = ran[ran.length - 1];
     tr.append(rateCell(pass, runs.length, lastMode && lastMode.verdict !== "pass"));
-    tr.append(rateCell(pass, ran.length, lastRan && lastRan.verdict !== "pass"));
     const t = el("td");
     for (const [s, n] of Object.entries(t24)) { t.append(badge(s), document.createTextNode(` ${n}  `)); }
     if (!Object.keys(t24).length) t.append(document.createTextNode("—"));

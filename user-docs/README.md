@@ -1,6 +1,6 @@
 # User documentation
 
-Documentation for the 1+1 MicroShift failover CI, which continuously validates [KCS 7127121](https://access.redhat.com/solutions/7127121) on real hardware.
+Documentation for the 1+1 MicroShift failover CI, which validates [KCS 7127121](https://access.redhat.com/solutions/7127121) on real hardware.
 
 | Document | Read it to… |
 |---|---|

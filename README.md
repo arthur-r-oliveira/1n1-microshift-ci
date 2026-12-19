@@ -3,6 +3,9 @@
 [![Validate](https://github.com/arthur-r-oliveira/1n1-microshift-ci/actions/workflows/validate.yml/badge.svg?branch=main)](https://github.com/arthur-r-oliveira/1n1-microshift-ci/actions/workflows/validate.yml)
 [![KCS 7127121](https://img.shields.io/badge/guidance-KCS%207127121-cc0000)](https://access.redhat.com/solutions/7127121)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Lab pass rate](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/pass-rate.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
+[![Last lab run](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/last-run.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
+[![Planned failover](https://img.shields.io/endpoint?url=https://arthur-r-oliveira.github.io/1n1-microshift-ci/data/badges/failover.json)](https://arthur-r-oliveira.github.io/1n1-microshift-ci/)
 
 ## Why
 
@@ -88,14 +91,14 @@ flowchart TB
 
 1. **Deploy**: Ansible installs MicroShift 4.22 with LVMS, Keepalived (RHEL AppStream), microshift-gitops, a probe app and the replicated store on two RHEL 9.8 nodes.
 2. **Test**: `tools/run_tests.py` checks each claim, measures client-perceived failover through the VIP, verifies that no acknowledged write is lost across a planned failover and failback, splits the nodes apart (split brain), and records application metrics (write latency, replication lag and round trip) and the resources each layer uses.
-3. **Publish**: results go to a GitHub Pages dashboard (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs, results per replication mode, application metrics, resource usage per layer and review notes on the guidance.
+3. **Publish**: results go to the [GitHub Pages dashboard](https://arthur-r-oliveira.github.io/1n1-microshift-ci/) (`gh-pages` branch) with claim traceability, a failover trend, per-request timelines, keepalived/probe logs, results per replication mode, application metrics, resource usage per layer and review notes on the guidance.
 4. **Teardown**: MicroShift, LVMS volumes, GitOps and keepalived are removed after every run (even failed ones), so each run proves a fresh install. One-time host preparation and, by default, the image cache are kept. Dispatch inputs `teardown_before` / `teardown_after` override this.
 
 ## CI pipeline
 
 ```mermaid
 flowchart LR
-  trig["every 20 min · nightly 03:10 UTC (+extras)<br/>push to main · manual dispatch"] --> lint
+  trig["weekly, Mon 16:30 Lisbon (+extras)<br/>push to main · manual dispatch"] --> lint
   lint["lint<br/>secret scan · yamllint · ansible-lint<br/>unit tests (pytest)"] --> deploy
   deploy["deploy<br/>fresh install: VIP NIC, MicroShift + LVMS,<br/>keepalived, GitOps, workloads<br/>replication mode: odd run single-writer, even islands"] --> test
   test["test<br/>T01–T25 against the live pair<br/>+ resource sampling on both nodes"] --> publish
@@ -199,12 +202,12 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T09 | GitOps keeps nodes consistent | Argo CD Synced/Healthy at the same revision; self-heal after drift |
 | T10 | Maintenance on both nodes = outage | simultaneous restart |
 | T11 | Links in KCS 7127121 resolve | needs the local article copy, skipped in CI |
-| T12 | Extras (nightly): keepalived stop, 20 s VIP NIC link loss | informational |
+| T12 | Extras (weekly run): keepalived stop, 20 s VIP NIC link loss | informational |
 | T13 | Stateful: writes are replicated to the peer | 30 s of writes, both logs identical, lag ≤ 20 records (1 s of writes) |
 | T14 | Stateful: planned failover keeps every acknowledged write | writes during `systemctl stop microshift` (Node 01's pods keep running); 0 lost, 0 duplicates on Node 02 |
 | T15 | Stateful: failback catches up before serving | Node 01 has every Node 02 write before its first ack; logs identical |
 | T16 | Stateful: data survives a pod restart | delete the store pod; same records from the LVMS PVC |
-| T17 | Extras (nightly): replication link cut for 20 s | writes continue, peers converge after; informational |
+| T17 | Extras (weekly run): replication link cut for 20 s | writes continue, peers converge after; informational |
 | T18 | OPC-UA: planned failover keeps process state and writes | RTO ≤ 10 s, RPO 0 increments, 0 writes lost |
 | T19 | OPC-UA: failback catches up over OPC-UA | outage ≤ 10 s, RPO 0, journals converged |
 | T20 | OPC-UA: silent node loss | VRRP and replication cut, then VIP NIC down, for 20 s: no priority-0 advert reaches Node 02, so it waits the VRRP master-down interval (~3.6 s); RTO ≤ 10 s, RPO reported |
@@ -212,15 +215,15 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 | T22 | OPC-UA: PLC state survives a pod restart | delete the standby PLC pod; its first log line shows what it loaded from the PVC |
 | T23 | OPC-UA: PLC failure on the active node | kill the PLC pod on Node 01; keepalived doesn't notice, the VIP stays; outage reported (informational) |
 | T24 | Split brain | all traffic between the nodes dropped for 30 s; clients for segment A (Node 01), segment B (Node 02) and the VIP. Islands: nothing lost, journals identical, conflicts logged. Single-writer: converged, discarded writes reported |
-| T25a–d | Edge collapse (extra, nightly) | DotNetBuggyApp leaks memory, spikes CPU and fills its disk on Node 01: it must be OOMKilled, throttled and evicted inside its namespace fence while the API server, the PLC and the VIP stay unaffected ([HLD §4.7](user-docs/HLD.md)) |
+| T25a–d | Edge collapse (extra, weekly run) | DotNetBuggyApp leaks memory, spikes CPU and fills its disk on Node 01: it must be OOMKilled, throttled and evicted inside its namespace fence while the API server, the PLC and the VIP stay unaffected ([HLD §4.7](user-docs/HLD.md)) |
 
 ## Schedule
 
-- **Continuously:** each run queues the next one when it finishes (job `next`), giving about 3 runs per hour back to back. Runs alternate between the single-writer and islands replication modes. This stops when a run is cancelled or lint fails, or when the repo variable `CONTINUOUS_RUNS` is `false`.
-- Every 20 minutes (`*/20 * * * *`) as a safety net. GitHub doesn't reliably fire frequent cron schedules.
-- Nightly at 03:10 UTC: the same plus the disruptive extras (T12, T17, T25).
-- Also on pushes to `main` and on manual dispatch. Runs never overlap (concurrency group `ushift-lab`); while one runs, at most one more waits.
-- The dashboard keeps the last 500 runs (about a week). `gh-pages` is a single commit that each publish replaces. Artifacts are kept for 30 days.
+- **Weekly, Mondays at 16:30 Europe/Lisbon**, including the disruptive extras (T12, T17, T25). GitHub cron is UTC, so the workflow has two entries (`30 15 * * 1` for summer time, `30 16 * * 1` for winter time) and the `gate` job lets through only the one that is 16:30 in Lisbon that day. The lab is the maintainer's workstation: if it's off at 16:30, that week's run is missed, not retried.
+- Also on pushes to `main` (code paths) and on manual dispatch. Runs never overlap (concurrency group `ushift-lab`); while one runs, at most one more waits.
+- Replication mode follows run-number parity (odd single-writer, even islands), so the weekly runs normally alternate modes week to week; pushes and manual runs shift the parity.
+- **Continuous runs are opt-in:** with the repo variable `CONTINUOUS_RUNS=true`, each run queues the next one when it finishes (job `next`), about 3 runs per hour. This was the default until Dec 2026 and produced the runs published before then.
+- The dashboard keeps the last 500 runs. `gh-pages` is a single commit that each publish replaces. Artifacts are kept for 30 days.
 
 ## Lab topology and host prerequisites
 
@@ -240,7 +243,7 @@ Since 19 Nov 2026 the CI lab is the KVM lab on the maintainer's workstation: `la
 1. **Self-hosted runner** on a host that reaches the nodes (KVM lab: `lab/kvm/lab.sh runner` on the workstation; earlier: a RHEL bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci-setup.sh`: ansible-core 2.20, ansible-lint, yamllint, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
 2. **Repo secrets** (masked in logs): `NODE0_HOST`, `NODE1_HOST`, `VIP_ADDRESS` (VIP1), optional `VIP2_ADDRESS`, `PULL_SECRET` (from console.redhat.com/openshift/install/pull-secret) and `ARGOCD_REPO_SSH_KEY`: the private key of a **read-only deploy key** on this repo, which Argo CD on each node uses to clone over SSH (works for private and public repos).
 3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`; KVM lab `eth1`), `APP_DEPLOY_METHOD=direct` to skip Argo CD, `BUGGY_APP_ENABLED=true` to deploy the runaway app T25 needs, `WORKLOAD_PARTITIONING` (default `true`).
-4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch). While the repo is private on a plan without private Pages, the publish job still updates the `gh-pages` branch, and copies it to `/var/www/1n1-dashboard` on the runner host if that directory exists (here served by httpd on port 8008, lab network only; override with the `LAB_DASHBOARD_DIR` repo variable).
+4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch), or `gh api -X POST repos/<owner>/<repo>/pages -f 'source[branch]=gh-pages' -f 'source[path]=/'`. Each publish force-pushes `gh-pages`, which triggers GitHub's `pages-build-deployment`. The publish job also copies the site to `/var/www/1n1-dashboard` on the runner host if that directory exists (override with the `LAB_DASHBOARD_DIR` repo variable).
 5. **Runner safety**: this is a public repo with a self-hosted runner. Pull requests run only the `lint` job, on a GitHub-hosted runner; the lab jobs run only for `main`. Also set Settings → Actions → "Require approval for all outside collaborators", and restrict the runner's group to this repository. See [SECURITY.md](SECURITY.md).
 
 ## Reports
@@ -249,9 +252,9 @@ Each run produces, all from the redacted results:
 - `results/results.json`: everything the dashboard shows (claims, measurements, timelines, logs, replication mode, split-brain metrics, application metrics, resource usage per layer).
 - `results/junit.xml`: JUnit XML with one suite per test group and one testcase per test ID. Measured values are in `<properties>`, details and evidence in `<system-out>`. It's also uploaded on its own as the `junit-<run_id>` artifact.
 - A job summary table on the GitHub Actions run page.
-- Badge data (`data/badges/*.json` on the dashboard): lab pass rate, last run, planned-failover median, in shields.io endpoint format. Not linked from this README while GitHub Pages is unavailable (private repository).
-- Runs that stop before the tests (lint or deploy failed) are still published, as verdict `error` with the stage that failed, so the pass rate counts them.
-- The overview shows two pass rates: **all runs** (runs that stopped before the tests count as not passed; this is the headline and the README badge) and **tests ran** (only runs that reached the tests, so it answers whether the guidance held when it was tested). A stop before the tests is not necessarily a lab problem: the deploy can fail on MicroShift itself (FAILURES.md #26).
+- Badge data (`data/badges/*.json` on the dashboard): lab pass rate over 90 days, last run, planned-failover median, in shields.io endpoint format. The badges at the top of this README read them.
+- Runs published before 4 Dec 2026 lost their GitHub Actions logs in a history rewrite. The dashboard keeps their results but hides the dead "logs" links (`run_logs_since` in `data/index.json`).
+- Only runs that reached the tests are published, and the pass rate (dashboard and README badge) counts only them: it answers whether the guidance held when it was tested. A run that stopped before the tests (lint, deploy or test job failed) is counted per stage in `data/index.json` (`early_stops`) and shown as a total in the overview; its workflow log is the record. A stop before the tests is not necessarily a lab problem: the deploy can fail on MicroShift itself (FAILURES.md #26). Until Dec 2026 these runs were published as verdict `error` (313 of the 500 runs then on the dashboard, 302 of them in deploy); they are now part of the counts.
 - Evidence files: probe CSVs, keepalived journals per event, gratuitous-ARP captures, rendered `keepalived.conf`.
 
 ## What gets published
@@ -279,4 +282,5 @@ python3 tools/publish.py results/results.json site && python3 -m http.server -d 
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Licensed under the [Apache License 2.0](LICENSE).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md). Licensed under the [Apache License 2.0](LICENSE). 
+
