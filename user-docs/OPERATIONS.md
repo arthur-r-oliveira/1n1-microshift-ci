@@ -8,14 +8,15 @@ Commands assume the `gh` CLI is logged in with access to the repository. `R=arth
 |---|---|
 | See recent runs | `gh run list -R $R --workflow validate.yml --limit 10` |
 | Start one run now | `gh workflow run validate.yml -R $R` (add `-f teardown_before=true` if a previous run left an install behind) |
-| Nightly-style run with the extras | `gh workflow run validate.yml -R $R -f run_extras=true` |
+| Run with the extras (as the weekly run does) | `gh workflow run validate.yml -R $R -f run_extras=true` |
 | Run with a given replication mode | `gh workflow run validate.yml -R $R -f replication_mode=islands` (or `single-writer`; default `auto` alternates by run number) |
-| **Pause** continuous runs | `gh variable set CONTINUOUS_RUNS -R $R -b false` (the run in progress finishes and doesn't chain) |
-| **Resume** continuous runs | `gh variable delete CONTINUOUS_RUNS -R $R`, then start one run |
+| **Start** continuous runs (back to back, ~3/hour) | `gh variable set CONTINUOUS_RUNS -R $R -b true`, then start one run |
+| **Stop** continuous runs (back to the weekly schedule) | `gh variable delete CONTINUOUS_RUNS -R $R` (the run in progress finishes and doesn't chain) |
+| Pause the weekly schedule | `gh workflow disable validate.yml -R $R`; resume with `gh workflow enable validate.yml -R $R` |
 | Stop right now | `gh run cancel <id> -R $R` (teardown still runs; the chain stops) |
 | Commit without starting a run | put `[skip ci]` in the commit message |
 
-Runs never overlap (concurrency group `ushift-lab`). At most one run waits in the queue.
+Scheduled runs: **Mondays 16:30 Europe/Lisbon**, with the extras (README "Schedule"). Runs never overlap (concurrency group `ushift-lab`). At most one run waits in the queue.
 
 **Local run** from a machine with SSH access to the nodes:
 
@@ -27,7 +28,7 @@ REPLICATION_MODE=islands .venv/bin/python tools/run_tests.py --results-dir resul
 (cd ansible && ansible-playbook teardown.yml)
 ```
 
-**Pause CI before running locally**, otherwise the next CI run tears down what you deployed. `CONTINUOUS_RUNS=false` only stops the chaining; the `*/20` cron fallback can still start a run. For a long local session also run `gh workflow disable validate.yml -R $R`, and `gh workflow enable validate.yml -R $R` afterwards.
+**Pause CI before running locally**, otherwise the next CI run tears down what you deployed. Avoid Monday 16:30 Lisbon or disable the workflow (`gh workflow disable validate.yml -R $R`, then `gh workflow enable validate.yml -R $R` afterwards); a push to `main` also starts a run.
 
 **Unit tests** (no lab needed, ~20 s): `.venv/bin/python -m pytest -q tests`. They also run in the lint job, so a broken replication rule stops the run before deploy.
 
@@ -37,7 +38,7 @@ Pass the same `REPLICATION_MODE` to the deploy and to `run_tests.py`: the apps r
 
 - **Lab:** KVM lab: `lab/kvm/lab.sh dashboard` on the workstation (local runs; CI runs land in `gh-pages`). Earlier: `http://<bastion>:8008/`, served by httpd on the runner host from `/var/www/1n1-dashboard`. Updated by every run's publish job. The **Overview** tab covers all runs; **Run details** has the per-run deep dive (`#run=<run_id>` links to one run).
 - **Artifact:** none since 20 Nov 2026 (FAILURES.md #35): the site is the `gh-pages` branch, or the offline copy below.
-- **GitHub Pages:** available once the repository is public (or on a plan with private Pages). The data is kept in the `gh-pages` branch either way.
+- **GitHub Pages:** https://arthur-r-oliveira.github.io/1n1-microshift-ci/, built from the `gh-pages` branch after each publish (a few minutes). Check with `gh api repos/$R/pages --jq .status`. Runs before 4 Dec 2026 show no "logs" link: their Actions history was deleted.
 - **Offline copy** (to attach to Slack or Jira): `git fetch origin gh-pages && python3 tools/offline_dashboard.py`. It writes `dashboard-offline.html`, one file that opens from disk with no network. It has the full overview and the details of the latest 30 runs (about 1.2 MB). `--runs 0` includes the details of every run (about 9 MB for 265 runs); `--run <id>` adds one run. Time ranges count from the build time shown in the header.
 
 ## 3. Secrets and credentials
@@ -69,7 +70,7 @@ Repo settings for this lab:
 
 `NTP_SERVERS` is unset, so chrony uses its default pool.
 
-CI runs only while the workstation is on. A run interrupted by suspend fails or hangs. The next run's deploy and teardown recover the lab; cancel a hung run with `gh run cancel <id> -R $R`.
+CI runs only while the workstation is on: keep it on (not suspended) on Mondays at 16:30 Lisbon time, or that week's run is missed. A run interrupted by suspend fails or hangs. The next run's deploy and teardown recover the lab; cancel a hung run with `gh run cancel <id> -R $R`.
 
 **Before: the bastion VM.** The runner `bastion-ushift-lab` ran as `gha-runner` on a RHEL bastion. It went offline in Nov 2026, and its registration was removed when the KVM lab took over. To bring a bastion back, register it with the same label and set the secrets back to that lab's hosts (values in `.env`).
 

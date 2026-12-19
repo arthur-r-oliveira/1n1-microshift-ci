@@ -4,7 +4,7 @@
 
 [KCS 7127121](https://access.redhat.com/solutions/7127121) explains how to get redundancy from two Red Hat build of MicroShift nodes: MicroShift doesn't cluster, so two independent instances sit behind a Keepalived virtual IP (VIP) on the RHEL base OS. A GitOps agent keeps them consistent, and stateful applications replicate their own data.
 
-This project checks that guidance **continuously on real hardware**:
+This project checks that guidance **on a weekly schedule on real hardware**:
 - it installs the pattern from scratch;
 - it injects failures (planned failover/failback, maintenance, node loss, link cuts, application failure, split brain);
 - it measures what clients see, and the resources each layer uses;
@@ -99,7 +99,7 @@ flowchart LR
   t["dispatch · push · cron"] --> lint["lint<br/>+ unit tests"] --> deploy["deploy<br/>fresh install"] --> test["test<br/>T01–T25"] --> publish --> teardown["teardown<br/>(always)"] --> next["next<br/>queue the next run"]
 ```
 
-Each run installs everything from scratch and removes it at the end, so every run proves a clean install. Runs are serialized by a concurrency group. The `next` job keeps them coming back to back, about 3 per hour. Odd run numbers test the **single-writer** replication mode, even ones **islands** (section 4.4).
+Each run installs everything from scratch and removes it at the end, so every run proves a clean install. Runs are serialized by a concurrency group. Since Dec 2026 they run weekly (Mondays 16:30 Europe/Lisbon) plus pushes and manual runs; the `next` job, which kept them back to back at about 3 per hour, is opt-in (`CONTINUOUS_RUNS=true`). Odd run numbers test the **single-writer** replication mode, even ones **islands** (section 4.4).
 
 ### 4.2 Failover and failback (VRRP)
 
@@ -191,7 +191,7 @@ A runaway pod on an edge node must not take the control plane, keepalived or the
 
 No systemd sandboxing (`MemoryMax`, `ProtectSystem`) on `microshift.service`: an OOM inside that unit would kill etcd. The drop-ins set `CPUAffinity` only, and a unit test enforces that.
 
-The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/DotNetBuggyApp), built on Red Hat Hardened .NET images. T25 (nightly) leaks memory, spikes CPU and fills ephemeral storage on Node 01. Meanwhile it watches the API server's `/readyz` on both nodes, the PLC through the VIP, keepalived's state and MicroShift's restarts. None of this is a KCS 7127121 claim. The results are reported as extras, and no finding is drawn from them until enough runs exist.
+The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/DotNetBuggyApp), built on Red Hat Hardened .NET images. T25 (weekly run) leaks memory, spikes CPU and fills ephemeral storage on Node 01. Meanwhile it watches the API server's `/readyz` on both nodes, the PLC through the VIP, keepalived's state and MicroShift's restarts. None of this is a KCS 7127121 claim. The results are reported as extras, and no finding is drawn from them until enough runs exist.
 
 **Results so far:** five T25 runs on the local KVM lab on 19 Nov 2026, the last one inside a full-suite run; no CI runs yet. These are single-lab observations, so they're unconfirmed, and `findings.json` has no entry yet.
 
@@ -229,7 +229,7 @@ The control-plane view held in all five runs: API `/readyz` was 100% available o
 
 - **Since 19 Nov 2026 (the KVM lab):** two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk for VG `apps`) on the maintainer's Fedora workstation (`lab/kvm/lab.sh`). Each has a management NIC and a VIP NIC (`eth1`) on one private NAT subnet. The GitHub runner (`kvm-ushift-lab`, label `ushift-lab`) runs on the same workstation as a user service and starts at boot. CI runs only while the workstation is powered on.
 - **Before (runs up to early Nov 2026):** two RHEL 9.8 VMs (4 vCPU, 16 GB) with a management NIC and a VIP NIC (`ens224`), plus a bastion VM for the runner. The bastion runner went offline. Compare results across the two labs by date and commit, not as one series.
-- The repository is **private** for now, so GitHub Pages isn't available. The dashboard is the `gh-pages` branch, the per-run artifact, and (KVM lab) `lab/kvm/lab.sh dashboard` on the workstation.
+- The repository is public since Dec 2026, and the dashboard is on [GitHub Pages](https://arthur-r-oliveira.github.io/1n1-microshift-ci/), served from the `gh-pages` branch. `lab/kvm/lab.sh dashboard` serves local KVM runs on the workstation.
 - The lab blocks the public NTP pool, so an internal NTP server is configured.
 - Nodes need access to the Red Hat CDN and registries, quay.io, GitHub (Argo CD) and PyPI (the PLC dependency).
 

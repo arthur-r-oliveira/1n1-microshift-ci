@@ -53,3 +53,39 @@ def test_badges_count_errors_and_only_current_definitions():
 def test_badges_with_no_runs():
     b = publish.badges({"runs": []}, NOW)
     assert b["pass-rate"]["message"] == "no runs" and b["last-run"]["message"] == "none"
+
+
+
+def _publish(tmp_path, monkeypatch, results):
+    for k in publish.LAB_ENV:
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(publish, "tests_version", lambda sha, versions=None: 2)
+    res = tmp_path / "results.json"
+    res.write_text(json.dumps(results))
+    publish.main(res, tmp_path / "site")
+    return json.loads((tmp_path / "site" / "data" / "index.json").read_text())
+
+
+def test_early_stops_are_counted_not_published(tmp_path, monkeypatch):
+    runs = tmp_path / "site" / "data" / "runs"
+    runs.mkdir(parents=True)
+    old = [{"run_id": "1", "verdict": "error", "failed_stage": "deploy", "started": "2026-11-01T00:00:00+00:00"},
+           {"run_id": "2", "verdict": "pass", "started": "2026-11-02T00:00:00+00:00", "run_url": "https://x/2"},
+           {"run_id": "3", "verdict": "error", "failed_stage": "lint", "started": "2026-11-03T00:00:00+00:00"}]
+    for x in old:
+        (runs / f"{x['run_id']}.json").write_text("{}")
+    (tmp_path / "site" / "data" / "index.json").write_text(json.dumps({"runs": old}))
+
+    stopped = publish.stub("deploy", {"GITHUB_RUN_ID": "4", "GITHUB_SERVER_URL": "https://x", "GITHUB_REPOSITORY": "o/r"})
+    idx = _publish(tmp_path, monkeypatch, stopped)
+    assert [x["run_id"] for x in idx["runs"]] == ["2"]  # old early stops purged, the new one not added
+    assert idx["early_stops"]["by_stage"] == {"deploy": 2, "lint": 1}
+    assert idx["early_stops"]["last"] == stopped["started"]
+    assert sorted(f.name for f in runs.iterdir()) == ["2.json"]
+    assert idx["run_logs_since"] == publish.RUN_LOGS_SINCE
+    datetime.datetime.fromisoformat(idx["run_logs_since"])  # the dashboard compares it with Date.parse
+
+    ran = {"run_id": "5", "verdict": "pass", "started": "2026-12-20T00:00:00+00:00", "tests": [{"id": "T01", "title": "t", "status": "pass"}]}
+    idx = _publish(tmp_path, monkeypatch, ran)
+    assert [x["run_id"] for x in idx["runs"]] == ["2", "5"] and (runs / "5.json").exists()
+    assert idx["early_stops"]["by_stage"] == {"deploy": 2, "lint": 1}  # purge is idempotent

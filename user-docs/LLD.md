@@ -171,7 +171,7 @@ NodePort 30881, node-local (the test triggers Node 01's pod). Minidumps are off;
 
 ### 4.1 Groups
 
-`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `gitops`, `maintenance` and `links` run every time. `extras` and `edge` run nightly or with `--extras` (T12, T17, T25). Each group catches its own exceptions and reports them as `ERR-<group>`.
+`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `gitops`, `maintenance` and `links` run every time. `extras` and `edge` run in the weekly scheduled run or with `--extras` (T12, T17, T25). Each group catches its own exceptions and reports them as `ERR-<group>`.
 
 ### 4.2 Metrics
 
@@ -288,14 +288,15 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 
 | Job | Condition | What it does |
 |---|---|---|
-| `lint` | always; GitHub-hosted runner | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
+| `gate` | always; GitHub-hosted runner | Scheduled runs: passes only the cron entry that is 16:30 Europe/Lisbon that day (`30 15 * * 1` in summer time, `30 16 * * 1` in winter time); other events pass |
+| `lint` | gate passed; GitHub-hosted runner | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
 | `deploy` | after lint; not a PR; `main` only | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
-| `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` nightly or on request); uploads results and JUnit |
-| `publish` | `main`, not a PR, not cancelled; also when lint, deploy or test failed | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory, uploads `dashboard-<run_id>`. A run without results is published as a stub (`publish.py --stub <stage>`: verdict `error`, the stage that failed). Full-history checkout, so `publish.py` can tell each run's test-definition version (`tools/test_versions.json`) from git ancestry |
+| `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` on scheduled runs or on request); uploads results and JUnit |
+| `publish` | `main`, not a PR, not cancelled, gate passed; also when lint, deploy or test failed | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory. Writes `run_logs_since` to the index so the dashboard hides Actions links of runs whose logs were deleted. A run without results gets a stub (`publish.py --stub <stage>`: verdict `error`, the stage that failed), which `publish.py` only counts in `index.early_stops.by_stage` (no per-run entry); it also folds early stops published before Dec 2026 into those counts. Full-history checkout, so `publish.py` can tell each run's test-definition version (`tools/test_versions.json`) from git ancestry |
 | `teardown` | always, unless a dispatch sets `teardown_after=false` | `teardown.yml` |
-| `next` | not cancelled; lint passed; `main`; `CONTINUOUS_RUNS` ≠ `false` | Dispatches the next run with `GITHUB_TOKEN` |
+| `next` | not cancelled; lint passed; `main`; `CONTINUOUS_RUNS` = `true` (opt-in) | Dispatches the next run with `GITHUB_TOKEN` |
 
-**Triggers:** push to `main` (paths filter), PRs (lint only), `*/20 * * * *` (fallback), `10 3 * * *` (nightly extras), manual dispatch (inputs: `microshift_version`, `teardown_before`, `teardown_after`, `run_extras`, `keepalived_virtual_server`, `replication_mode` = auto, single-writer or islands). Concurrency group `ushift-lab`, never cancelling a run in progress.
+**Triggers:** push to `main` (paths filter), PRs (lint only), `30 15 * * 1` and `30 16 * * 1` (weekly with extras, one entry per Lisbon UTC offset, see `gate`), manual dispatch (inputs: `microshift_version`, `teardown_before`, `teardown_after`, `run_extras`, `keepalived_virtual_server`, `replication_mode` = auto, single-writer or islands). Concurrency group `ushift-lab`, never cancelling a run in progress.
 
 ## 7. Redaction and secrets
 

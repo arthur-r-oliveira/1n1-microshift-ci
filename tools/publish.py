@@ -4,10 +4,11 @@
     tools/publish.py results/results.json site/
     tools/publish.py --stub <stage> results/results.json   # a run that stopped before the tests
 
-Every run is published, including those that stopped early (verdict "error"),
-so the dashboard's pass rate counts them. Each run is stamped with the
-test-definition version of its commit (tools/test_versions.json), and the
-shields.io badge files in data/badges/ are refreshed.
+Runs that reached the tests are published, each stamped with the
+test-definition version of its commit (tools/test_versions.json). A run that
+stopped before the tests (verdict "error": lint, deploy or test job failed) is
+only counted per stage in index["early_stops"]; its workflow logs are the
+record. The shields.io badge files in data/badges/ are refreshed.
 """
 import datetime
 import functools
@@ -20,7 +21,11 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-KEEP_RUNS = 500  # ~1 week at 3 runs per hour
+KEEP_RUNS = 500  # was ~1 week at 3 runs per hour; years at the weekly schedule
+# Actions history before this was deleted in the Dec 2026 history rewrite, so
+# the dashboard hides the run_url of older runs (the evidence stays published).
+RUN_LOGS_SINCE = "2026-12-04T16:40:00+00:00"
+BADGE_DAYS = 90  # ~13 runs at the weekly schedule
 
 # Last line of defence for the public site: run_tests.py redacts, this refuses
 # to publish anything that slipped through.
@@ -175,6 +180,15 @@ def resource_summary(r):
     return out
 
 
+def count_early_stop(idx, r):
+    """Tally a run that stopped before the tests: per stage and the latest time, no per-run data."""
+    e = idx.setdefault("early_stops", {"by_stage": {}, "last": None})
+    stage = r.get("failed_stage") or "unknown"
+    e["by_stage"][stage] = e["by_stage"].get(stage, 0) + 1
+    if r.get("started") and (e["last"] is None or r["started"] > e["last"]):
+        e["last"] = r["started"]
+
+
 def main(results_path, site_dir):
     site = Path(site_dir)
     runs = site / "data" / "runs"
@@ -185,11 +199,20 @@ def main(results_path, site_dir):
         # Don't echo the values: the workflow log is public too.
         sys.exit(f"refusing to publish {results_path}: {len(found)} unredacted lab identifier(s) found")
     r = json.loads(text)
-    (runs / f"{r['run_id']}.json").write_text(json.dumps(r))
 
     idx_path = site / "data" / "index.json"
     idx = json.loads(idx_path.read_text()) if idx_path.exists() else {"runs": []}
-    idx["runs"] = [x for x in idx["runs"] if x["run_id"] != r["run_id"]] + [summary(r)]
+    # Early stops published before Dec 2026 become counts too (one-time, idempotent).
+    for x in [x for x in idx["runs"] if x["verdict"] == "error"]:
+        count_early_stop(idx, x)
+        (runs / f"{x['run_id']}.json").unlink(missing_ok=True)
+    idx["runs"] = [x for x in idx["runs"] if x["verdict"] != "error" and x["run_id"] != r["run_id"]]
+    if r.get("verdict") == "error":
+        count_early_stop(idx, r)
+        print(f"run {r['run_id']} stopped in {r.get('failed_stage')}: counted, not published")
+    else:
+        (runs / f"{r['run_id']}.json").write_text(json.dumps(r))
+        idx["runs"].append(summary(r))
     idx["runs"].sort(key=lambda x: x["started"])
     for old in idx["runs"][:-KEEP_RUNS]:
         (runs / f"{old['run_id']}.json").unlink(missing_ok=True)
@@ -198,17 +221,18 @@ def main(results_path, site_dir):
         if x.get("tests_version") is None:
             x["tests_version"] = tests_version(x.get("sha"))
     # Latest known title per test id (shared by all runs in the index).
-    idx["titles"] = {**idx.get("titles", {}), **{t["id"]: t["title"] for t in r["tests"]}}
+    idx["titles"] = {**idx.get("titles", {}), **{t["id"]: t["title"] for t in r.get("tests", [])}}
+    idx["run_logs_since"] = RUN_LOGS_SINCE
     idx_path.write_text(json.dumps(idx, indent=1))
     (site / "data" / "badges").mkdir(exist_ok=True)
-    for name, b in badges(idx).items():
+    for name, b in badges(idx, days=BADGE_DAYS).items():
         (site / "data" / "badges" / f"{name}.json").write_text(json.dumps(b))
 
     shutil.copy(REPO / "tools" / "findings.json", site / "data" / "findings.json")
     for f in (REPO / "dashboard").iterdir():
         shutil.copy(f, site / f.name)
     (site / ".nojekyll").touch()
-    print(f"published run {r['run_id']} ({len(idx['runs'])} runs in index)")
+    print(f"index: {len(idx['runs'])} runs, early stops {idx.get('early_stops', {}).get('by_stage', {})}")
 
 
 if __name__ == "__main__":

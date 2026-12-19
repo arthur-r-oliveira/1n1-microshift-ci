@@ -7,8 +7,11 @@ on:
   pull_request:
     paths: ["ansible/**", "apps/**", "tools/**", "dashboard/**", ".github/workflows/validate.yml"]
   schedule:
-    - cron: "*/20 * * * *"   # 3 runs per hour: fresh install + doc validation
-    - cron: "10 3 * * *"     # nightly run that also includes the disruptive extras
+    # Weekly, Mondays 16:30 Europe/Lisbon, with the disruptive extras. Cron is
+    # UTC, so there is one entry per Lisbon offset (summer UTC+1, winter UTC+0)
+    # and the gate job lets through only the one that matches today's offset.
+    - cron: "30 15 * * 1"
+    - cron: "30 16 * * 1"
   workflow_dispatch:
     inputs:
       microshift_version:
@@ -73,9 +76,32 @@ env:
   RAW_EVIDENCE_DIR: ~/1n1-ci-evidence
 
 jobs:
+  gate:
+    # Scheduled runs: keep only the cron entry that is 16:30 in Lisbon today
+    # (see on.schedule). Match the cron string, not the clock: GitHub often
+    # starts scheduled runs late. Every other event passes.
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          run=true
+          if [ "$EVENT" = schedule ]; then
+            if [ "$(TZ=Europe/Lisbon date +%z)" = +0100 ]; then want="30 15 * * 1"; else want="30 16 * * 1"; fi
+            [ "$SCHEDULE" = "$want" ] || run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "event=$EVENT schedule='$SCHEDULE' run=$run"
+
   lint:
     # GitHub-hosted: needs no lab, so pull requests (forks included) never
     # touch the self-hosted runner.
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -176,7 +202,7 @@ jobs:
       - name: Run doc validation tests
         run: >-
           python -u tools/run_tests.py --results-dir results
-          ${{ (inputs.run_extras || github.event.schedule == '10 3 * * *') && '--extras' || '' }}
+          ${{ (inputs.run_extras || github.event_name == 'schedule') && '--extras' || '' }}
       - name: Keep the redacted results on the runner
         # Publish runs on this same runner: it falls back to this copy when the
         # artifact can't be stored (storage quota, FAILURES.md #35).
@@ -210,12 +236,14 @@ jobs:
           retention-days: 14
 
   publish:
-    needs: [lint, deploy, test]
-    # Publish every run of main, including those that stopped before the tests
-    # (lint or deploy failed): they count against the pass rate. Never for
-    # pull requests, so they can't reach the lab runner.
+    needs: [gate, lint, deploy, test]
+    # Publish every run of main. One that stopped before the tests (lint or
+    # deploy failed) is only counted per stage on the dashboard. Never for
+    # pull requests, so they can't reach the lab runner, nor for a scheduled
+    # run the gate turned away.
     if: >-
       !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+      needs.gate.outputs.run == 'true' &&
       needs.test.result != 'cancelled'
     runs-on: [self-hosted, ushift-lab]
     permissions:
@@ -322,15 +350,15 @@ jobs:
         run: ansible-playbook teardown.yml
 
   next:
-    # Continuous testing: queue the next run when this one ends (GitHub's cron
-    # is unreliable at 20-minute intervals). workflow_dispatch is the one event
-    # GITHUB_TOKEN may trigger. Stops on cancel, on lint failure (no fast
-    # failure loop) and with the repo variable CONTINUOUS_RUNS=false.
+    # Continuous testing, opt-in: with the repo variable CONTINUOUS_RUNS=true,
+    # queue the next run when this one ends (GitHub's cron is unreliable at
+    # short intervals). workflow_dispatch is the one event GITHUB_TOKEN may
+    # trigger. Stops on cancel and on lint failure (no fast failure loop).
     needs: [deploy, test, publish, teardown]
     if: >-
       !cancelled() && needs.deploy.result != 'skipped' &&
       github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
-      vars.CONTINUOUS_RUNS != 'false'
+      vars.CONTINUOUS_RUNS == 'true'
     runs-on: [self-hosted, ushift-lab]
     permissions:
       actions: write
