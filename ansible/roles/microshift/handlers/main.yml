@@ -1,5 +1,6 @@
 ---
-# Handlers run in the order listed here, not in the order notified.
+# Handlers run in the order listed here, not in the order notified. A handler
+# may notify one listed after it; it runs in the same flush.
 - name: Reload systemd
   ansible.builtin.systemd_service:
     daemon_reload: true
@@ -7,11 +8,17 @@
 # The kubelet refuses to start when cpuManagerPolicy changes and the old
 # state file is still there; it must go while MicroShift is stopped.
 - name: Reset the CPU manager state
-  ansible.builtin.shell: |
-    set -e
-    systemctl stop microshift
-    rm -f /var/lib/kubelet/cpu_manager_state
-  changed_when: true
+  ansible.builtin.systemd_service:
+    name: microshift
+    state: stopped
+  changed_when: true  # already stopped or not: the state file must still go
+  notify: Remove the CPU manager state file
+
+- name: Remove the CPU manager state file
+  ansible.builtin.file:
+    path: /var/lib/kubelet/cpu_manager_state
+    state: absent
+  changed_when: true  # MicroShift was stopped above: start it again either way
   notify: Restart microshift
 
 - name: Restart crio
@@ -25,10 +32,14 @@
     state: restarted
 
 # keepalived is installed by a later role; on a fresh node there is nothing
-# to restart yet.
+# to restart yet (FAILURES.md #30). Restart it only where it is running.
 - name: Restart keepalived if running
-  ansible.builtin.command: systemctl try-restart keepalived  # noqa: command-instead-of-module -- the module has no try-restart
-  register: microshift_keepalived_restart
-  changed_when: microshift_keepalived_restart.rc == 0
-  # rc 5: unit not installed yet (fresh node); FAILURES.md #30.
-  failed_when: microshift_keepalived_restart.rc not in [0, 5]
+  ansible.builtin.service_facts:
+  changed_when: true  # always hand over to the handler below
+  notify: Restart running keepalived
+
+- name: Restart running keepalived
+  ansible.builtin.systemd_service:
+    name: keepalived
+    state: restarted
+  when: (ansible_facts.services['keepalived.service'] | default({})).state | default('') == 'running'

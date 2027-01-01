@@ -1,0 +1,34 @@
+#!/usr/bin/python3 -sS
+# Managed by Ansible (1n1-microshift-ci).
+# vrrp_script health check: exit 1 puts this node into FAULT state.
+# Same checks and timeouts as the earlier shell version (curl --connect-timeout
+# 0.3 -m 0.5): MicroShift active, and the router answering on port 80.
+import http.client
+import subprocess
+import sys
+import time
+
+ROUTER = "{{ ansible_default_ipv4.address }}"
+ROUTER_PORT = {{ keepalived_router_port | default(80) }}
+CONNECT_S, TOTAL_S = 0.3, 0.5
+
+
+def router_answers():
+    """Any HTTP status means the router is serving; no answer in 0.5 s means it isn't."""
+    deadline = time.monotonic() + TOTAL_S
+    conn = http.client.HTTPConnection(ROUTER, ROUTER_PORT, timeout=CONNECT_S)
+    try:
+        conn.connect()
+        conn.sock.settimeout(max(0.01, deadline - time.monotonic()))
+        conn.request("GET", "/", headers={"User-Agent": "keepalived-check"})
+        conn.getresponse().read()
+        return True
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        conn.close()
+
+
+if subprocess.run(["systemctl", "is-active", "--quiet", "microshift"], check=False).returncode != 0:
+    sys.exit(1)
+sys.exit(0 if router_answers() else 1)

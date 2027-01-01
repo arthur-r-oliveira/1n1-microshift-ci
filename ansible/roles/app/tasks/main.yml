@@ -1,91 +1,69 @@
 ---
-# Per-node peer/VIP settings for the replicated store must exist before its
-# pod starts (envFrom), whichever deploy method is used.
-- name: Write the replicated store's per-node settings
-  ansible.builtin.template:
-    src: store-peer.yaml.j2
-    dest: /etc/microshift/store-peer.yaml
-    mode: "0644"
-
-- name: Apply the replicated store's per-node settings
-  ansible.builtin.command: >-
-    oc --kubeconfig {{ microshift_kubeconfig }}
-    apply -f /etc/microshift/store-peer.yaml
-  register: app_store_peer
-  changed_when: "'configured' in app_store_peer.stdout or 'created' in app_store_peer.stdout"
-
-- name: Deploy the workloads through Argo CD
-  when: app_deploy_method == 'argocd'
+# Applied from the controller with kubernetes.core against this node's API
+# server (role k8s copied its kubeconfig there). Templates are rendered with
+# this host's variables; kustomizations are built with the kustomize lookup
+# (kustomize or kubectl on the controller's PATH).
+- name: Apply the workloads from the controller
+  delegate_to: localhost
+  become: false
+  module_defaults:
+    kubernetes.core.k8s:
+      kubeconfig: "{{ k8s_kubeconfig }}"
   block:
-    - name: Write the Argo CD repository credentials (read-only deploy key)
-      when: app_repo_url is match('git@')
-      ansible.builtin.template:
-        src: argocd-repo.yaml.j2
-        dest: /etc/microshift/argocd-repo.yaml
-        mode: "0600"
-      no_log: true
+    - name: Apply the replicated store's per-node settings
+      kubernetes.core.k8s:
+        state: present
+        apply: true
+        definition: "{{ lookup('ansible.builtin.template', 'store-peer.yaml.j2') | ansible.builtin.from_yaml_all | list }}"
 
-    - name: Apply the Argo CD repository credentials
-      when: app_repo_url is match('git@')
-      ansible.builtin.command: >-
-        oc --kubeconfig {{ microshift_kubeconfig }} apply -f /etc/microshift/argocd-repo.yaml
-      register: app_repo_secret
-      changed_when: "'configured' in app_repo_secret.stdout or 'created' in app_repo_secret.stdout"
-      no_log: true
+    - name: Deploy the workloads through Argo CD
+      when: app_deploy_method == 'argocd'
+      block:
+        - name: Apply the Argo CD repository credentials (read-only deploy key)
+          when: app_repo_url is match('git@')
+          kubernetes.core.k8s:
+            state: present
+            apply: true
+            definition: "{{ lookup('ansible.builtin.template', 'argocd-repo.yaml.j2') | ansible.builtin.from_yaml_all | list }}"
+          no_log: true
 
-    - name: Write the Argo CD project and Applications
-      ansible.builtin.template:
-        src: application.yaml.j2
-        dest: /etc/microshift/failover-probe-application.yaml
-        mode: "0644"
-      register: app_manifest
+        - name: Apply the Argo CD project and Applications
+          kubernetes.core.k8s:
+            state: present
+            apply: true
+            definition: "{{ lookup('ansible.builtin.template', 'application.yaml.j2') | ansible.builtin.from_yaml_all | list }}"
 
-    - name: Apply the Argo CD project and Applications
-      ansible.builtin.command: >-
-        oc --kubeconfig {{ microshift_kubeconfig }}
-        apply -f /etc/microshift/failover-probe-application.yaml
-      register: app_apply
-      changed_when: "'configured' in app_apply.stdout or 'created' in app_apply.stdout"
+    - name: Deploy the workloads directly
+      when: app_deploy_method == 'direct'
+      block:
+        # Without microshift-gitops the Application CRD doesn't exist: nothing to remove.
+        - name: Remove Argo CD Applications left by an earlier argocd deploy
+          kubernetes.core.k8s:
+            state: absent
+            api_version: argoproj.io/v1alpha1
+            kind: Application
+            namespace: openshift-gitops
+            name: "{{ item }}"
+          loop: "{{ (app_workloads | map(attribute='name') | list + ['dotnet-buggy-app']) | unique }}"
+          register: app_argo_cleanup
+          failed_when:
+            - app_argo_cleanup is failed
+            - "'Failed to find exact match' not in app_argo_cleanup.msg | default('')"
 
-- name: Deploy the workloads directly
-  when: app_deploy_method == 'direct'
-  block:
-    # A node deployed through Argo CD before keeps its Applications, which
-    # resync from git and undo the direct apply (FAILURES.md #37). They carry
-    # no finalizer, so deleting them leaves the running workloads alone.
-    - name: Remove Argo CD Applications left by an earlier argocd deploy
-      ansible.builtin.command: >-
-        oc --kubeconfig {{ microshift_kubeconfig }} -n openshift-gitops
-        delete applications.argoproj.io --ignore-not-found
-        {{ (app_workloads | map(attribute='name') | list + ['dotnet-buggy-app']) | unique | join(' ') }}
-      register: app_argo_cleanup
-      changed_when: "'deleted' in app_argo_cleanup.stdout"
-      failed_when:
-        - app_argo_cleanup.rc != 0
-        - "\"doesn't have a resource type\" not in app_argo_cleanup.stderr"
-
-    - name: Copy manifests
-      ansible.builtin.copy:
-        src: "{{ playbook_dir }}/../apps/{{ item }}/"
-        dest: "/etc/microshift/{{ item }}/"
-        mode: "0644"
-      loop: "{{ app_workloads | map(attribute='name') | list }}"
-
-    - name: Apply manifests
-      ansible.builtin.command: >-
-        oc --kubeconfig {{ microshift_kubeconfig }}
-        apply -k /etc/microshift/{{ item }}/
-      loop: "{{ app_workloads | map(attribute='name') | list }}"
-      register: app_apply
-      changed_when: "'configured' in app_apply.stdout or 'created' in app_apply.stdout"
+        - name: Apply the manifests (kustomize build of apps/<workload>)
+          kubernetes.core.k8s:
+            state: present
+            apply: true
+            definition: "{{ lookup('kubernetes.core.kustomize', dir=playbook_dir ~ '/../apps/' ~ item) }}"
+          loop: "{{ app_workloads | map(attribute='name') | list }}"
 
 - name: Wait for the workloads to be ready
-  ansible.builtin.command: >-
-    oc --kubeconfig {{ microshift_kubeconfig }} -n {{ item.ns }}
-    rollout status deployment/{{ item.name }} --timeout=30s
+  ansible.builtin.include_role:
+    name: k8s
+    tasks_from: wait
+  vars:
+    k8s_wait_kind: Deployment
+    k8s_wait_name: "{{ item.name }}"
+    k8s_wait_namespace: "{{ item.ns }}"
+    k8s_wait_retries: 120  # Argo CD syncs on its own schedule
   loop: "{{ app_workloads }}"
-  register: app_rollout
-  until: app_rollout.rc == 0
-  retries: 30
-  delay: 10
-  changed_when: false

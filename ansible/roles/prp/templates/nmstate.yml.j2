@@ -1,0 +1,32 @@
+interfaces:
+{% if prp_active | bool %}
+{% for port in prp_ports %}
+  - name: {{ port }}
+    type: ethernet
+    state: up
+    ipv4:
+      enabled: false
+    ipv6:
+      enabled: false
+{% endfor %}
+  - name: {{ prp_interface }}
+    type: hsr
+    state: up
+    hsr:
+      port1: {{ prp_ports[0] }}
+      port2: {{ prp_ports[1] }}
+      protocol: prp
+      multicast-spec: 0
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: {{ prp_net }}.{{ lab_net_octet[inventory_hostname] }}
+          prefix-length: 24
+    ipv6:
+      enabled: false
+{% else %}
+  - name: {{ prp_interface }}
+    type: hsr
+    state: absent
+{% endif %}

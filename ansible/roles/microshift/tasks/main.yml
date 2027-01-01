@@ -2,17 +2,11 @@
 - name: IPv6 prerequisites
   ansible.builtin.import_tasks: ipv6.yml
 
-- name: List enabled repositories
-  when: not (os_image_mode | default(false))
-  ansible.builtin.command: subscription-manager repos --list-enabled
-  register: microshift_enabled_repos
-  changed_when: false
-
 - name: Enable MicroShift repositories
-  ansible.builtin.command: subscription-manager repos --enable {{ item }}
-  loop: "{{ microshift_repos }}"
-  when: not (os_image_mode | default(false)) and (item not in microshift_enabled_repos.stdout)
-  changed_when: true
+  when: not (os_image_mode | default(false))
+  community.general.rhsm_repository:
+    name: "{{ microshift_repos }}"
+    state: enabled
 
 - name: Install MicroShift and the OpenShift client
   when: not (os_image_mode | default(false))
@@ -37,36 +31,31 @@
   block:
     # storage.yml decides the layout; detect what it left behind so site.yml
     # never needs to be told: apps VG thin pool > root VG thin pool > thick.
-    - name: Detect the LVMS thin pools
-      ansible.builtin.command: lvs --noheadings --separator / -o vg_name,lv_name -S 'lv_attr=~^t'
-      register: microshift_lvs
-      changed_when: false
+    # LVM facts (ansible_facts.lvm, gathered as root): LVs by name with their VG.
+    - name: Read LVM facts
+      ansible.builtin.setup:
+        gather_subset: [hardware]
+        filter: ansible_lvm
 
     - name: Choose the LVMS layout
       vars:
-        microshift_pools: "{{ microshift_lvs.stdout_lines | map('trim') | list }}"
-        microshift_apps_pool: "{{ microshift_lvms_apps_vg }}/{{ microshift_lvms_apps_thinpool }}"
-        microshift_root_pool: "{{ microshift_lvms_vg }}/{{ microshift_lvms_root_thinpool }}"
+        microshift_lvs: "{{ ansible_facts.lvm.lvs | default({}) }}"
       ansible.builtin.set_fact:
         microshift_lvms_layout: >-
           {{ {'vg': microshift_lvms_apps_vg, 'thin': microshift_lvms_apps_thinpool}
-               if microshift_apps_pool in microshift_pools else
+               if (microshift_lvs[microshift_lvms_apps_thinpool] | default({})).vg | default('') == microshift_lvms_apps_vg else
              {'vg': microshift_lvms_vg, 'thin': microshift_lvms_root_thinpool}
-               if microshift_root_pool in microshift_pools else
+               if (microshift_lvs[microshift_lvms_root_thinpool] | default({})).vg | default('') == microshift_lvms_vg else
              {'vg': microshift_lvms_vg, 'thin': ''} }}
-
-    - name: Read free space in the LVMS volume group
-      when: not microshift_lvms_layout.thin
-      ansible.builtin.command: vgs --noheadings --units g --nosuffix -o vg_free {{ microshift_lvms_vg }}
-      register: microshift_vg_free
-      changed_when: false
 
     - name: Require free space beyond the LVMS spare (thick layout)
       when: not microshift_lvms_layout.thin
+      vars:
+        microshift_vg_free: "{{ (ansible_facts.lvm.vgs[microshift_lvms_vg] | default({})).free_g | default(0) | float }}"
       ansible.builtin.assert:
-        that: microshift_vg_free.stdout | trim | float > microshift_lvms_spare_gb
+        that: microshift_vg_free | float > microshift_lvms_spare_gb
         fail_msg: >-
-          VG {{ microshift_lvms_vg }} has {{ microshift_vg_free.stdout | trim }}G free; LVMS needs more than
+          VG {{ microshift_lvms_vg }} has {{ microshift_vg_free }}G free; LVMS needs more than
           {{ microshift_lvms_spare_gb }}G. Run storage.yml first, or set MICROSHIFT_STORAGE_DRIVER=none.
 
     - name: Show the LVMS layout
@@ -101,50 +90,96 @@
 - name: Flush handlers so config changes apply before waiting
   ansible.builtin.meta: flush_handlers
 
+# /readyz is readable without credentials (system:public-info-viewer).
 - name: Wait for the API server
-  ansible.builtin.command: oc --kubeconfig {{ microshift_kubeconfig }} get --raw /readyz
+  ansible.builtin.uri:
+    url: https://localhost:6443/readyz
+    validate_certs: false
+    return_content: true
   register: microshift_readyz
-  until: microshift_readyz.rc == 0 and microshift_readyz.stdout == 'ok'
+  until: microshift_readyz.status | default(0) == 200 and microshift_readyz.content | default('') == 'ok'
   retries: 60
   delay: 10
-  changed_when: false
+
+- name: Copy the node's kubeconfig to the controller (kubernetes.core modules)
+  ansible.builtin.include_role:
+    name: k8s
+    tasks_from: kubeconfig
 
 - name: Wait for the router and DNS, with diagnostics when they don't come up
   block:
     - name: Wait for the router and DNS
-      ansible.builtin.command: >-
-        oc --kubeconfig {{ microshift_kubeconfig }} -n {{ item.ns }}
-        rollout status {{ item.kind }}/{{ item.name }} --timeout=30s
+      ansible.builtin.include_role:
+        name: k8s
+        tasks_from: wait
+      vars:
+        k8s_wait_kind: "{{ item.kind }}"
+        k8s_wait_name: "{{ item.name }}"
+        k8s_wait_namespace: "{{ item.ns }}"
+        k8s_wait_retries: 90
       loop:
-        - { ns: openshift-ingress, kind: deployment, name: router-default }
-        - { ns: openshift-dns, kind: daemonset, name: dns-default }
-      register: microshift_rollout
-      until: microshift_rollout.rc == 0
-      retries: 30
-      delay: 10
-      changed_when: false
+        - { ns: openshift-ingress, kind: Deployment, name: router-default }
+        - { ns: openshift-dns, kind: DaemonSet, name: dns-default }
   rescue:
     # "router-default exceeded its progress deadline" failed three runs on
     # 26 Oct without evidence (FAILURES.md #26): capture why before failing.
-    - name: Collect router, DNS and node diagnostics
-      ansible.builtin.shell: |
-        set +e -o pipefail
-        export KUBECONFIG={{ microshift_kubeconfig }}
-        echo "== pods (all namespaces)"; oc get pods -A -o wide
-        for ns in openshift-ingress openshift-dns; do
-          echo "== $ns: describe"; oc -n "$ns" describe deploy,ds,pods 2>&1 | tail -80
-          echo "== $ns: events"; oc -n "$ns" get events --sort-by=.lastTimestamp 2>&1 | tail -30
-        done
-        echo "== node conditions"; oc describe nodes 2>&1 | sed -n '/Conditions:/,/Addresses:/p'
-        echo "== crio images (ingress, dns)"; crictl images 2>&1 | grep -E "haproxy|router|dns|coredns" | head
-        echo "== microshift journal (last 40 errors)"; journalctl -u microshift --since -15min -p err --no-pager | tail -40
-      register: microshift_rollout_diag
+    - name: Collect router, DNS and node state from the API
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Read pods in all namespaces
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ k8s_kubeconfig }}"
+            kind: Pod
+          register: microshift_diag_pods
+          failed_when: false
+
+        - name: Read events in openshift-ingress and openshift-dns
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ k8s_kubeconfig }}"
+            kind: Event
+            namespace: "{{ item }}"
+          loop: [openshift-ingress, openshift-dns]
+          register: microshift_diag_events
+          failed_when: false
+
+        - name: Read node conditions
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ k8s_kubeconfig }}"
+            kind: Node
+          register: microshift_diag_nodes
+          failed_when: false
+
+    - name: List CRI-O images (read-only)
+      ansible.builtin.command: crictl images  # noqa: command-instead-of-module -- no module reads CRI-O's image list
+      register: microshift_diag_images
+      changed_when: false
+      failed_when: false
+
+    - name: Read MicroShift's recent errors (read-only)
+      ansible.builtin.command:  # noqa: command-instead-of-module -- no journal module
+        cmd: journalctl -u microshift --since -15min -p err --no-pager -n 40
+      register: microshift_diag_journal
       changed_when: false
       failed_when: false
 
     - name: Show the diagnostics
       ansible.builtin.debug:
-        var: microshift_rollout_diag.stdout_lines
+        msg:
+          pods: >-
+            {{ microshift_diag_pods.resources | default([])
+               | map(attribute='metadata.namespace') | zip(microshift_diag_pods.resources | default([])
+               | map(attribute='metadata.name'), microshift_diag_pods.resources | default([])
+               | map(attribute='status.phase')) | map('join', ' ') | list }}
+          events: >-
+            {{ (microshift_diag_events.results | default([]) | map(attribute='resources') | flatten
+                | map(attribute='message') | list)[-30:] }}
+          node_conditions: >-
+            {{ microshift_diag_nodes.resources | default([]) | map(attribute='status.conditions') | flatten
+               | map(attribute='type') | zip(microshift_diag_nodes.resources | default([])
+               | map(attribute='status.conditions') | flatten | map(attribute='message')) | map('join', ': ') | list }}
+          images: "{{ microshift_diag_images.stdout_lines | default([]) | select('search', 'haproxy|router|dns') | list }}"
+          journal: "{{ microshift_diag_journal.stdout_lines | default([]) }}"
 
     - name: Fail after collecting diagnostics
       ansible.builtin.fail:

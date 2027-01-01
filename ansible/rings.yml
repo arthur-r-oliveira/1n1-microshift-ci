@@ -1,0 +1,161 @@
+---
+# Dump the layered-defense configuration (user-docs/HLD.md §4.7) of both
+# nodes, ring by ring, as raw output. Read-only: nothing is changed.
+#
+#   ansible-playbook rings.yml                  # all rings (environment as for site.yml)
+#   ansible-playbook rings.yml -e rings=1,3     # only rings 1 and 3
+#
+# The output holds host names and paths; it is for operators, not for
+# publishing (run_tests.py/publish.py are the redacted path). The commands
+# below are read-only queries whose raw output is the point of this playbook.
+- name: Dump the layered-defense configuration
+  hosts: microshift_nodes
+  become: true
+  gather_facts: false
+  vars:
+    rings_selected: "{{ (rings | default('1,2,3')) | string | split(',') | map('trim') | list }}"
+    rings_units: [microshift, crio, ovs-vswitchd, ovsdb-server, keepalived]
+    rings_files:
+      "1":
+        - /etc/kubernetes/openshift-workload-pinning
+        - /etc/crio/crio.conf.d/20-microshift-workload-partition.conf
+        - /var/lib/kubelet/cpu_manager_state
+      "2":
+        - /etc/microshift/lvmd.yaml
+    rings_configz:
+      "1": [reservedSystemCPUs, cpuManagerPolicy, cpuManagerReconcilePeriod]
+      "2": [systemReserved, evictionHard, evictionPressureTransitionPeriod, containerLogMaxSize, containerLogMaxFiles]
+    rings_commands:
+      - {ring: "1", argv: [nproc]}
+      - {ring: "1", argv: [lscpu, --extended]}
+      - {ring: "2", argv: [vgs]}
+      - {ring: "2", argv: [lvs, -o, "lv_name,vg_name,pool_lv,lv_size,data_percent,metadata_percent"]}
+      - {ring: "2", argv: [oc, get, sc]}
+      - {ring: "2", argv: [oc, get, pvc, -A]}
+      - {ring: "2", argv: [df, -h, /, /var]}
+      - {ring: "2", argv: [du, -sh, /var/lib/microshift, /var/lib/containers, /var/log/pods]}
+      - {ring: "2", argv: [oc, get, node, -o, "jsonpath={.items[0].status.capacity}{'\\n'}{.items[0].status.allocatable}{'\\n'}"]}
+      - {ring: "2", argv: [oc, get, node, -o, "jsonpath={range .items[0].status.conditions[*]}{.type}={.status}  {end}{'\\n'}"]}
+      - {ring: "3", argv: [oc, -n, dotnet-buggy-app, describe, "limitrange,resourcequota"]}
+      - {ring: "3", argv: [oc, -n, dotnet-buggy-app, get, networkpolicy, fence, -o, "jsonpath={.spec}"]}
+      - ring: "3"
+        argv:
+          - oc
+          - -n
+          - dotnet-buggy-app
+          - get
+          - pods
+          - -o
+          - >-
+            custom-columns=POD:.metadata.name,PHASE:.status.phase,QOS:.status.qosClass,RESTARTS:.status.containerStatuses[0].restartCount,LAST:.status.containerStatuses[0].lastState.terminated.reason,EXIT:.status.containerStatuses[0].lastState.terminated.exitCode
+      - ring: "3"
+        argv: [oc, -n, dotnet-buggy-app, get, deploy, dotnet-buggy-app, -o, "jsonpath={.spec.template.spec.containers[0].resources}"]
+      - {ring: "3", argv: [oc, -n, opcua-plc, get, pods]}
+      - {ring: "3", argv: [oc, -n, replicated-store, get, pods]}
+    rings_unit_props: [Id, CPUAffinity, MainPID, MemoryMax, MemoryHigh, ProtectSystem, ProtectHome, PrivateTmp]
+    # Per ring (rings_r, set by each Show task):
+    rings_configz_show: >-
+      {{ (rings_configz_raw.stdout | from_json).kubeletconfig | dict2items
+         | selectattr('key', 'in', rings_configz[rings_r]) | items2dict }}
+    rings_files_show: >-
+      {{ dict(rings_ring_files | map(attribute='item') | zip(rings_ring_files | map(attribute='content') | map('b64decode'))) }}
+    rings_ring_files: >-
+      {{ rings_file.results | selectattr('content', 'defined') | selectattr('item', 'in', rings_files[rings_r]) | list }}
+    rings_commands_show: >-
+      {{ dict(rings_ring_cmds | map(attribute='item.argv') | map('join', ' ') | zip(rings_ring_cmds | map(attribute='stdout_lines'))) }}
+    rings_ring_cmds: "{{ rings_cmd.results | selectattr('item.ring', 'equalto', rings_r) | list }}"
+  environment:
+    KUBECONFIG: /var/lib/microshift/resources/kubeadmin/kubeconfig
+  tasks:
+    - name: Read the platform units (CPU affinity, main PID, memory limits)
+      when: "'1' in rings_selected"
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+      loop: "{{ rings_units }}"
+      register: rings_unit
+      failed_when: false
+
+    - name: Read the effective CPU affinity of the running platform processes
+      when: "'1' in rings_selected"
+      ansible.builtin.command:  # noqa: command-instead-of-module -- read-only; no module reports a process's CPU affinity
+        argv: [taskset, -cp, "{{ item.status.MainPID }}"]
+      loop: "{{ rings_unit.results | selectattr('status', 'defined') | rejectattr('status.MainPID', 'in', ['0', 0]) | list }}"
+      loop_control:
+        label: "{{ item.item }}"
+      register: rings_affinity
+      changed_when: false
+      failed_when: false
+
+    - name: Find the CPU affinity drop-ins
+      when: "'1' in rings_selected"
+      ansible.builtin.find:
+        paths: /etc/systemd/system
+        patterns: 10-cpuaffinity.conf
+        recurse: true
+      register: rings_dropins
+
+    - name: Read the ring files
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop: "{{ rings_selected | map('extract', rings_files) | select('defined') | flatten }}"
+      register: rings_file
+      failed_when: false
+
+    - name: Read the live kubelet configuration (configz)
+      when: rings_selected | intersect(['1', '2']) | length > 0
+      block:
+        - name: Find the node name
+          ansible.builtin.command:  # noqa: command-instead-of-module -- read-only cluster query on the node
+            argv: [oc, get, nodes, -o, "jsonpath={.items[0].metadata.name}"]
+          register: rings_node
+          changed_when: false
+
+        - name: Read configz
+          ansible.builtin.command:  # noqa: command-instead-of-module -- read-only cluster query on the node
+            argv: [oc, get, --raw, "/api/v1/nodes/{{ rings_node.stdout }}/proxy/configz"]
+          register: rings_configz_raw
+          changed_when: false
+
+    - name: Run the ring queries
+      ansible.builtin.command:  # noqa: command-instead-of-module -- read-only queries; their raw output is what this playbook shows
+        argv: "{{ item.argv }}"
+      loop: "{{ rings_commands | selectattr('ring', 'in', rings_selected) | list }}"
+      loop_control:
+        label: "{{ item.argv | join(' ') }}"
+      register: rings_cmd
+      changed_when: false
+      failed_when: false
+
+    # Each dump is a dict: path or command -> content or output lines.
+    - name: Show ring 1 (CPU partitioning, platform on reserved CPUs)
+      when: "'1' in rings_selected"
+      vars:
+        rings_r: "1"
+      ansible.builtin.debug:
+        msg:
+          units: >-
+            {{ rings_unit.results | selectattr('status', 'defined') | map(attribute='status') | map('dict2items')
+               | map('selectattr', 'key', 'in', rings_unit_props) | map('items2dict') | list }}
+          affinity: "{{ rings_affinity.results | map(attribute='stdout', default='') | list }}"
+          dropins: "{{ rings_dropins.files | map(attribute='path') | list }}"
+          configz: "{{ rings_configz_show }}"
+          files: "{{ rings_files_show }}"
+          commands: "{{ rings_commands_show }}"
+
+    - name: Show ring 2 (storage isolation and eviction tripwires)
+      when: "'2' in rings_selected"
+      vars:
+        rings_r: "2"
+      ansible.builtin.debug:
+        msg:
+          configz: "{{ rings_configz_show }}"
+          files: "{{ rings_files_show }}"
+          commands: "{{ rings_commands_show }}"
+
+    - name: Show ring 3 (namespace fence, dotnet-buggy-app)
+      when: "'3' in rings_selected"
+      vars:
+        rings_r: "3"
+      ansible.builtin.debug:
+        msg:
+          commands: "{{ rings_commands_show }}"

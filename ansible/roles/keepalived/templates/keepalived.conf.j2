@@ -8,7 +8,7 @@ global_defs {
 }
 
 vrrp_script {{ keepalived_check_name }} {
-    script "/usr/libexec/keepalived/microshift_check.sh"
+    script "/usr/libexec/keepalived/microshift_check.py"
     interval {{ keepalived_check_interval }}
     timeout {{ keepalived_check_interval - 1 if keepalived_check_interval > 1 else 1 }}
     fall 1
@@ -18,7 +18,7 @@ vrrp_script {{ keepalived_check_name }} {
 
 # Re-sends the VRRP state to the replicated store; always exits 0.
 vrrp_script app_role_sync {
-    script "/usr/libexec/keepalived/app_role_sync.sh"
+    script "/usr/libexec/keepalived/app_role_sync.py"
     interval 2
     timeout 2
 }
@@ -62,9 +62,9 @@ vrrp_instance VI_{{ vip.name }} {
 {% endif %}
     }
 {% if vip.app_notify | default(false) %}
-    notify_master "/usr/libexec/keepalived/app_role.sh MASTER"
-    notify_backup "/usr/libexec/keepalived/app_role.sh BACKUP"
-    notify_fault "/usr/libexec/keepalived/app_role.sh FAULT"
+    notify_master "/usr/libexec/keepalived/app_role.py MASTER"
+    notify_backup "/usr/libexec/keepalived/app_role.py BACKUP"
+    notify_fault "/usr/libexec/keepalived/app_role.py FAULT"
 {% endif %}
 }
 {% endfor %}

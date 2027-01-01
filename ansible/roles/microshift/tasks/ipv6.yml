@@ -14,12 +14,13 @@
 
 - name: Read default kernel arguments
   when: not (os_image_mode | default(false))
-  ansible.builtin.command: grubby --info=DEFAULT
+  ansible.builtin.command: grubby --info=DEFAULT  # noqa: command-instead-of-module -- no module reads or edits kernel arguments
   register: microshift_grubby
   changed_when: false
 
 - name: Remove the ipv6.disable kernel argument
-  ansible.builtin.command: grubby --update-kernel=ALL --remove-args=ipv6.disable=1
+  ansible.builtin.command:  # noqa: command-instead-of-module -- no module edits kernel arguments
+    cmd: grubby --update-kernel=ALL --remove-args=ipv6.disable=1
   when:
     - not (os_image_mode | default(false))
     - "'ipv6.disable=1' in microshift_grubby.stdout or 'ipv6.disable=1' in ansible_cmdline | string"
@@ -32,5 +33,11 @@
   when: microshift_ipv6_karg is changed  # noqa: no-handler -- must happen before MicroShift starts
 
 - name: Apply IPv6 sysctls after boot
-  ansible.builtin.command: sysctl -p /etc/sysctl.d/99-disable-ipv6.conf
-  changed_when: false
+  ansible.posix.sysctl:
+    name: "{{ item }}"
+    value: "1"
+    sysctl_file: /etc/sysctl.d/99-disable-ipv6.conf
+    sysctl_set: true
+  loop:
+    - net.ipv6.conf.all.disable_ipv6
+    - net.ipv6.conf.default.disable_ipv6

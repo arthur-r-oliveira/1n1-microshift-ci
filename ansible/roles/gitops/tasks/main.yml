@@ -1,14 +1,9 @@
 ---
-- name: List enabled repositories
-  when: not (os_image_mode | default(false))
-  ansible.builtin.command: subscription-manager repos --list-enabled
-  register: gitops_enabled_repos
-  changed_when: false
-
 - name: Enable the GitOps repository
-  ansible.builtin.command: subscription-manager repos --enable {{ gitops_repo }}
-  when: not (os_image_mode | default(false)) and (gitops_repo not in gitops_enabled_repos.stdout)
-  changed_when: true
+  when: not (os_image_mode | default(false))
+  community.general.rhsm_repository:
+    name: "{{ gitops_repo }}"
+    state: enabled
 
 - name: Install microshift-gitops
   when: not (os_image_mode | default(false))
@@ -24,11 +19,12 @@
   when: gitops_pkg is changed  # noqa: no-handler -- Argo CD must exist before the wait below
 
 - name: Wait for Argo CD
-  ansible.builtin.command: >-
-    oc --kubeconfig {{ microshift_kubeconfig }} -n openshift-gitops
-    rollout status statefulset/argocd-application-controller --timeout=30s
-  register: gitops_argo_rollout
-  until: gitops_argo_rollout.rc == 0
-  retries: 40
-  delay: 15
-  changed_when: false
+  ansible.builtin.include_role:
+    name: k8s
+    tasks_from: wait
+  vars:
+    k8s_wait_kind: StatefulSet
+    k8s_wait_name: argocd-application-controller
+    k8s_wait_namespace: openshift-gitops
+    k8s_wait_retries: 120
+    k8s_wait_delay: 15

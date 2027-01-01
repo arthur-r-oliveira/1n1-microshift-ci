@@ -1,0 +1,46 @@
+#!/usr/bin/python3 -sS
+# Managed by Ansible (1n1-microshift-ci).
+# vrrp_script run every 2 s: re-send the last VRRP state to the local
+# replicated store and OPC-UA PLC (covers pod restarts and missed hooks).
+# Always exits 0, so it can never affect the VRRP state itself. Timeouts as
+# the earlier curl calls (--connect-timeout 0.3 -m 0.5).
+import http.client
+import sys
+import time
+
+HOST = "{{ ansible_default_ipv4.address }}"
+PORTS = ({{ plc_role_nodeport }}, {{ store_nodeport }})  # PLC first: its role lease needs timely renewals
+STATE_FILE = "{{ keepalived_role_state_file | default('/run/keepalived-app-role') }}"
+CONNECT_S, TOTAL_S = 0.3, 0.5
+
+
+def put_role(port, state, source):
+    deadline = time.monotonic() + TOTAL_S
+    conn = http.client.HTTPConnection(HOST, port, timeout=CONNECT_S)
+    try:
+        conn.connect()
+        conn.sock.settimeout(max(0.01, deadline - time.monotonic()))
+        conn.request("PUT", f"/role?source={source}", body=state.encode(),
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        conn.getresponse().read()
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+
+
+def main():
+    try:
+        with open(STATE_FILE) as f:
+            state = f.read().rstrip("\n")
+    except OSError:
+        return
+    for port in PORTS:
+        put_role(port, state, "sync")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        sys.exit(0)

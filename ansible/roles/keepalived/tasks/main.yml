@@ -18,10 +18,11 @@
 
 - name: Install the MicroShift health check script
   # /usr/libexec/keepalived/ carries keepalived_unconfined_script_exec_t,
-  # which lets the script run under SELinux enforcing.
+  # which lets the script run under SELinux enforcing. Python (stdlib only,
+  # RHEL's /usr/bin/python3): no shell scripts in this repository.
   ansible.builtin.template:
-    src: microshift_check.sh.j2
-    dest: /usr/libexec/keepalived/microshift_check.sh
+    src: microshift_check.py.j2
+    dest: /usr/libexec/keepalived/microshift_check.py
     owner: root
     group: root
     mode: "0755"
@@ -35,7 +36,13 @@
     group: root
     mode: "0755"
     setype: keepalived_unconfined_script_exec_t
-  loop: [app_role.sh, app_role_sync.sh]
+  loop: [app_role.py, app_role_sync.py]
+
+- name: Remove the shell versions of the hooks (before the Python rewrite)
+  ansible.builtin.file:
+    path: "/usr/libexec/keepalived/{{ item }}"
+    state: absent
+  loop: [microshift_check.sh, app_role.sh, app_role_sync.sh]
 
 - name: Write keepalived.conf
   ansible.builtin.template:
