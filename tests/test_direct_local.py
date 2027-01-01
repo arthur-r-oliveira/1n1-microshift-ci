@@ -72,6 +72,19 @@ class Islands:
     def acked_on(self, client, node, since):
         return any(a[1] == node and a[0] >= since for a in self.clients[client].data()["acked"].values())
 
+    def settled(self):
+        """Both clients writing to the MASTER (node01) and the journals in step;
+        returns each node's setpoint-conflict count at that point. Right after
+        start_clients a client may have written to its own island's node before
+        its cross-link session was up: writes concurrent with the other
+        island's, which count as conflicts once merged (FAILURES.md #40)."""
+        t = time.time()
+        wait_for(lambda: all(self.acked_on(c, "node01", t) for c in self.clients), "both clients on node01")
+        self.converge()
+        for c in self.clients.values():
+            c.resume_writes()
+        return {n: self.status(n)["setpoint_conflicts"] for n in self.port}
+
     def converge(self):
         for c in self.clients.values():
             c.pause_writes()
@@ -188,6 +201,7 @@ def test_replication_cut_only_keeps_one_writer(islands):
     MASTER (highest ServiceLevel), so the islands never diverge."""
     i = islands()
     i.start_clients()
+    before = i.settled()
     i.cut["peer"].touch()
     t0 = time.time()
     wait_for(lambda: time.time() > t0 + 3, "writes during the replication cut")
@@ -197,7 +211,8 @@ def test_replication_cut_only_keeps_one_writer(islands):
         m = opcua_client.dual_metrics(i.clients[c].data(), t0, t1)
         assert set(m["acked_by"]) == {"node01"}, (c, m)
     i.converge()
-    assert i.status("node01")["setpoint_conflicts"] == i.status("node02")["setpoint_conflicts"] == 0
+    # No new conflict from the cut (the lab's T26c gates the same delta).
+    assert {n: i.status(n)["setpoint_conflicts"] for n in i.port} == before
     for c in ("A", "B"):
         assert i.verify(c)["writes_lost"] == 0
 
