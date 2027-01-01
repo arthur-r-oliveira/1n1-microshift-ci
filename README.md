@@ -230,7 +230,7 @@ OPC-UA sessions are long-lived, so RTO includes noticing the broken session and 
 
 ## Lab topology and host prerequisites
 
-Since 19 Nov 2026 the CI lab is the KVM lab on the maintainer's workstation: `lab/kvm/lab.sh` builds it and `lab/kvm/lab.sh runner` makes it the CI runner ([OPERATIONS.md §4, §7](user-docs/OPERATIONS.md)). There the VIP NIC is `eth1` and VG `apps` sits on a second disk. The names below are from the earlier lab.
+Since 19 Nov 2026 the CI lab is the KVM lab on the maintainer's workstation: the playbook `lab/kvm/lab.yml` builds it (tag `up`) and makes it the CI runner (tag `runner`) ([OPERATIONS.md §4, §7](user-docs/OPERATIONS.md)). There the VIP NIC is `eth1` and VG `apps` sits on a second disk. The names below are from the earlier lab.
 
 - Two RHEL 9.8 nodes registered to the Red Hat CDN, with root SSH access from the runner.
 - **Management NIC** (`ens192`) carries SSH, VRRP adverts and MicroShift's `br-ex`.
@@ -243,7 +243,7 @@ Since 19 Nov 2026 the CI lab is the KVM lab on the maintainer's workstation: `la
 
 ## Setup (once)
 
-1. **Self-hosted runner** on a host that reaches the nodes (KVM lab: `lab/kvm/lab.sh runner` on the workstation; earlier: a RHEL bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci-setup.sh`: ansible-core 2.20, ansible-lint, yamllint, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
+1. **Self-hosted runner** on a host that reaches the nodes (KVM lab: `lab/kvm/lab.yml -t runner` on the workstation; earlier: a RHEL bastion VM) running as a non-root user whose SSH key is authorized for root on both nodes. Install `git` and `python3.12`. The workflow builds the pinned toolchain itself (`tools/ci_setup.py`: ansible-core 2.20, ansible-lint, yamllint, the Python `kubernetes` client, collections from `ansible/requirements.yml`, cached in `~/.cache/1n1-ci`). The runner also needs `kubectl` or `kustomize` on its PATH (the kustomize lookup of `APP_DEPLOY_METHOD=direct`) and must reach port 6443 on both nodes: the `kubernetes.core` tasks run on the runner, with each node's kubeconfig copied to `~/.cache/1n1-ci/kube/`. Register it with the label `ushift-lab` and run it as a service. With SELinux enforcing, label `runsvc.sh` as `bin_t` (`semanage fcontext -a -t bin_t '<runner-dir>/runsvc\.sh'; restorecon`).
 2. **Repo secrets** (masked in logs): `NODE0_HOST`, `NODE1_HOST`, `VIP_ADDRESS` (VIP1), optional `VIP2_ADDRESS`, `PULL_SECRET` (from console.redhat.com/openshift/install/pull-secret) and `ARGOCD_REPO_SSH_KEY`: the private key of a **read-only deploy key** on this repo, which Argo CD on each node uses to clone over SSH (works for private and public repos).
 3. **Repo variables** (optional): `VIP2_ENABLED`, `VIP_INTERFACE` (default `ens224`; KVM lab `eth1`), `APP_DEPLOY_METHOD=direct` to skip Argo CD, `BUGGY_APP_ENABLED=true` to deploy the runaway app T25 needs, `WORKLOAD_PARTITIONING` (default `true`).
 4. **Pages**: Settings → Pages → deploy from branch `gh-pages` / root (the first run creates the branch), or `gh api -X POST repos/<owner>/<repo>/pages -f 'source[branch]=gh-pages' -f 'source[path]=/'`. Each publish force-pushes `gh-pages`, which triggers GitHub's `pages-build-deployment`. The publish job also copies the site to `/var/www/1n1-dashboard` on the runner host if that directory exists (override with the `LAB_DASHBOARD_DIR` repo variable).
@@ -281,7 +281,7 @@ python3 tools/publish.py results/results.json site && python3 -m http.server -d 
 
 ### Local KVM lab
 
-`lab/kvm/lab.sh` builds the same two-node lab as RHEL 9.8 VMs on a KVM workstation, then deploys, tests and serves the dashboard on `127.0.0.1`. See [OPERATIONS.md §7](user-docs/OPERATIONS.md). For image-mode (bootc) nodes, see [IMAGE-MODE.md](user-docs/IMAGE-MODE.md).
+`lab/kvm/lab.yml` builds the same two-node lab as RHEL 9.8 VMs on a KVM workstation, then deploys and tests; the results go to a local site served on `127.0.0.1`. See [OPERATIONS.md §7](user-docs/OPERATIONS.md). For image-mode (bootc) nodes, see [IMAGE-MODE.md](user-docs/IMAGE-MODE.md).
 
 ## Contributing and license
 
