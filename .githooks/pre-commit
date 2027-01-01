@@ -1,3 +1,8 @@
-#!/bin/sh
-# Enable with: git config core.hooksPath .githooks
-exec python3 tools/secret_scan.py --staged
+#!/usr/bin/env python3
+"""Secret scan of the staged changes. Enable with: git config core.hooksPath .githooks"""
+import os
+import sys
+from pathlib import Path
+
+scan = Path(__file__).resolve().parent.parent / "tools" / "secret_scan.py"
+os.execv(sys.executable, [sys.executable, str(scan), "--staged"])
