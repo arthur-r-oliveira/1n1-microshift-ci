@@ -207,11 +207,16 @@ def test_plc_split_brain(lab, mode, a_writes, b_writes):
     write(a, [100 + i for i in range(3)])
     lab.split()
     put_role(rb, "MASTER")
-    # Promotion first tries to catch up from the (unreachable) peer: CATCHING_UP until it gives up.
+    # Single-writer promotion first tries to catch up from the (unreachable) peer:
+    # CATCHING_UP until it gives up. Islands promotes at once.
     wait_for(lambda: get(rb, "/status")["role"] == "ACTIVE", "node02 serving during the split")
     write(a, [1000 + i for i in range(a_writes)])
     time.sleep(0.05)
     write(b, [2000 + i for i in range(b_writes)])  # written last: wins the LWW setpoint
+    if mode == "islands":
+        # node02 counts on its 100 ms process tick while ACTIVE; on a loaded
+        # runner the heal could otherwise come before its first increment.
+        wait_for(lambda: get(rb, "/status")["counts"].get("node02", 0) > 0, "node02 counting during the split")
     s1, s2 = get(ra, "/status"), get(rb, "/status")
     assert s1["role"] == s2["role"] == "ACTIVE"  # both islands serve during the split
     lab.heal()

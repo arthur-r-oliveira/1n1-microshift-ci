@@ -913,6 +913,9 @@ function renderOvTiles() {
     statTile("OPC-UA failover RTO, median", quantile(runs.map((r) => r.opcua_rto_failover_s), 0.5)?.toFixed(2), "s",
       `node loss: median ${quantile(runs.map((r) => r.opcua_rto_nodeloss_s), 0.5)?.toFixed(2) ?? "—"} s · RPO ${
         quantile(runs.map((r) => r.opcua_rpo_nodeloss_s), 0.5)?.toFixed(1) ?? "—"} s`),
+    statTile("Direct client switch, median", quantile(runs.map((r) => r.direct?.gap_s), 0.5)?.toFixed(2), "s",
+      `T26 node loss, island client · same event via VIP: ${
+        quantile(runs.map((r) => r.direct?.vip_rto_s), 0.5)?.toFixed(2) ?? "—"} s`),
     statTile("Lost acknowledged writes", lostRuns.length ? lost : null, "",
       `stateful store, ${lostRuns.length} runs`, lostRuns.length ? (lost === 0 ? "pass" : "fail") : null),
     statTile("Last run", last ? `#${last.run_number || last.run_id}` : null, "",

@@ -120,3 +120,41 @@ buggy_nodeport: 30881
 # (higher epoch / current active wins, the other side's writes are discarded)
 # or islands (both sides keep serving their own segment; union merge on heal).
 replication_mode: "{{ lookup('ansible.builtin.env', 'REPLICATION_MODE') | default('single-writer', true) }}"
+
+# Extra lab networks for client-side failover (T26; lab/kvm/lab.sh nets):
+# replication between the nodes, and one client network per island. Each is
+# a NIC name plus a /24 prefix (the first three octets); node01 gets .11 and
+# node02 .12. A network whose variables are unset is skipped, so labs without
+# them keep replication on the management network.
+lab_nets:
+  - name: repl
+    interface: "{{ lookup('ansible.builtin.env', 'REPL_IF') }}"
+    prefix: "{{ lookup('ansible.builtin.env', 'REPL_NET') }}"
+  - name: isla
+    interface: "{{ lookup('ansible.builtin.env', 'ISLAND_A_IF') }}"
+    prefix: "{{ lookup('ansible.builtin.env', 'ISLAND_A_NET') }}"
+  - name: islb
+    interface: "{{ lookup('ansible.builtin.env', 'ISLAND_B_IF') }}"
+    prefix: "{{ lookup('ansible.builtin.env', 'ISLAND_B_NET') }}"
+lab_nets_active: "{{ lab_nets | selectattr('interface') | selectattr('prefix') | list }}"
+lab_net_octet: {node01: 11, node02: 12}
+# Replication peer address: the peer's repl address when that network exists.
+lab_repl: "{{ lab_nets_active | selectattr('name', 'equalto', 'repl') | list }}"
+
+# PRP (IEC 62439-3, role prp): prp0, a kernel hsr device in PRP mode over two
+# NICs on independent LANs (lab/kvm/lab.sh nets: prpa, prpb). Every frame goes
+# out on both; the receiver keeps the first copy. On by default when the NICs
+# and prefix are set; PRP_ENABLED=false skips it. prp0 carries only T27's own
+# traffic (the shadow VRRP instance below and a ping stream): VRRP and
+# replication stay where KCS 7127121 puts them. node01 gets .11 and node02 .12
+# in PRP_NET (lab_net_octet), no gateway.
+prp_enabled: "{{ lookup('ansible.builtin.env', 'PRP_ENABLED') | default('true', true) | bool }}"
+prp_interface: prp0
+prp_ports:
+  - "{{ lookup('ansible.builtin.env', 'PRP_IF_A') }}"
+  - "{{ lookup('ansible.builtin.env', 'PRP_IF_B') }}"
+prp_net: "{{ lookup('ansible.builtin.env', 'PRP_NET') }}"
+prp_active: "{{ prp_enabled | bool and (prp_ports | select | list | length) == 2 and (prp_net | length) > 0 }}"
+# Shadow VRRP instance on prp0 (keepalived.conf.j2, T27): same timers as the
+# VIP instances, its own VRID and a VIP (.10) inside PRP_NET, no health check.
+prp_vrid: 60

@@ -50,6 +50,20 @@
 - name: Deploy the workloads directly
   when: app_deploy_method == 'direct'
   block:
+    # A node deployed through Argo CD before keeps its Applications, which
+    # resync from git and undo the direct apply (FAILURES.md #37). They carry
+    # no finalizer, so deleting them leaves the running workloads alone.
+    - name: Remove Argo CD Applications left by an earlier argocd deploy
+      ansible.builtin.command: >-
+        oc --kubeconfig {{ microshift_kubeconfig }} -n openshift-gitops
+        delete applications.argoproj.io --ignore-not-found
+        {{ (app_workloads | map(attribute='name') | list + ['dotnet-buggy-app']) | unique | join(' ') }}
+      register: app_argo_cleanup
+      changed_when: "'deleted' in app_argo_cleanup.stdout"
+      failed_when:
+        - app_argo_cleanup.rc != 0
+        - "\"doesn't have a resource type\" not in app_argo_cleanup.stderr"
+
     - name: Copy manifests
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../apps/{{ item }}/"

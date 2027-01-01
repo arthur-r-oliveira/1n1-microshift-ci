@@ -80,11 +80,17 @@ class Ctx:
         self.timelines = {}
         self.logs = {}  # event -> keepalived journals + probe transitions
         self.node_ip = {}  # host -> management IP (direct NodePort access)
+        # Extra lab networks (lab/kvm/lab.sh nets): host -> address on each.
+        # Replication runs on "repl" when it exists; "isla"/"islb" carry T26's island clients.
+        # "prp": prp0 (role prp), which carries only T27's own traffic.
+        self.net_ip = {"repl": {}, "isla": {}, "islb": {}, "prp": {}}
         self.event_hook = None  # optional: t_client -> (summary lines, transition lines)
         self.store = {}  # stateful use case summary for the dashboard
         self.opcua = {}  # OPC-UA scenarios: RTO/RPO per scenario
         self.mode = env("REPLICATION_MODE", "single-writer")  # split-brain reconciliation under test
         self.splitbrain = {}  # T24 summary
+        self.direct = {}  # T26 summary (client-side failover)
+        self.prp = {}  # T27 summary (PRP LAN cuts, shadow VRRP instance + ping stream)
         self.events = []  # (name, t_client) of every disruption, for the resource charts
         self.latency = {"store_write": [], "plc_write": []}  # client-side round trips (ms)
         self.keepalived_conf = {}  # what T03 found rendered: LVS block present, config hash
@@ -133,11 +139,18 @@ def node_now(host):
     return float(out(host, "date +%s.%N"))
 
 
-def journal(host, since, unit="keepalived"):
-    """Journal lines of `unit` since node-local epoch `since`, as (epoch, text)."""
+PRP_INSTANCE = "(VI_PRP)"  # keepalived's shadow instance on prp0 (T27)
+
+
+def journal(host, since, unit="keepalived", include_prp=False):
+    """Journal lines of `unit` since node-local epoch `since`, as (epoch, text).
+    Lines of the shadow PRP instance are left out unless asked for: every other
+    test reads state changes of the VIP instances only."""
     so = out(host, f"journalctl -u {unit} --since @{int(since) - 1} -o short-unix --no-pager")
     lines = []
     for ln in so.splitlines():
+        if PRP_INSTANCE in ln and not include_prp:
+            continue
         parts = ln.split(" ", 1)
         try:
             lines.append((float(parts[0]), parts[1] if len(parts) > 1 else ""))
@@ -762,14 +775,12 @@ def t17_store_partition(ctx, prober):
         return result("T17", "Replication link loss: keep accepting, then catch up", "", "-", "skip",
                       "store roles not settled")
     w = store_client.Writer(ctx.vip, rate=20).start()
-    rules = []
-    for h, peer in ((ctx.node0, ctx.node1), (ctx.node1, ctx.node0)):
-        rule = f"PREROUTING -p tcp -s {ctx.node_ip[peer]} --dport 30500 -j DROP"
-        rules.append((h, rule))
     t0 = time.time()
-    for h, rule in rules:
-        out(h, f"systemd-run --unit=ci-partition-{int(t0)} /bin/sh -c "
-               f"'iptables -t raw -I {rule}; sleep 20; iptables -t raw -D {rule}'")
+    for h, peer in ((ctx.node0, ctx.node1), (ctx.node1, ctx.node0)):
+        rules = [f"PREROUTING -p tcp -s {ip} --dport 30500 -j DROP" for ip in peer_ips(ctx, peer)]
+        add = "; ".join(f"iptables -t raw -I {r}" for r in rules)
+        dele = "; ".join(f"iptables -t raw -D {r}" for r in rules)
+        out(h, f"systemd-run --unit=ci-partition-{int(t0)} /bin/sh -c '{add}; sleep 20; {dele}'")
     max_lag = 0
     while time.time() - t0 < 22:
         max_lag = max(max_lag, (store_client.stats(ctx.node_ip[ctx.node0]) or {}).get("lag") or 0)
@@ -832,7 +843,19 @@ def opcua_event(ctx, w, name, ev, from_host, to_host, settle=3.0):
     return m
 
 
-def isolate_cmd(iface, peer_ip, seconds, link_down):
+def prp_on(ctx):
+    """prp0 is up with an address on both nodes (role prp)."""
+    return all(h in ctx.net_ip["prp"] for h in (ctx.node0, ctx.node1))
+
+
+def peer_ips(ctx, peer):
+    """Every address replication can reach `peer` on: management, plus the
+    replication network when the lab has one. A cut must cover all of them.
+    prp0 is left out: it carries only T27's shadow traffic."""
+    return [ctx.node_ip[peer]] + ([ctx.net_ip["repl"][peer]] if peer in ctx.net_ip["repl"] else [])
+
+
+def isolate_cmd(iface, peer_ips, seconds, link_down):
     """Timed (systemd-run) cut, applied atomically on one node, of VRRP and of
     PLC/store replication in both directions (inbound from the peer, and pod
     egress to the peer, which passes PREROUTING from the OVN management port),
@@ -843,9 +866,13 @@ def isolate_cmd(iface, peer_ip, seconds, link_down):
     still receives, so the peer takes over after the skew time (~0.6 s) instead
     of the master-down interval (~3.6 s): a planned handoff, not a node loss."""
     ports = "30484,30485,30500"
-    rules = [f"INPUT -p vrrp -s {peer_ip} -j DROP", f"OUTPUT -p vrrp -d {peer_ip} -j DROP",
-             f"-t raw PREROUTING -p tcp -s {peer_ip} -m multiport --dports {ports} -j DROP",
-             f"-t raw PREROUTING -p tcp -d {peer_ip} -m multiport --dports {ports} -j DROP"]
+    # VRRP runs on the management network, replication there or on the repl
+    # network; both are dropped on every address.
+    rules = []
+    for ip in peer_ips:
+        rules += [f"INPUT -p vrrp -s {ip} -j DROP", f"OUTPUT -p vrrp -d {ip} -j DROP",
+                  f"-t raw PREROUTING -p tcp -s {ip} -m multiport --dports {ports} -j DROP",
+                  f"-t raw PREROUTING -p tcp -d {ip} -m multiport --dports {ports} -j DROP"]
     add = "; ".join(f"iptables {r.replace('INPUT', '-I INPUT', 1).replace('OUTPUT', '-I OUTPUT', 1).replace('-t raw PREROUTING', '-t raw -I PREROUTING', 1)}" for r in rules)
     dele = "; ".join(f"iptables {r.replace('INPUT', '-D INPUT', 1).replace('OUTPUT', '-D OUTPUT', 1).replace('-t raw PREROUTING', '-t raw -D PREROUTING', 1)}" for r in rules)
     if link_down:
@@ -912,8 +939,7 @@ def opcua_tests(ctx, prober):
         ensure_baseline(ctx, prober)
         wait_plc_roles(ctx, ctx.node0, 60)
         wait_until(lambda: w.served_by(n0, 3), 60, 0.5)
-        ip0, ip1 = ctx.node_ip[ctx.node0], ctx.node_ip[ctx.node1]
-        ev = disruption(ctx, prober, "opcua-nodeloss", isolate_cmd(ctx.vip_iface, ip1, 20, True),
+        ev = disruption(ctx, prober, "opcua-nodeloss", isolate_cmd(ctx.vip_iface, peer_ips(ctx, ctx.node1), 20, True),
                         ctx.node0, ctx.node1)
         m = opcua_event(ctx, w, "opcua-nodeloss", ev, ctx.node0, ctx.node1)
         # A silent loss means Node 02 heard no priority-0 advert and waited out
@@ -945,10 +971,11 @@ def opcua_tests(ctx, prober):
         ensure_baseline(ctx, prober)
         wait_plc_roles(ctx, ctx.node0, 60)
         t0 = time.time()
-        for h, peer_ip in ((ctx.node0, ip1), (ctx.node1, ip0)):
-            rule = f"PREROUTING -p tcp -s {peer_ip} --dport 30484 -j DROP"
-            out(h, f"systemd-run --unit=ci-plc-cut-{int(t0)} /bin/sh -c "
-                   f"'iptables -t raw -I {rule}; sleep 20; iptables -t raw -D {rule}'")
+        for h, peer in ((ctx.node0, ctx.node1), (ctx.node1, ctx.node0)):
+            rules = [f"PREROUTING -p tcp -s {ip} --dport 30484 -j DROP" for ip in peer_ips(ctx, peer)]
+            add = "; ".join(f"iptables -t raw -I {r}" for r in rules)
+            dele = "; ".join(f"iptables -t raw -D {r}" for r in rules)
+            out(h, f"systemd-run --unit=ci-plc-cut-{int(t0)} /bin/sh -c '{add}; sleep 20; {dele}'")
         max_lag = 0
         while time.time() - t0 < 22:
             s0 = plc_status(ctx, ctx.node0) or {}
@@ -1048,12 +1075,15 @@ def t23_plc_app_failure(ctx, prober, w):
 
 # ---------------------------------------------------------- split brain
 
-def split_cmd(peer_ip, seconds):
+def split_cmd(peer_ips, seconds):
     """Timed full cut of all traffic with the peer, on one node: host INPUT/OUTPUT
     (VRRP, SSH, everything) plus raw PREROUTING both ways (pod traffic to and from
-    the peer's NodePorts)."""
-    rules = [f"INPUT -s {peer_ip} -j DROP", f"OUTPUT -d {peer_ip} -j DROP",
-             f"PREROUTING -t raw -s {peer_ip} -j DROP", f"PREROUTING -t raw -d {peer_ip} -j DROP"]
+    the peer's NodePorts), on each of the peer's addresses (management and
+    replication network)."""
+    rules = []
+    for ip in peer_ips:
+        rules += [f"INPUT -s {ip} -j DROP", f"OUTPUT -d {ip} -j DROP",
+                  f"PREROUTING -t raw -s {ip} -j DROP", f"PREROUTING -t raw -d {ip} -j DROP"]
     def ipt(op, r):
         chain, rest = r.split(" ", 1)
         table = "-t raw " if "-t raw" in rest else ""
@@ -1090,7 +1120,8 @@ def splitbrain_tests(ctx, prober):
         t_node_split = node_now(ctx.node0)
         t_split = time.time()
         with concurrent.futures.ThreadPoolExecutor(2) as ex:  # both nodes at the same moment
-            list(ex.map(lambda hp: out(hp[0], split_cmd(hp[1], seconds)), ((ctx.node0, ip1), (ctx.node1, ip0))))
+            list(ex.map(lambda hp: out(hp[0], split_cmd(peer_ips(ctx, hp[1]), seconds)),
+                        ((ctx.node0, ctx.node1), (ctx.node1, ctx.node0))))
         time.sleep(seconds / 2)
         p0, p1 = plc_status(ctx, ctx.node0) or {}, plc_status(ctx, ctx.node1) or {}
         s0, s1 = store_client.stats(ip0) or {}, store_client.stats(ip1) or {}
@@ -1181,6 +1212,447 @@ def splitbrain_tests(ctx, prober):
                                                                    else "pass")
     return result("T24", f"Split brain for {seconds}s, both islands serve, heal ({ctx.mode})", claim, KCS, status,
                   details, m["reconverged_after_s"], "s", extra={"splitbrain": m})
+
+
+# ------------------------------------------------- client-side failover (T26)
+# Alongside the VIP: one OPC-UA client per island (a small VM, lab/kvm/lab.sh
+# clients) knows both nodes' island addresses and switches on its own (OPC UA
+# non-transparent redundancy, tools/opcua_client.py DualWatcher). Faults are
+# real link cuts on the client and replication paths (virsh domif-setlink on
+# the runner host). Node loss cuts those links of node 01 and isolates its
+# VRRP and VIP NIC as T20 does; management stays up. A frozen VM (virsh
+# suspend) comes back with a stale clock, and stepping it restarts MicroShift
+# (FAILURES.md #38). Metrics come from each client's own clock.
+
+DIRECT_GAP_LIMIT_S = float(env("DIRECT_GAP_LIMIT_S", "1.0"))
+DIRECT_CLAIM = ("Not in the guidance: island clients that know both nodes switch to the survivor themselves "
+                "(OPC UA non-transparent redundancy), alongside the keepalived VIP")
+DIRECT_TITLES = {"T26a": "Direct clients: node 01 loss, island A switches to node 02",
+                 "T26b": "Direct clients: node 01 back, island A returns home",
+                 "T26c": "Direct clients: replication link cut, both stay on one writer",
+                 "T26d": "Direct clients: island split, each island keeps writing, merge on heal"}
+CLIENT_DIR = "/opt/opcua-client"
+
+
+def virsh(*args):
+    r = subprocess.run(["virsh", "-c", env("LIBVIRT_URI", "qemu:///system"), *args],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise RuntimeError(f"virsh {args[0]} failed: {r.stderr.strip()}")
+    return r.stdout
+
+
+def vm_name(ctx, h):
+    return env("NODE0_VM" if h == ctx.node0 else "NODE1_VM") or h.split(".")[0]
+
+
+def vm_mac(vm, net):
+    for line in virsh("domiflist", vm).splitlines()[2:]:
+        f = line.split()
+        if len(f) >= 5 and f[2] == net:
+            return f[4]
+    raise RuntimeError(f"{vm} has no NIC on network {net}")
+
+
+def set_links(cuts, state):
+    """cuts: (vm, libvirt network name or the NIC's MAC)."""
+    for vm, nic in cuts:
+        virsh("domif-setlink", vm, nic if ":" in nic else vm_mac(vm, nic), state)
+
+
+class RemoteDual:
+    """A DualWatcher running on an island's client VM, driven over SSH."""
+
+    def __init__(self, host, endpoints, home, first_value, tag):
+        self.host, self.endpoints, self.home, self.first, self.tag = host, endpoints, home, first_value, tag
+        self.dir = f"/var/tmp/ci-dual-{tag}"
+        self.data = None
+
+    def start(self):
+        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", str(REPO / "tools/opcua_client.py"),
+                            f"root@{self.host}:{CLIENT_DIR}/opcua_client.py"], capture_output=True, text=True, timeout=60)
+        if r.returncode:
+            raise RuntimeError(f"client {self.tag}: copy failed: {r.stderr.strip()}")
+        eps = ",".join(f"{k}={v}" for k, v in self.endpoints.items())
+        out(self.host, f"rm -rf {self.dir}; systemd-run --unit=ci-dual-{self.tag}-{int(time.time())} --collect "
+                       f"{CLIENT_DIR}/bin/python {CLIENT_DIR}/opcua_client.py dual --endpoints {eps} "
+                       f"--home {self.home} --first-value {self.first} --state-dir {self.dir}")
+        return self
+
+    def status(self):
+        rc, so, _ = ssh(self.host, f"cat {self.dir}/status.json 2>/dev/null", 15)
+        try:
+            return json.loads(so) if rc == 0 and so else {}
+        except ValueError:
+            return {}
+
+    def offset(self):
+        """Client clock minus runner clock, from a round trip (error < half the RTT)."""
+        t0 = time.time()
+        ct = float(out(self.host, "date +%s.%N"))
+        return ct - (t0 + time.time()) / 2
+
+    def pause(self):
+        out(self.host, f"touch {self.dir}/pause")
+
+    def resume(self):
+        out(self.host, f"rm -f {self.dir}/pause")
+
+    def stop(self):
+        ssh(self.host, f"touch {self.dir}/stop", 15)
+        if wait_until(lambda: ssh(self.host, f"test -s {self.dir}/data.json", 15)[0] == 0, 30, 0.5):
+            self.data = json.loads(out(self.host, f"cat {self.dir}/data.json"))
+        return self.data
+
+
+def direct_tests(ctx, prober):
+    ids = list(DIRECT_TITLES)
+    hosts = {"A": env("CLIENT_A_HOST"), "B": env("CLIENT_B_HOST")}
+    missing = [v for v in ("CLIENT_A_HOST", "CLIENT_B_HOST", "REPL_IF", "ISLAND_A_IF", "ISLAND_B_IF") if not env(v)]
+    no_ip = [f"{n}/{ctx.names[h]}" for n in ("repl", "isla", "islb") for h in (ctx.node0, ctx.node1)
+             if h not in ctx.net_ip[n]]
+    if opcua_client is None or missing or no_ip:
+        why = ("asyncua not installed on the runner" if opcua_client is None else
+               f"needs the island clients and lab networks (lab/kvm/lab.sh nets, clients): unset {', '.join(missing)}"
+               if missing else f"no address on {', '.join(no_ip)} (role lab_nets)")
+        return [result(i, DIRECT_TITLES[i], DIRECT_CLAIM, "-", "skip", why) for i in ids]
+    loss_s, cut_s = int(env("DIRECT_LOSS_S", "20")), int(env("DIRECT_CUT_S", "30"))
+    net = env("LAB_NET", "ushift")
+    vm0, vm1 = vm_name(ctx, ctx.node0), vm_name(ctx, ctx.node1)
+    n0, n1 = ctx.names[ctx.node0], ctx.names[ctx.node1]
+    ensure_baseline(ctx, prober)
+    if not wait_plc_roles(ctx, ctx.node0, 60):
+        raise RuntimeError("PLC roles not settled: " + "; ".join(plc_lines(ctx)))
+    port = 30484
+    eps = {k: {"node01": f"{ctx.net_ip[x][ctx.node0]}:{port}", "node02": f"{ctx.net_ip[x][ctx.node1]}:{port}"}
+           for k, x in (("A", "isla"), ("B", "islb"))}
+    # Write ids are idempotent on the PLC, so they must be new on every run: a
+    # lab that isn't torn down between runs keeps its journals, and repeated
+    # ids would be no-ops (no conflicts, "0 lost" by default; FAILURES.md #38).
+    # Per run: a base from the clock (10 000 ids per second, ~1 000 used); per
+    # writer: the fraction. Exact in a double (< 2^53).
+    base = (int(time.time()) % 10**7) * 10_000
+    cl = {"A": RemoteDual(hosts["A"], eps["A"], "node01", base + 0.001, "a"),
+          "B": RemoteDual(hosts["B"], eps["B"], "node02", base + 0.002, "b")}
+    vipw = opcua_client.Watcher(ctx.vip, first_value=base + 0.003).start()
+    win, conf, vip_m = {}, {}, {}
+    all_cuts = [(vm, f"{net}-{x}") for vm in (vm0, vm1) for x in ("repl", "isla", "islb")]
+    # Node 01 lost to everyone. Its island and replication links are cut on the
+    # host; VRRP is cut as in T20 (isolate_cmd: VRRP dropped before the VIP NIC
+    # goes down, timed, self-restoring), or keepalived's FAULT advert reaches
+    # node 02 over the management NIC and the takeover is a planned one.
+    # Management stays up for the runner.
+    loss_cuts = [(vm0, f"{net}-{x}") for x in ("repl", "isla", "islb")]
+
+    def conflicts():
+        # Per node: which side logs a concurrent write depends on which merges
+        # the other's entries first, so a phase's count is the larger delta.
+        return [(plc_status(ctx, h) or {}).get("setpoint_conflicts") or 0 for h in (ctx.node0, ctx.node1)]
+
+    def conflict_delta(k0, k1):
+        if k0 not in conf or k1 not in conf:
+            return 0
+        return max(b - a for a, b in zip(conf[k0], conf[k1]))
+
+    pauses = []  # (paused, resumed), runner clock: writes stop on purpose, not a gap
+
+    def converge():
+        t_pause = time.time()
+        for c in cl.values():
+            c.pause()
+        time.sleep(1.0)  # let in-flight writes land before comparing version vectors
+        ok = wait_until(lambda: (lambda a, b: a.get("vv") == b.get("vv") and a.get("setpoint") == b.get("setpoint")
+                                 and a.get("vv") is not None)(plc_status(ctx, ctx.node0) or {},
+                                                              plc_status(ctx, ctx.node1) or {}), 90, 0.5)
+        for c in cl.values():
+            c.resume()
+        pauses.append((t_pause, time.time()))
+        return ok
+
+    def ack_after(k, node, t):
+        s = cl[k].status()
+        return s.get("last_target") == node and (s.get("last_ack") or 0) - off[k] > t
+
+    try:
+        for c in cl.values():
+            c.start()
+        for k, c in cl.items():
+            if not wait_until(lambda c=c: (lambda s: bool(s.get("up")) and all(s["up"].values())
+                                           and s.get("acks", 0) > 0)(c.status()), 90, 0.5):
+                raise RuntimeError(f"client {k}: no sessions on both nodes: {c.status()}")
+        off = {k: c.offset() for k, c in cl.items()}
+        wait_until(lambda: vipw.served_by(n0, 3), 60, 0.5)
+
+        # T26a: node 01 lost (all links but management cut), then back (T26b)
+        t_loss = time.time()
+        out(ctx.node0, isolate_cmd(ctx.vip_iface, peer_ips(ctx, ctx.node1), loss_s, link_down=True))
+        set_links(loss_cuts, "down")
+        try:
+            win["switched"] = wait_until(lambda: ack_after("A", "node02", t_loss), 30, 0.3)
+            time.sleep(max(0.0, t_loss + loss_s - time.time()))
+        finally:
+            set_links(loss_cuts, "up")
+        t_resume = time.time()
+        win["T26a"] = (t_loss, t_resume)
+        win["home"] = wait_until(lambda: ack_after("A", "node01", t_resume), 180, 0.5)
+        t_home = time.time()
+        win["T26b"] = (t_resume, t_home + 2)
+        vip_m = vipw.metrics(t_loss, n0, n1)
+        time.sleep(2)
+        win["converged_b"] = converge()
+
+        # T26c: replication link cut, clients still see both nodes
+        ensure_baseline(ctx, prober)
+        wait_plc_roles(ctx, ctx.node0, 60)
+        conf["c0"] = conflicts()
+        t_c0 = time.time()
+        cuts = [(vm0, f"{net}-repl"), (vm1, f"{net}-repl")]
+        set_links(cuts, "down")
+        try:
+            time.sleep(cut_s)
+        finally:
+            set_links(cuts, "up")
+        win["T26c"] = (t_c0, time.time())
+        win["converged_c"] = converge()
+        conf["c1"] = conflicts()
+
+        # T26d: island split: replication and both cross links cut
+        conf["d0"] = conflicts()
+        t_d0 = time.time()
+        cuts = [(vm0, f"{net}-repl"), (vm1, f"{net}-repl"), (vm0, f"{net}-islb"), (vm1, f"{net}-isla")]
+        set_links(cuts, "down")
+        try:
+            time.sleep(cut_s)
+        finally:
+            set_links(cuts, "up")
+        t_d1 = time.time()
+        win["T26d"] = (t_d0, t_d1)
+        win["converged_d"] = converge()
+        win["heal_s"] = round(time.time() - t_d1, 2)
+        conf["d1"] = conflicts()
+    finally:
+        for step in (lambda: set_links(loss_cuts, "up"), lambda: set_links(all_cuts, "up")):
+            try:
+                step()
+            except Exception:
+                pass
+        for c in cl.values():
+            try:
+                c.stop()
+            except Exception:
+                pass
+        vipw.stop()
+        ctx.latency["plc_write"] += vipw.write_ms
+
+    data = {k: c.data for k, c in cl.items()}
+    if not all(data.values()):
+        raise RuntimeError("could not collect the island clients' data")
+    pad = 1.0
+    node01_ids = {e["id"] for e in opcua_client.journal(opcua_hosts(ctx)["node01"])[0]}
+
+    def phase(k, name):
+        a, b = win[name]
+        # Pad the window, but not into the runner's own write pauses (converge).
+        a = max([a - pad] + [r for _, r in pauses if r <= a])
+        b = min([b + pad] + [p for p, _ in pauses if p >= b])
+        d = data[k]
+        mm = opcua_client.dual_metrics(d, a + off[k], b + off[k])
+        acked = {i for i, x in d["acked"].items() if a + off[k] <= x[0] <= b + off[k]}
+        mm["lost"] = len(acked - node01_ids)
+        return mm
+
+    m = {"mode": ctx.mode, "loss_s": loss_s, "cut_s": cut_s, "vip": vip_m,
+         **{f"{ph}_{k}": phase(k, ph) for ph in ("T26a", "T26b", "T26c", "T26d") for k in ("A", "B")},
+         "lost_total": {k: len(set(data[k]["acked"]) - node01_ids) for k in data},
+         "conflicts_c": conflict_delta("c0", "c1"), "conflicts_d": conflict_delta("d0", "d1"),
+         **{k: win.get(k) for k in ("switched", "home", "converged_b", "converged_c", "converged_d", "heal_s")}}
+    ctx.direct = m
+    isl = ctx.mode == "islands"
+
+    def st(ok):
+        return ("pass" if ok else "fail") if isl else "info"
+
+    a, b_ = m["T26a_A"], m["T26b_A"]
+    res = [result("T26a", DIRECT_TITLES["T26a"], DIRECT_CLAIM, "-",
+                  st(m["switched"] and a["write_gap_s"] <= DIRECT_GAP_LIMIT_S and a["acked_by"].get("node02", 0) > 0
+                     and a["lost"] == 0 and m["T26a_B"]["lost"] == 0),
+                  f"{ctx.mode}: node 01 cut off {loss_s}s; island A longest write gap {a['write_gap_s']}s "
+                  f"(read gap {a['read_gap_s']}s), {a['acked_by'].get('node02', 0)} writes on node 02, "
+                  f"{a['write_fails']} failed attempts, lost {a['lost']}; island B write gap "
+                  f"{m['T26a_B']['write_gap_s']}s. Same event through the VIP: RTO {vip_m.get('rto_s')}s, outage "
+                  f"{vip_m.get('outage_s')}s", a["write_gap_s"], "s", DIRECT_GAP_LIMIT_S, extra={"direct": m}),
+           result("T26b", DIRECT_TITLES["T26b"], DIRECT_CLAIM, "-",
+                  st(m["home"] and b_["write_fails"] == 0 and b_["lost"] == 0 and m["converged_b"]),
+                  f"{ctx.mode}: island A back on node 01: {m['home']}; write gap {b_['write_gap_s']}s, "
+                  f"{b_['write_fails']} failed attempts, lost {b_['lost']}; journals converged {m['converged_b']}",
+                  b_["write_gap_s"], "s")]
+    c_a, c_b = m["T26c_A"], m["T26c_B"]
+    one_writer = set(c_a["acked_by"]) <= {"node01"} and set(c_b["acked_by"]) <= {"node01"}
+    res.append(result("T26c", DIRECT_TITLES["T26c"], DIRECT_CLAIM, "-",
+                      st(one_writer and m["conflicts_c"] == 0 and c_a["lost"] + c_b["lost"] == 0 and m["converged_c"]),
+                      f"{ctx.mode}: replication cut {cut_s}s; writes by node: A {c_a['acked_by']}, B {c_b['acked_by']}; "
+                      f"setpoint conflicts {m['conflicts_c']}; lost A {c_a['lost']}, B {c_b['lost']}; "
+                      f"converged {m['converged_c']}", m["conflicts_c"], "conflicts"))
+    d_a, d_b = m["T26d_A"], m["T26d_B"]
+    res.append(result("T26d", DIRECT_TITLES["T26d"], DIRECT_CLAIM, "-",
+                      st(d_b["write_gap_s"] <= DIRECT_GAP_LIMIT_S and d_b["acked_by"].get("node02", 0) > 0
+                         and d_a["lost"] + d_b["lost"] == 0 and m["converged_d"] and m["conflicts_d"] >= 1),
+                      f"{ctx.mode}: island split {cut_s}s; island B write gap {d_b['write_gap_s']}s, "
+                      f"{d_b['acked_by'].get('node02', 0)} writes on node 02, A {d_a['acked_by'].get('node01', 0)} on "
+                      f"node 01; lost A {d_a['lost']}, B {d_b['lost']}; setpoint conflicts {m['conflicts_d']} "
+                      f"(last write wins); converged {m['converged_d']} {m['heal_s']}s after the heal",
+                      d_b["write_gap_s"], "s", DIRECT_GAP_LIMIT_S))
+    return res
+
+
+# ------------------------------------------------------ PRP LAN cuts (T27)
+# prp0 (role prp) is a kernel hsr device in PRP mode (IEC 62439-3) over two
+# NICs on independent LANs: each frame goes out on both, the receiver keeps the
+# first copy. VRRP and replication stay on the article's paths; prp0 carries
+# its own traffic: a shadow keepalived instance (VI_PRP, same timers as the VIP
+# instances, no health check) and a 100/s ping stream from node01 to node02.
+# Cutting one LAN (virsh domif-setlink on both nodes) must cost neither a
+# VRRP transition nor a packet; cutting both must make the shadow instance
+# react. domif-setlink drops carrier on the node's own ports, so with both
+# down prp0 itself goes down and keepalived puts VI_PRP into FAULT on both
+# nodes (an outage, not MASTER/MASTER). A split needs carrier to stay up,
+# e.g. a switch failing further away, which this cut can't produce.
+# Zero loss alone doesn't prove a cut happened, so the cut port's receive
+# counter must stop while the other one keeps counting.
+
+PRP_CLAIM = ("Not in the guidance: over a PRP pair (IEC 62439-3), VRRP survives the loss of one LAN with no "
+             "transition and no lost packet, so that loss can't cause a split brain")
+PRP_TITLES = {"T27a": "PRP: LAN A cut, no VRRP change, no packet lost",
+              "T27b": "PRP: LAN B cut, no VRRP change, no packet lost",
+              "T27c": "PRP: both LANs cut, VRRP reacts (control)"}
+PRP_PING_INTERVAL_S = 0.01
+
+
+def rx_packets(h, ports):
+    so = out(h, "; ".join(f"cat /sys/class/net/{p}/statistics/rx_packets" for p in ports))
+    return dict(zip(ports, (int(x) for x in so.split())))
+
+
+PING_RE = re.compile(r"(\d+) packets transmitted, (\d+) received(?:, \+(\d+) duplicates)?")
+
+
+def ping_counts(text):
+    """(sent, received, duplicates) from ping's summary line, or None."""
+    m = PING_RE.search(text)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)) if m else None
+
+
+def prp_states(journals, t_from, t_to):
+    """Shadow-instance state changes per node within [t_from, t_to] (node clock)."""
+    return {n: [st for t, st in keepalived_states([(t, m) for t, m in j if PRP_INSTANCE in m]) if t_from <= t <= t_to]
+            for n, j in journals.items()}
+
+
+def prp_vip(ctx):
+    """The shadow instance's VIP: .10 in prp0's /24 (keepalived.conf.j2)."""
+    return ctx.net_ip["prp"][ctx.node0].rsplit(".", 1)[0] + ".10"
+
+
+def prp_master_is_node01(ctx):
+    held = [ssh(h, f"ip -4 -o addr show dev prp0 | grep -qw '{prp_vip(ctx)}'")[0] == 0 for h in (ctx.node0, ctx.node1)]
+    return held == [True, False]
+
+
+def prp_outcome(s0, s1):
+    """What a double-LAN cut did to the shadow instance, from each node's states."""
+    if "MASTER" in s1 and "FAULT" not in s0:
+        return "split (both MASTER)"
+    if "FAULT" in s0 and "FAULT" in s1:
+        return "FAULT on both (prp0 down, no MASTER: an outage, not a split)"
+    return "mixed" if (s0 or s1) else "no reaction"
+
+
+def prp_cut(ctx, name, lans, seconds):
+    """Cut `lans` (prpa/prpb) on both nodes for `seconds` while node01 pings
+    node02 over prp0; return what the shadow instance and the stream saw."""
+    net = env("LAB_NET", "ushift")
+    vms = (vm_name(ctx, ctx.node0), vm_name(ctx, ctx.node1))
+    ports = {"prpa": env("PRP_IF_A"), "prpb": env("PRP_IF_B")}
+    peer = ctx.net_ip["prp"][ctx.node1]
+    cuts = [(vm, f"{net}-{x}") for vm in vms for x in lans]
+    count = int((seconds + 4) / PRP_PING_INTERVAL_S)
+    ping = {}
+
+    def run_ping():
+        # -W 1: a reply later than 1 s counts as lost; the stream starts 1 s
+        # before the cut and ends ~3 s after it.
+        ping["out"] = ssh(ctx.node0, f"ping -q -n -i {PRP_PING_INTERVAL_S} -W 1 -c {count} {peer}",
+                          timeout=seconds + 60)[1]
+
+    if not wait_until(lambda: prp_master_is_node01(ctx), 60, 1):
+        raise RuntimeError(f"{name}: shadow VRRP instance not MASTER on node01 only before the cut")
+    t_node = node_now(ctx.node0)
+    pinger = threading.Thread(target=run_ping, daemon=True)
+    pinger.start()
+    time.sleep(1.0)  # stream running before the cut
+    t0 = time.time()
+    set_links(cuts, "down")
+    rx0 = rx1 = None
+    try:
+        if wait_until(lambda: time.time() > t0 + 1, 5, 0.1):  # clear of the cut's edge
+            rx0 = rx_packets(ctx.node0, list(ports.values()))
+        time.sleep(max(0.0, t0 + seconds - 1 - time.time()))
+        rx1 = rx_packets(ctx.node0, list(ports.values()))
+        time.sleep(max(0.0, t0 + seconds - time.time()))
+    finally:
+        set_links(cuts, "up")
+    t1 = time.time()
+    pinger.join(seconds + 70)
+    counts = ping_counts(ping.get("out", ""))
+    # After the heal node01 keeps or takes back the shadow VIP (preempt).
+    rejoined = wait_until(lambda: prp_master_is_node01(ctx), 30, 0.5)
+    journals = {ctx.names[h]: journal(h, t_node - 2, include_prp=True) for h in (ctx.node0, ctx.node1)}
+    for i, (n, j) in enumerate(journals.items(), 1):
+        save(ctx, f"journal-{name}-node{i:02d}.log", "\n".join(f"{t:.3f} {m}" for t, m in j))
+    ctx.events.append({"name": name, "t": t0})
+    return {"lans_cut": list(lans), "cut_s": seconds,
+            "rx_during_cut": {x: (rx1[p] - rx0[p]) if rx0 and rx1 else None for x, p in ports.items()},
+            "vrrp_changes": prp_states(journals, t_node, t_node + (t1 - t0) + 5),
+            "ping_sent": counts[0] if counts else None, "ping_lost": counts[0] - counts[1] if counts else None,
+            "ping_duplicates": counts[2] if counts else None, "shadow_vip_back": rejoined}
+
+
+def prp_tests(ctx, prober):
+    ids = list(PRP_TITLES)
+    missing = [v for v in ("PRP_IF_A", "PRP_IF_B") if not env(v)]
+    if not prp_on(ctx) or missing:
+        why = ("prp0 not deployed (lab/kvm/lab.sh nets, role prp; PRP_ENABLED=false turns it off)"
+               if not prp_on(ctx) else f"unset {', '.join(missing)}")
+        return [result(i, PRP_TITLES[i], PRP_CLAIM, "-", "skip", why) for i in ids]
+    seconds = int(env("PRP_CUT_S", "20"))
+    m = {"T27a": prp_cut(ctx, "prp-lan-a", ("prpa",), seconds),
+         "T27b": prp_cut(ctx, "prp-lan-b", ("prpb",), seconds),
+         "T27c": prp_cut(ctx, "prp-both", ("prpa", "prpb"), seconds)}
+    ctx.prp = m
+    res = []
+    for tid, cut, other in (("T27a", "prpa", "prpb"), ("T27b", "prpb", "prpa")):
+        x = m[tid]
+        rx = x["rx_during_cut"]
+        proven = rx[cut] == 0 and (rx[other] or 0) > 0
+        quiet = not any(x["vrrp_changes"].values())
+        ok = proven and quiet and x["ping_lost"] == 0 and x["ping_duplicates"] == 0
+        res.append(result(tid, PRP_TITLES[tid], PRP_CLAIM, "-", "pass" if ok else "fail",
+                          f"{x['cut_s']}s cut; frames received on node01 during the cut: {cut} {rx[cut]}, "
+                          f"{other} {rx[other]} (cut proven: {proven}); shadow VRRP transitions {x['vrrp_changes']}; "
+                          f"ping over prp0: {x['ping_sent']} sent, {x['ping_lost']} lost, "
+                          f"{x['ping_duplicates']} duplicates", x["ping_lost"], "packets", 0, extra={"prp": x}))
+    x = m["T27c"]
+    # A control: the cut must really take VRRP away, or T27a/b's silence means nothing.
+    reacted = all(x["vrrp_changes"].get(ctx.names[h]) for h in (ctx.node0, ctx.node1))
+    x["outcome"] = prp_outcome(x["vrrp_changes"].get(ctx.names[ctx.node0], []),
+                               x["vrrp_changes"].get(ctx.names[ctx.node1], []))
+    res.append(result("T27c", PRP_TITLES["T27c"], PRP_CLAIM, "-",
+                      "pass" if reacted and x["shadow_vip_back"] else "fail",
+                      f"both LANs cut {x['cut_s']}s; shadow VRRP transitions {x['vrrp_changes']}: {x['outcome']}; "
+                      f"node01 master again after the heal: {x['shadow_vip_back']}; ping {x['ping_sent']} sent, "
+                      f"{x['ping_lost']} lost. PRP removes the single-LAN failure, not the double one",
+                      x["ping_lost"], "packets", extra={"prp": x}))
+    return res
 
 
 # ------------------------------------------------------------------- main
@@ -1498,6 +1970,8 @@ def environment_info(ctx):
         "keepalived": out(h, "rpm -q --qf '%{VERSION}-%{RELEASE}' keepalived"),
         "gitops": ssh(h, "rpm -q --qf '%{VERSION}-%{RELEASE}' microshift-gitops")[1],
         "kernel": out(h, "uname -r"),
+        # Package that ships the hsr (PRP) kernel module, when prp0 is deployed.
+        "hsr_module": ssh(h, "rpm -qf --qf '%{NAME}' $(modinfo -n hsr)")[1] if prp_on(ctx) else None,
         "nodes": [ctx.names[ctx.node0], ctx.names[ctx.node1]],
     }
 
@@ -1587,6 +2061,29 @@ def register_redactions(ctx):
             REDACT.add(h.split(".", 1)[1], "<domain>")
     REDACT.add(ctx.vip, "<vip1>")
     REDACT.add(env("VIP2_ADDRESS"), "<vip2>")
+    # Extra lab networks: each node's address there, found by interface name.
+    for net, var in (("repl", "REPL_IF"), ("isla", "ISLAND_A_IF"), ("islb", "ISLAND_B_IF"), ("prp", None)):
+        iface = env(var) if var else "prp0"
+        if not iface:
+            continue
+        for i, h in enumerate((ctx.node0, ctx.node1), 1):
+            m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)/", out(h, f"ip -4 -o addr show dev {iface} 2>/dev/null || true"))
+            if m:
+                ctx.net_ip[net][h] = m.group(1)
+                REDACT.add(m.group(1), f"<node{i:02d}-{net}-ip>")
+    for label, var in (("client-a", "CLIENT_A_HOST"), ("client-b", "CLIENT_B_HOST")):
+        h = env(var)
+        if h:
+            REDACT.add(h, label)
+
+
+DEFAULT_GROUPS = "static,failover,stateful,opcua,splitbrain,direct,prp,gitops,maintenance,links"
+
+
+def select_groups(only, skip, extras):
+    """Groups to run: --only (or the defaults, plus extras,edge with --extras), minus --skip."""
+    groups = set((only or DEFAULT_GROUPS + (",extras,edge" if extras else "")).split(","))
+    return groups - {g.strip() for g in (skip or "").split(",") if g.strip()}
 
 
 def main():
@@ -1594,12 +2091,12 @@ def main():
     ap.add_argument("--results-dir", default="results")
     ap.add_argument("--extras", action="store_true", help="run disruptive scenarios beyond the docs (T12, T17, T25)")
     ap.add_argument("--only", help="comma-separated test groups: "
-                                   "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links,extras,edge")
+                                   "static,failover,stateful,opcua,splitbrain,direct,prp,gitops,maintenance,links,extras,edge")
+    ap.add_argument("--skip", default=env("SKIP_TEST_GROUPS", ""),
+                    help="comma-separated test groups to leave out, e.g. prp (default: $SKIP_TEST_GROUPS)")
     args = ap.parse_args()
     ctx = Ctx(args)
-    groups = set((args.only or "static,failover,stateful,opcua,splitbrain,gitops,maintenance,links"
-                  + (",extras,edge" if args.extras else ""))
-                 .split(","))
+    groups = select_groups(args.only, args.skip, args.extras)
 
     started = datetime.datetime.now(datetime.timezone.utc)
     for h in (ctx.node0, ctx.node1):
@@ -1634,13 +2131,15 @@ def main():
         run("stateful", stateful_tests, ctx, prober)
         run("opcua", opcua_tests, ctx, prober)
         run("splitbrain", splitbrain_tests, ctx, prober)
+        run("direct", direct_tests, ctx, prober)
+        run("prp", prp_tests, ctx, prober)
         run("gitops", t09_gitops, ctx)
         run("maintenance", t10_simultaneous_maintenance, ctx, prober)
         run("links", t11_links, ctx)
         run("extras", t12_extras, ctx, prober)
         run("extras", t17_store_partition, ctx, prober)
         run("edge", t25_edge_collapse, ctx, prober)
-        if groups & {"failover", "stateful", "opcua", "splitbrain", "maintenance", "extras", "edge"}:
+        if groups & {"failover", "stateful", "opcua", "splitbrain", "direct", "prp", "maintenance", "extras", "edge"}:
             try:
                 ensure_baseline(ctx, prober)
             except Exception as e:
@@ -1679,7 +2178,11 @@ def main():
         "store": ctx.store,
         "opcua": ctx.opcua,
         "replication_mode": ctx.mode,
+        # prp0 deployed (role prp): T27 ran or could run. VRRP and replication are unaffected.
+        "prp_enabled": prp_on(ctx),
         "splitbrain": ctx.splitbrain,
+        "direct": ctx.direct,
+        "prp": ctx.prp,
         "edge": ctx.edge,
         "app_metrics": appm,
         "resources": {"t0": t_run, "nodes": usage,

@@ -34,6 +34,8 @@
   roles:
     - timesync
     - vip_nic
+    - lab_nets
+    - prp
     - microshift
     - keepalived
     - gitops

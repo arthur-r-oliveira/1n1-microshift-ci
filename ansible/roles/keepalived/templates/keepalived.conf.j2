@@ -68,6 +68,28 @@ vrrp_instance VI_{{ vip.name }} {
 {% endif %}
 }
 {% endfor %}
+{% if prp_active | bool %}
+
+# Not in KCS 7127121: shadow instance on prp0 (role prp) for T27. Same timers
+# as above, no health check, so it changes state only when VRRP over the PRP
+# pair is lost. Its journal lines carry "(VI_PRP)".
+vrrp_instance VI_PRP {
+    state {{ 'MASTER' if inventory_hostname == 'node01' else 'BACKUP' }}
+    interface {{ prp_interface }}
+    virtual_router_id {{ prp_vrid }}
+    priority {{ 100 if inventory_hostname == 'node01' else 99 }}
+    advert_int 1
+    unicast_src_ip {{ prp_net }}.{{ lab_net_octet[inventory_hostname] }}
+    unicast_peer {
+{% for p in peers %}
+        {{ prp_net }}.{{ lab_net_octet[p] }}
+{% endfor %}
+    }
+    virtual_ipaddress {
+        {{ prp_net }}.10/32 dev {{ prp_interface }}
+    }
+}
+{% endif %}
 {% if keepalived_virtual_server | bool %}
 {% for vip in keepalived_active_vips %}
 

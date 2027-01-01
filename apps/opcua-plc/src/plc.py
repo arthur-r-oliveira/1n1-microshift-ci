@@ -28,7 +28,18 @@ REPLICATION_MODE selects how the two instances reconcile after a split:
   is a per-node G-counter (sum of increments made on each node); the setpoint
   is last-write-wins on (ts, origin), and concurrent writes are logged as
   setpoint conflicts. Both instances run anti-entropy continuously, whatever
-  their role, so they reconverge as soon as they can talk again.
+  their role, so they reconverge as soon as they can talk again. Islands is
+  also active-active: a STANDBY accepts writes too, so a client that knows
+  both servers (OPC UA non-transparent redundancy, tools/opcua_client.py
+  DualWatcher) can switch to the surviving node without waiting for
+  keepalived. VIP clients only reach the MASTER, so the VIP path is unchanged.
+
+Redundancy nodes (OPC 10000-4 §6.6.2): ServerRedundancy.RedundancySupport is
+Hot, ServerUriArray lists both servers' ApplicationUris, and ServiceLevel
+follows the Part 4 subranges: 255 ACTIVE, 200 STANDBY in islands (healthy,
+accepts writes), 100 STANDBY in single-writer (degraded: read-only), 1 while
+catching up (no data). How the two servers keep their data in step, and what
+happens in a split, is this application's choice: the spec doesn't define it.
 """
 import asyncio
 import json
@@ -48,15 +59,23 @@ OPCUA_PORT = int(os.environ.get("OPCUA_PORT", "4840"))
 # ACTIVE is a lease renewed by keepalived's MASTER messages (notify, and the sync
 # hook every 2 s). Without a renewal the PLC steps down by itself: during a
 # MicroShift stop the hooks can no longer reach it, while its OPC-UA sessions
-# can keep running for seconds. 0 disables the lease.
+# can keep running for seconds. 0 disables the lease. Monotonic clock: a wall
+# clock step (a resumed VM catching up) must not expire it (FAILURES.md #38).
 ROLE_LEASE_S = float(os.environ.get("ROLE_LEASE_S", "3"))
 MODE = os.environ.get("REPLICATION_MODE", "single-writer")
 ISLANDS = MODE == "islands"
 ENDPOINT = os.environ.get("OPCUA_ENDPOINT", "")  # advertised URL (the VIP); binds 0.0.0.0:4840
+# The redundant server set, in order; each server's ApplicationUri is urn:1n1:plc:<node>.
+REDUNDANT_NODES = [n for n in os.environ.get("REDUNDANT_NODES", "node01,node02").split(",") if n]
+# Synchronous replication budget per write (seconds), over an already open
+# peer session only: after a node loss the survivor must not wait for a
+# reconnect on every write. If it can't replicate in time it acks locally
+# (availability first) and anti-entropy sends the entry later.
+WRITE_SYNC_S = float(os.environ.get("WRITE_SYNC_S", "0.1"))
 NS = "urn:1n1:plc"
 STATE_PATH = os.path.join(DATA, "state.json")
 JOURNAL_PATH = os.path.join(DATA, "journal.jsonl")
-SL = {"ACTIVE": 255, "STANDBY": 100, "CATCHING_UP": 1}
+SL = {"ACTIVE": 255, "STANDBY": 200 if ISLANDS else 100, "CATCHING_UP": 1}
 
 st = {"role": "STANDBY", "epoch": 0, "counter": 0, "setpoint": 0.0, "catching_up": False,
       "last_notify": 0.0, "peer_role": "UNKNOWN", "peer_sl": 0, "peer_last_sync": 0.0,
@@ -336,10 +355,14 @@ async def peer_client():
 async def peer_drop():
     c, peer["client"] = peer["client"], None
     if c is not None:
-        try:
-            await asyncio.wait_for(c.disconnect(), 1)
-        except Exception:
-            pass
+        # In the background: a write that timed out on a silent peer must not
+        # also wait for this disconnect before it acks (client failover budget).
+        async def close():
+            try:
+                await asyncio.wait_for(c.disconnect(), 1)
+            except Exception:
+                pass
+        asyncio.create_task(close())
 
 
 async def peer_call(method, arg, timeout):
@@ -438,6 +461,14 @@ async def set_role(role, source):
     st["role"] = role
     if role == "ACTIVE":
         st["epoch"] += 1
+        if ISLANDS:
+            # Active-active: as STANDBY this node already took writes and merged
+            # with its peer every second, so promotion doesn't stop writes for a
+            # catch-up. That stop cost ~1 s of ServiceLevel 1 on the only node a
+            # direct client could reach when the peer was lost (FAILURES.md #38).
+            await publish()
+            asyncio.create_task(exchange(1.0))
+            return
         st["catching_up"] = True
         await publish()
         asyncio.create_task(catch_up())
@@ -450,8 +481,9 @@ async def set_role(role, source):
 
 @uamethod
 async def m_write_setpoint(parent, value):
-    if st["role"] != "ACTIVE" or st["catching_up"]:
-        raise BadInvalidState()  # not the active server
+    # Islands is active-active: any role takes writes, except while catching up.
+    if st["catching_up"] or (st["role"] != "ACTIVE" and not ISLANDS):
+        raise BadInvalidState()  # not a server that takes writes now
     st["writes"] += 1
     if ISLANDS:
         sid = f"{float(value):.3f}"
@@ -459,7 +491,8 @@ async def m_write_setpoint(parent, value):
             i_add({"origin": NODE, "oseq": len(by_origin.get(NODE, [])) + 1, "id": sid, "value": float(value),
                    "ts": round(time.time(), 3), "epoch": st["epoch"], "vv": vv()})
             save_state()
-            await exchange(0.3)  # synchronous replication when the peer is reachable
+            if peer["client"] is not None:  # synchronous replication over an open session only
+                await exchange(WRITE_SYNC_S)
             await publish()
         return ua.Variant(len(journal), ua.VariantType.Int64)
     e = {"seq": len(journal) + 1, "id": f"{float(value):.3f}", "value": float(value), "epoch": st["epoch"],
@@ -525,10 +558,10 @@ async def role_http(reader, writer):
         if method == "PUT" and path.startswith("/role"):
             source = "sync" if "source=sync" in path else "notify"
             if body == "MASTER":
-                st["lease"] = time.time() + ROLE_LEASE_S
-            if not (source == "sync" and time.time() - st["last_notify"] < 3):
+                st["lease"] = time.monotonic() + ROLE_LEASE_S
+            if not (source == "sync" and time.monotonic() - st["last_notify"] < 3):
                 if source == "notify":
-                    st["last_notify"] = time.time()
+                    st["last_notify"] = time.monotonic()
                 await set_role("ACTIVE" if body == "MASTER" else "STANDBY", f"keepalived-{source}:{body}")
             out = json.dumps(status())
         elif method == "GET" and path.startswith("/status"):
@@ -552,7 +585,7 @@ async def process():
     while True:
         await asyncio.sleep(0.1)
         t += 1
-        if ROLE_LEASE_S and st["role"] == "ACTIVE" and time.time() > st["lease"]:
+        if ROLE_LEASE_S and st["role"] == "ACTIVE" and time.monotonic() > st["lease"]:
             await set_role("STANDBY", "lease expired: no MASTER from keepalived")
         if st["role"] == "ACTIVE" and not st["catching_up"]:
             if ISLANDS:
@@ -575,6 +608,7 @@ async def main():
     srv.set_endpoint(ENDPOINT or f"opc.tcp://0.0.0.0:{OPCUA_PORT}/")
     srv.socket_address = ("0.0.0.0", OPCUA_PORT)
     srv.set_server_name(f"1n1 simulated PLC ({NODE})")
+    await srv.set_application_uri(f"urn:1n1:plc:{NODE}")
     ns = await srv.register_namespace(NS)
     nodes["ns"] = ns
     plc = await srv.nodes.objects.add_object(ua.NodeId("PLC", ns), ua.QualifiedName("PLC", ns))
@@ -591,15 +625,17 @@ async def main():
         nodes[name] = await parent.add_variable(ua.NodeId(f"PLC.{name}", ns), ua.QualifiedName(name, ns),
                                                 ua.Variant(init, vt))
     nodes["ServiceLevel"] = srv.get_node(ua.ObjectIds.Server_ServiceLevel)
-    # One endpoint (the VIP) and mirrored application state, but sessions and
-    # subscriptions are not mirrored and no RedundantServerSet is exposed, so
-    # this is neither OPC UA "Transparent" nor non-transparent redundancy
-    # (OPC 10000-4 §6.6.2). ServiceLevel carries the active/standby status.
-    try:
-        await srv.get_node(ua.ObjectIds.Server_ServerRedundancy_RedundancySupport).write_value(
-            ua.Variant(ua.RedundancySupport.None_, ua.VariantType.Int32))
-    except Exception:
-        pass
+    # Non-transparent redundancy nodes (OPC 10000-4 §6.6.2.4): clients that know
+    # both servers pick the one with the highest ServiceLevel. Sessions and
+    # subscriptions are not mirrored between the servers (that would be
+    # HotAndMirrored or Transparent); VIP clients just follow keepalived.
+    # ServerUriArray is added as a property of the standard ServerRedundancy
+    # object, whose type stays ServerRedundancyType.
+    red = srv.get_node(ua.ObjectIds.Server_ServerRedundancy)
+    await srv.get_node(ua.ObjectIds.Server_ServerRedundancy_RedundancySupport).write_value(
+        ua.Variant(ua.RedundancySupport.Hot, ua.VariantType.Int32))
+    await red.add_property(0, "ServerUriArray", ua.Variant([f"urn:1n1:plc:{n}" for n in REDUNDANT_NODES],
+                                                            ua.VariantType.String))
     for name, fn, ins, outs in [
         ("WriteSetpoint", m_write_setpoint, [ua.VariantType.Double], [ua.VariantType.Int64]),
         ("Replicate", m_replicate, [ua.VariantType.String], [ua.VariantType.String]),
@@ -608,6 +644,13 @@ async def main():
     await publish()
     await asyncio.start_server(role_http, "0.0.0.0", ROLE_PORT)
     log(f"start ({MODE}): counter {st['counter']}, journal {len(journal)}, epoch {st['epoch']}, peer {PEER or '-'}")
+    if ISLANDS:
+        # A STANDBY takes writes in islands mode, so it reports "no data"
+        # (ServiceLevel 1) until it has merged what its peer holds, or found
+        # the peer unreachable, before it advertises itself as healthy.
+        st["catching_up"] = True
+        await publish()
+        asyncio.create_task(catch_up())
     async with srv:
         await asyncio.gather(process(), replicator())
 

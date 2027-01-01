@@ -1,0 +1,141 @@
+---
+# PRP (IEC 62439-3): prp0, a kernel hsr device in PRP mode over two NICs on
+# independent LANs. One LAN can fail without loss: each frame goes out on
+# both, the receiver drops the duplicate. It carries T27's shadow VRRP
+# instance (keepalived.conf.j2) and ping stream, not the VIPs or replication.
+# No gateway, so MicroShift still builds br-ex on the management NIC. Runs
+# before MicroShift and keepalived, like lab_nets.
+- name: PRP interface
+  when: prp_active | bool
+  block:
+    - name: Look for the hsr kernel module
+      ansible.builtin.command: modinfo -n hsr
+      register: prp_modinfo
+      changed_when: false
+      failed_when: false
+
+    # RHEL 9.8 ships hsr.ko in kernel-modules-core; kernel-modules-extra is
+    # the fallback for builds without it. run_tests.py records which package
+    # provided it (environment.hsr_module).
+    - name: Install kernel-modules-extra for the running kernel (package mode)
+      ansible.builtin.dnf:
+        name: "kernel-modules-extra-{{ ansible_kernel }}"
+        state: present
+      when:
+        - prp_modinfo.rc != 0
+        - not (os_image_mode | default(false))
+
+    - name: Load the hsr module
+      community.general.modprobe:
+        name: hsr
+        state: present
+        persistent: present
+      register: prp_modprobe
+      failed_when: false
+
+    - name: Require the hsr module
+      ansible.builtin.assert:
+        that: prp_modprobe is not failed
+        fail_msg: >-
+          The hsr kernel module could not be loaded ({{ prp_modprobe.msg | default('') }}). Package mode:
+          kernel-modules-extra for kernel {{ ansible_kernel }}; image mode: add it to the bootc image.
+          Or deploy with PRP_ENABLED=false.
+
+    # Same reason as lab_nets (FAILURES.md #38): without it NetworkManager
+    # takes the port down with its carrier, and T27's cut would also remove
+    # the port from prp0 instead of only silencing its LAN.
+    - name: Ignore carrier loss on prp0 and its ports
+      ansible.builtin.copy:
+        dest: /etc/NetworkManager/conf.d/91-prp.conf
+        mode: "0644"
+        content: |
+          [device-prp]
+          match-device={{ (prp_ports + [prp_interface]) | map('regex_replace', '^', 'interface-name:') | join(',') }}
+          ignore-carrier=yes
+      register: prp_nmconf
+
+    - name: Reload NetworkManager's configuration
+      ansible.builtin.command: nmcli general reload conf
+      when: prp_nmconf is changed  # noqa: no-handler -- must apply before prp0 comes up
+      changed_when: true
+
+    - name: Configure the PRP ports without an address
+      community.general.nmcli:
+        conn_name: "prp-port-{{ item }}"
+        ifname: "{{ item }}"
+        type: ethernet
+        method4: disabled
+        method6: disabled
+        autoconnect: true
+        state: present
+      loop: "{{ prp_ports }}"
+      register: prp_port_conn
+
+    - name: List connections bound to the PRP ports
+      ansible.builtin.command: nmcli -t -f NAME,DEVICE connection show
+      register: prp_connections
+      changed_when: false
+
+    - name: Remove other connections on the PRP ports (e.g. a DHCP 'Wired connection')
+      ansible.builtin.command: nmcli connection delete "{{ item.split(':')[0] }}"
+      loop: "{{ prp_connections.stdout_lines }}"
+      when:
+        - item.split(':')[1] in prp_ports
+        - not item.startswith('prp-port-')
+      changed_when: true
+
+    - name: Activate the PRP port connections
+      ansible.builtin.command: nmcli connection up "prp-port-{{ item.item }}"
+      loop: "{{ prp_port_conn.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when: item is changed  # noqa: no-handler -- ports must be up before prp0
+      changed_when: true
+
+    # community.general.nmcli has no hsr type (NetworkManager >= 1.46 does).
+    - name: Read the prp0 connection
+      ansible.builtin.command: nmcli -g hsr.port1,hsr.port2,hsr.prp,ipv4.addresses connection show {{ prp_interface }}
+      register: prp_current
+      changed_when: false
+      failed_when: false
+
+    - name: Create prp0 (hsr device in PRP mode)
+      when: prp_current.stdout_lines != prp_want
+      vars:
+        prp_want:
+          - "{{ prp_ports[0] }}"
+          - "{{ prp_ports[1] }}"
+          - "yes"
+          - "{{ prp_net }}.{{ lab_net_octet[inventory_hostname] }}/24"
+      block:
+        - name: Remove an outdated prp0 connection
+          ansible.builtin.command: nmcli connection delete {{ prp_interface }}
+          when: prp_current.rc == 0
+          changed_when: true
+
+        - name: Add the prp0 connection
+          ansible.builtin.command: >-
+            nmcli connection add type hsr con-name {{ prp_interface }} ifname {{ prp_interface }}
+            hsr.port1 {{ prp_ports[0] }} hsr.port2 {{ prp_ports[1] }} hsr.prp yes
+            ipv4.method manual ipv4.addresses {{ prp_want[3] }} ipv4.never-default yes
+            ipv6.method disabled connection.autoconnect yes
+          changed_when: true
+
+        - name: Activate prp0
+          ansible.builtin.command: nmcli connection up {{ prp_interface }}
+          changed_when: true
+
+    - name: Check prp0 runs in PRP mode
+      ansible.builtin.command: ip -d link show {{ prp_interface }}
+      register: prp_link
+      changed_when: false
+      failed_when: "'proto 1' not in prp_link.stdout"
+
+# PRP off (PRP_ENABLED=false or no NICs): no prp0. The port profiles stay;
+# they carry no address.
+- name: Remove prp0 when PRP is off
+  ansible.builtin.command: nmcli connection delete {{ prp_interface }}
+  register: prp_removed
+  changed_when: prp_removed.rc == 0
+  failed_when: false
+  when: not (prp_active | bool)
