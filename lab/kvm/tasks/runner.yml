@@ -1,0 +1,116 @@
+---
+# Make this workstation the CI lab (OPERATIONS.md §4): a self-hosted GitHub
+# runner with label ushift-lab as a systemd user service (linger: starts at
+# boot, no sudo), and VM autostart. Only main reaches it; pull requests run
+# lint on GitHub-hosted runners. Needs GITHUB_TOKEN (repo admin), e.g.
+# GITHUB_TOKEN=$(gh auth token), to register the runner the first time.
+- name: Look for an installed runner
+  ansible.builtin.stat:
+    path: "{{ runner_dir }}/run.sh"
+  register: runner_installed
+
+- name: Install the runner
+  when: not runner_installed.stat.exists
+  block:
+    - name: Find the latest runner release
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/actions/runner/releases/latest
+        headers:
+          Accept: application/vnd.github+json
+      register: runner_release
+
+    - name: Create the runner directory
+      ansible.builtin.file:
+        path: "{{ runner_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Download and unpack the runner
+      ansible.builtin.unarchive:
+        src: >-
+          https://github.com/actions/runner/releases/download/{{ runner_release.json.tag_name
+          }}/actions-runner-linux-x64-{{ runner_release.json.tag_name | regex_replace('^v', '') }}.tar.gz
+        dest: "{{ runner_dir }}"
+        remote_src: true
+
+- name: Look for the runner registration
+  ansible.builtin.stat:
+    path: "{{ runner_dir }}/.runner"
+  register: runner_registered
+
+- name: Register the runner
+  when: not runner_registered.stat.exists
+  block:
+    - name: Get a registration token
+      ansible.builtin.uri:
+        url: https://api.github.com/repos/{{ runner_repo }}/actions/runners/registration-token
+        method: POST
+        status_code: 201
+        headers:
+          Accept: application/vnd.github+json
+          Authorization: Bearer {{ lookup('ansible.builtin.env', 'GITHUB_TOKEN') }}
+      register: runner_token
+      no_log: true
+
+    - name: Configure the runner
+      ansible.builtin.command:  # noqa: command-instead-of-module -- the runner's own configuration tool
+        argv:
+          - ./config.sh
+          - --unattended
+          - --url
+          - https://github.com/{{ runner_repo }}
+          - --token
+          - "{{ runner_token.json.token }}"
+          - --name
+          - "{{ runner_name }}"
+          - --labels
+          - "{{ runner_label }}"
+          - --work
+          - _work
+          - --replace
+        chdir: "{{ runner_dir }}"
+        creates: "{{ runner_dir }}/.runner"
+      no_log: true
+
+- name: Create the systemd user unit directory
+  ansible.builtin.file:
+    path: "{{ lookup('ansible.builtin.env', 'HOME') }}/.config/systemd/user"
+    state: directory
+    mode: "0755"
+
+- name: Write the runner's user unit
+  ansible.builtin.template:
+    src: runner.service.j2
+    dest: "{{ lookup('ansible.builtin.env', 'HOME') }}/.config/systemd/user/ushift-lab-runner.service"
+    mode: "0644"
+  register: runner_unit
+
+- name: Start the runner
+  ansible.builtin.systemd_service:
+    name: ushift-lab-runner.service
+    scope: user
+    daemon_reload: "{{ runner_unit is changed }}"
+    enabled: true
+    state: "{{ 'restarted' if runner_unit is changed else 'started' }}"
+
+# Linger starts the user's services at boot, without a login. No module sets it.
+- name: Keep the runner running without a login session
+  ansible.builtin.command:  # noqa: command-instead-of-module -- no module sets systemd-logind linger
+    argv: [loginctl, enable-linger, "{{ lookup('ansible.builtin.env', 'USER') }}"]
+    creates: /var/lib/systemd/linger/{{ lookup('ansible.builtin.env', 'USER') }}
+  register: runner_linger
+  failed_when: false
+
+- name: Report missing linger
+  ansible.builtin.debug:
+    msg: >-
+      Could not enable linger: run 'sudo loginctl enable-linger {{ lookup('ansible.builtin.env', 'USER') }}'
+      so the runner starts at boot.
+  when: runner_linger.rc | default(0) != 0
+
+- name: Start the node VMs at boot
+  community.libvirt.virt:
+    uri: "{{ libvirt_uri }}"
+    name: ushift-{{ item }}
+    autostart: true
+  loop: "{{ lab_nodes }}"

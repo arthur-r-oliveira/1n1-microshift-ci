@@ -1,0 +1,52 @@
+---
+# Create one lab VM, unless a domain with its name exists (then nothing is
+# touched, as lab.sh did). Inputs:
+#   vm_name        short name (node01, client-a, bastion); the domain is ushift-<vm_name>
+#   vm_vcpus, vm_memory_mb
+#   vm_volumes     [{vol_name, vol_gb, vol_format, vol_backing?}], in disk order
+#   vm_nics        [{network, mac}], in PCI order
+#   vm_register    register with RHSM through cloud-init
+#   vm_packages    packages cloud-init installs on first boot
+- name: Create ushift-{{ vm_name }}
+  when: ('ushift-' ~ vm_name) not in lab_existing_vms
+  vars:
+    vm_seed: ushift-{{ vm_name }}-seed.iso
+  block:
+    - name: Create the disks of ushift-{{ vm_name }}
+      community.libvirt.virt_volume:
+        uri: "{{ libvirt_uri }}"
+        pool: "{{ lab_pool }}"
+        state: present
+        xml: "{{ lookup('ansible.builtin.template', 'volume.xml.j2', template_vars=item) }}"
+      loop: "{{ vm_volumes }}"
+      loop_control:
+        label: "{{ item.vol_name }}"
+
+    # The seed carries the RHSM activation key and the password hash.
+    - name: Create the cloud-init seed of ushift-{{ vm_name }}
+      community.libvirt.virt_volume:
+        uri: "{{ libvirt_uri }}"
+        pool: "{{ lab_pool }}"
+        command: create_cidata_cdrom
+        name: "{{ vm_seed }}"
+        cloudinit_config:
+          METADATA:
+            instance-id: ushift-{{ vm_name }}
+            local-hostname: ushift-{{ vm_name }}
+          USERDATA: >-
+            {{ lab_user_data
+               | combine({'rh_subscription': lab_rhsm} if vm_register else {})
+               | combine({'packages': vm_packages} if vm_packages | length > 0 else {}) }}
+      no_log: true
+
+    - name: Define ushift-{{ vm_name }}
+      community.libvirt.virt:
+        uri: "{{ libvirt_uri }}"
+        command: define
+        xml: "{{ lookup('ansible.builtin.template', 'domain.xml.j2') }}"
+
+    - name: Start ushift-{{ vm_name }}
+      community.libvirt.virt:
+        uri: "{{ libvirt_uri }}"
+        name: ushift-{{ vm_name }}
+        state: running

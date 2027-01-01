@@ -1,0 +1,13 @@
+# Managed by lab/kvm/lab.yml. Used through 'ssh -F' (LAB_SSH_CONFIG); the
+# user's ~/.ssh/config is left alone.
+{% for name, vm in lab_vms.items() %}
+Host ushift-{{ name }}
+  HostName {{ lab_subnet }}.{{ vm.octet }}
+{% endfor %}
+Host *
+  User root
+  IdentityFile {{ lab_state }}/id_ed25519
+  IdentitiesOnly yes
+  StrictHostKeyChecking no
+  UserKnownHostsFile {{ lab_state }}/known_hosts
+  LogLevel ERROR

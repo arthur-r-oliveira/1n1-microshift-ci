@@ -2,7 +2,7 @@
 """One terminal screen for both nodes and their pods during an edge-collapse
 demo: trigger the runaway app and watch the fences hold.
 
-    lab/kvm/lab.sh watch            # local KVM lab
+    set -a; . ~/.config/ushift-lab/env; set +a; tools/edgewatch.py   # local KVM lab
     NODE0_HOST=.. NODE1_HOST=.. VIP_ADDRESS=.. tools/edgewatch.py
 
 Every 2 s (over SSH, stdlib only on both ends) it shows, per node:
@@ -88,10 +88,12 @@ print(json.dumps({"cpus": cpus, "reserved": reserved, "mem_total": mem["MemTotal
 INSECURE = ssl.create_default_context()
 INSECURE.check_hostname = False
 INSECURE.verify_mode = ssl.CERT_NONE
+# The KVM lab's hosts are ssh_config aliases: LAB_SSH_CONFIG names that file.
+SSH_CONFIG = ["-F", os.environ["LAB_SSH_CONFIG"]] if os.environ.get("LAB_SSH_CONFIG") else []
 
 
 def ssh(host, cmd, stdin=None, timeout=15):
-    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"root@{host}", cmd],
+    r = subprocess.run(["ssh", *SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", f"root@{host}", cmd],
                        input=stdin, capture_output=True, text=True, timeout=timeout)
     return r.stdout
 
@@ -223,7 +225,7 @@ def main():
     hosts = [os.environ.get("NODE0_HOST"), os.environ.get("NODE1_HOST")]
     vip = os.environ.get("VIP_ADDRESS")
     if not all(hosts) or not vip:
-        sys.exit("NODE0_HOST, NODE1_HOST and VIP_ADDRESS must be set (lab/kvm/lab.sh watch sets them)")
+        sys.exit("NODE0_HOST, NODE1_HOST and VIP_ADDRESS must be set (load the lab env file: see OPERATIONS.md)")
     w = Watch(hosts, vip)
     tty_ok = sys.stdin.isatty()
     old = termios.tcgetattr(sys.stdin) if tty_ok else None

@@ -1,0 +1,96 @@
+{# A KVM guest as virt-install built them for lab.sh: q35, UEFI with secure
+   boot, host CPU, virtio disks and NICs, the cloud-init seed on SATA, serial
+   console, no display. Disks are type 'file' (what virt undefine's
+   delete_volumes flag removes). Inputs: vm_name, vm_vcpus, vm_memory_mb,
+   vm_volumes [{vol_name, vol_format}] (vda, vdb, ...), vm_seed (the
+   cloud-init ISO volume), vm_nics [{network, mac}], vm_on_extra_nets
+   (then one more NIC per lab_extra_nets entry, in its order). #}
+<domain type='kvm'>
+  <name>ushift-{{ vm_name }}</name>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://redhat.com/rhel/9.7"/>
+    </libosinfo:libosinfo>
+  </metadata>
+  <memory unit='MiB'>{{ vm_memory_mb }}</memory>
+  <vcpu>{{ vm_vcpus }}</vcpu>
+  <os firmware='efi'>
+    <type arch='x86_64' machine='q35'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+    <boot dev='hd'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none' migratable='on'/>
+  <clock offset='utc'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+{% for v in vm_volumes %}
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='{{ v.vol_format }}'/>
+      <source file='{{ lab_pool_path }}/{{ v.vol_name }}'/>
+      <target dev='vd{{ 'abcdefgh'[loop.index0] }}' bus='virtio'/>
+    </disk>
+{% endfor %}
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='{{ lab_pool_path }}/{{ vm_seed }}'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>
+{% for n in vm_nics %}
+    <interface type='network'>
+      <mac address='{{ n.mac }}'/>
+      <source network='{{ n.network }}'/>
+      <model type='virtio'/>
+    </interface>
+{% endfor %}
+{% if vm_on_extra_nets | default(false) %}
+{% for x in lab_extra_nets %}
+    <interface type='network'>
+      <mac address='{{ x.mac[vm_name] }}'/>
+      <source network='{{ lab_net }}-{{ x.name }}'/>
+      <model type='virtio'/>
+    </interface>
+{% endfor %}
+{% endif %}
+    <serial type='pty'>
+      <target type='isa-serial' port='0'>
+        <model name='isa-serial'/>
+      </target>
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0'/>
+    </console>
+    <channel type='unix'>
+      <target type='virtio' name='org.qemu.guest_agent.0'/>
+    </channel>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <video>
+      <model type='none'/>
+    </video>
+    <watchdog model='itco' action='reset'/>
+    <memballoon model='virtio'/>
+    <rng model='virtio'>
+      <backend model='random'>/dev/urandom</backend>
+    </rng>
+  </devices>
+</domain>

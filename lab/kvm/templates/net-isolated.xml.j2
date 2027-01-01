@@ -1,0 +1,6 @@
+{# An isolated L2 segment: no <ip>, so the host has no address on it and
+   libvirt neither routes nor NATs it. Input: net {name, bridge}. #}
+<network>
+  <name>{{ lab_net }}-{{ net.name }}</name>
+  <bridge name='{{ net.bridge }}' stp='on' delay='0'/>
+</network>
