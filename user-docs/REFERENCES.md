@@ -14,6 +14,7 @@ Public references for the concepts used in this project. Citations in the [HLD](
 | **OPC UA redundancy** | Part 4 §6.6: transparent redundancy (failover invisible to the client, sessions preserved) vs non-transparent (the client handles failover: Cold, Warm, Hot, HotAndMirrored). [OPCUA-P4-6.6] |
 | **ServiceLevel** | Byte on the Server object telling clients how healthy a server is: Maintenance 0, NoData 1, Degraded 2–199, Healthy 200–255. [OPCUA-P4-SL] |
 | **VRRP** | Virtual Router Redundancy Protocol: routers elect one master for a virtual IP by priority; on loss of adverts or a priority-0 advert, a backup takes over. keepalived implements VRRPv2 by default. [RFC3768], [RFC9568], [KEEPALIVED] |
+| **PRP** (Parallel Redundancy Protocol) | A node sends every frame on two independent LANs and the receiver drops the duplicate, so one LAN can fail with no loss and no recovery time. Here `prp0`, the Linux `hsr` driver in PRP mode, carries a shadow VRRP instance and a ping stream for T27. A *DAN* is a node attached to both LANs; a *RedBox* attaches single-homed devices. [IEC62439-3], [LINUX-HSR] |
 | **Gratuitous ARP** (ARP announcement) | Unsolicited ARP that tells the network which MAC now owns an IP; sent by the new VRRP master. [RFC5227], [RFC5798], [CN6 §Network layer] |
 | **Primary-backup replication** | One primary executes writes and forwards them to backups; on failure a backup is promoted. Our store and PLC use it. [DS4 §Consistency and replication] |
 | **Epoch** (term) | Number increased at each promotion, used to order histories and resolve divergence: the higher epoch wins. Same idea as terms and view numbers in replication and consensus protocols. [DS4 §Fault tolerance], [RAFT] |
@@ -46,13 +47,19 @@ Public references for the concepts used in this project. Citations in the [HLD](
 | TCP connections and timeouts | Probe semantics, OPC-UA session loss detection and reconnect | [CN6 §Transport layer] |
 | Durable writes (fsync), file-system consistency | Append-only logs and journals on LVMS PVCs | [MOS5 §File systems] |
 | OPC UA services, methods, subscriptions | PLC address space, `WriteSetpoint`, `Replicate`, `GetJournal`, 100 ms subscription | [OPCUA-P4], [ASYNCUA] |
-| OPC UA redundancy and ServiceLevel | ServiceLevel 255/100/1; see the conformance note below | [OPCUA-P4-6.6], [OPCUA-P4-SL] |
+| OPC UA redundancy and ServiceLevel | ServiceLevel 255/200/100/1, `RedundancySupport` Hot, `ServerUriArray`; client-side failover in T26 (HLD §4.8); see the conformance note below | [OPCUA-P4-6.6], [OPCUA-P4-SL] |
 | Industrial automation layers | PLC (level 1–2), SCADA/MES client (level 2–3) | [ISA95], [IEC61131] |
 | RTO / RPO | Metric definitions in the LLD, T18–T21 | [NIST-800-34] |
+| Network redundancy without recovery time | `prp0` with a shadow VRRP instance; single- and double-LAN cuts (T27, HLD §4.9) | [IEC62439-3], [LINUX-HSR], [NM-HSR], [PRP-OCP] |
 
 ### Conformance note: OPC UA redundancy
 
-Our setup gives clients **one endpoint** (the VIP) and a **hot standby with mirrored application state** (process value, setpoint journal). It is **not** OPC UA *transparent* redundancy in the Part 4 sense: sessions and subscriptions aren't mirrored, so clients reconnect and re-subscribe after a failover. It also isn't a *non-transparent* RedundantServerSet, because clients aren't given the server list. The PLC therefore advertises `RedundancySupport = None` and uses ServiceLevel as a status signal: 255 = Healthy (active), 100 = Degraded (standby, writes refused), 1 = NoData (catching up). [OPCUA-P4-6.6], [OPCUA-P4-SL]
+The same PLC pods serve two kinds of client. [OPCUA-P4-6.6], [OPCUA-P4-SL]
+
+- **VIP clients** get one endpoint and a hot standby with mirrored application state (process value, setpoint journal). This is **not** OPC UA *transparent* redundancy: sessions and subscriptions aren't mirrored, so clients reconnect and re-subscribe after a failover.
+- **Direct clients** (T26, HLD §4.8) know both servers and fail over themselves: OPC UA *non-transparent* redundancy, "Hot" (a session and subscription on each server). The servers advertise `RedundancySupport = Hot` and list both ApplicationUris in `ServerUriArray`. `ServerUriArray` is added as a property of the standard `ServerRedundancy` object, whose type stays `ServerRedundancyType` rather than `NonTransparentRedundancyType`.
+- **ServiceLevel** follows the Part 4 subranges: 255 Healthy (active), 200 Healthy (standby in islands mode, takes writes), 100 Degraded (standby in single-writer mode, writes refused), 1 NoData (catching up).
+- **Not defined by the standard:** how the servers keep their data in step, and what happens when they can't talk. Accepting writes on both sides and merging afterwards (islands mode) is this application's choice.
 
 ## References
 
@@ -76,6 +83,7 @@ Our setup gives clients **one endpoint** (the VIP) and a **hot standby with mirr
 - **[RFC9568]** *VRRP Version 3 for IPv4 and IPv6*, RFC 9568, 2024 (current; renames Master to Active Router). https://datatracker.ietf.org/doc/rfc9568/
 - **[RFC5227]** S. Cheshire. *IPv4 Address Conflict Detection*, RFC 5227, 2008 (ARP Probe and ARP Announcement). https://www.rfc-editor.org/info/rfc5227
 - **[RFC5905]** D. Mills et al. *Network Time Protocol Version 4*, RFC 5905, 2010. https://www.rfc-editor.org/info/rfc5905
+- **[IEC62439-3]** IEC 62439-3, *Industrial communication networks – High availability automation networks – Part 3: Parallel Redundancy Protocol (PRP) and High-availability Seamless Redundancy (HSR)*.
 - **[NIST-800-34]** NIST SP 800-34 Rev. 1, *Contingency Planning Guide for Federal Information Systems*, 2010 (defines RTO and RPO). https://csrc.nist.gov/pubs/sp/800/34/r1/upd1/final
 
 ### Papers
@@ -95,4 +103,7 @@ Our setup gives clients **one endpoint** (the VIP) and a **hot standby with mirr
 - **[RHHI]** Red Hat Hardened Images catalog (pulled from `registry.access.redhat.com/hi/`). https://images.redhat.com/
 - **[KEEPALIVED]** keepalived documentation. https://keepalived.readthedocs.io/
 - **[ASYNCUA]** FreeOpcUa, *opcua-asyncio* (Python `asyncua`). https://github.com/FreeOpcUa/opcua-asyncio
+- **[LINUX-HSR]** Linux kernel, `net/hsr` (HSR and PRP, `ip link add ... type hsr ... proto 1`). https://github.com/torvalds/linux/tree/master/net/hsr
+- **[NM-HSR]** NetworkManager, `nm-settings-nmcli(5)`, *hsr setting* (`hsr.port1`, `hsr.port2`, `hsr.prp`; NetworkManager 1.46 and later). https://networkmanager.dev/docs/api/latest/nm-settings-nmcli.html
+- **[PRP-OCP]** *prp-on-openshift*: PRP on Single Node OpenShift (side network passes with 0% loss across single-LAN cuts; `prp0` under `br-ex` blocked). https://github.com/arthur-r-oliveira/prp-on-openshift
 - **[CGROUPV2]** Linux kernel documentation, *Control Group v2* (`cpu.stat`, `memory.current`, `memory.stat`, `io.stat`). https://docs.kernel.org/admin-guide/cgroup-v2.html

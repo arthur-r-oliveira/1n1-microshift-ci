@@ -1,0 +1,62 @@
+---
+# Static addresses on the extra lab networks (replication, island A, island B;
+# lab/kvm/lab.sh nets), for client-side failover (T26). No gateway on any of
+# them: the management NIC keeps the only default route, so MicroShift still
+# builds br-ex there. Runs before MicroShift, like vip_nic.
+# Keep the static addresses when a link loses carrier. By default NetworkManager
+# deactivates the connection and removes the address; MicroShift then sees the
+# node's address set change and reprograms the NodePort path, which stalls
+# OPC-UA sessions on the node's *other* NICs for 1-2 s (FAILURES.md #38).
+- name: Ignore carrier loss on the lab network interfaces
+  ansible.builtin.copy:
+    dest: /etc/NetworkManager/conf.d/90-lab-nets.conf
+    mode: "0644"
+    content: |
+      [device-lab-nets]
+      match-device={{ lab_nets_active | map(attribute='interface') | map('regex_replace', '^', 'interface-name:') | join(',') }}
+      ignore-carrier=yes
+  when: lab_nets_active | length > 0
+  register: lab_nets_nmconf
+
+- name: Reload NetworkManager's configuration
+  ansible.builtin.command: nmcli general reload conf
+  when: lab_nets_nmconf is changed  # noqa: no-handler -- must apply before the cuts in T26
+  changed_when: true
+
+- name: Configure the lab network interfaces
+  community.general.nmcli:
+    conn_name: "lab-{{ item.name }}"
+    ifname: "{{ item.interface }}"
+    type: ethernet
+    method4: manual
+    ip4: "{{ item.prefix }}.{{ lab_net_octet[inventory_hostname] }}/24"
+    never_default4: true
+    method6: disabled
+    autoconnect: true
+    state: present
+  loop: "{{ lab_nets_active }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: lab_nets_conn
+
+- name: List connections bound to the lab network interfaces
+  ansible.builtin.command: nmcli -t -f NAME,DEVICE connection show
+  register: lab_nets_connections
+  changed_when: false
+  when: lab_nets_active | length > 0
+
+- name: Remove other connections on those interfaces (e.g. a DHCP 'Wired connection')
+  ansible.builtin.command: nmcli connection delete "{{ item.split(':')[0] }}"
+  loop: "{{ lab_nets_connections.stdout_lines | default([]) }}"
+  when:
+    - item.split(':')[1] in (lab_nets_active | map(attribute='interface'))
+    - not item.startswith('lab-')
+  changed_when: true
+
+- name: Activate the lab network connections
+  ansible.builtin.command: nmcli connection up "lab-{{ item.item.name }}"
+  loop: "{{ lab_nets_conn.results }}"
+  loop_control:
+    label: "{{ item.item.name }}"
+  when: item is changed  # noqa: no-handler -- must be up before MicroShift starts
+  changed_when: true

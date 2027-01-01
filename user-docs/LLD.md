@@ -20,10 +20,12 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 |---|---|---|
 | `timesync` | Adds `server <x> iburst` for each `NTP_SERVERS` entry to `/etc/chrony.conf`, restarts chronyd, steps the clock, requires `Leap status: Normal` | Skipped when `NTP_SERVERS` is empty |
 | `vip_nic` | Gives the VIP NIC an address-less NetworkManager connection (removes its DHCP profile); sets `arp_ignore=1`, `arp_announce=2`, `rp_filter=2` | Must run before MicroShift (no second default route) |
+| `lab_nets` | Static addresses on the extra lab networks (`lab-repl`, `lab-isla`, `lab-islb` NetworkManager connections): `<prefix>.11` on Node 01, `.12` on Node 02, no gateway (`never-default`), IPv6 off; removes other profiles on those NICs. `ignore-carrier=yes` for those NICs (`/etc/NetworkManager/conf.d/90-lab-nets.conf`): a link loss keeps the address, otherwise MicroShift reprograms the NodePort path and stalls sessions on the node's other NICs for 1–2 s (FAILURES.md #38) | Skipped for a network whose variables are unset. Runs before MicroShift, so `br-ex` stays on the management NIC |
+| `prp` | Unless `PRP_ENABLED=false` (and when `PRP_IF_A`, `PRP_IF_B`, `PRP_NET` are set): loads `hsr` (if `modinfo` doesn't find it, installs `kernel-modules-extra` for the running kernel in package mode; persisted in `/etc/modules-load.d`), address-less `prp-port-<nic>` profiles on the two PRP NICs, and `prp0` (`nmcli` type `hsr`, `hsr.prp yes`) with `<PRP_NET>.11` / `.12`, no gateway, IPv6 off; `ignore-carrier=yes` for the ports and `prp0` (`/etc/NetworkManager/conf.d/91-prp.conf`); checks `ip -d link` reports `proto 1` (PRP). With PRP off, removes `prp0` | Needs NetworkManager ≥ 1.46 (`hsr` type). Runs before MicroShift and keepalived |
 | `microshift` | IPv6 via sysctl (removes the `ipv6.disable=1` kernel argument, reboots only if it was set); enables the rhocp/fast-datapath repos; installs `microshift` and `openshift-clients`; pull secret (`no_log`); `/etc/microshift/config.yaml`; `lvmd.yaml` with a free-space check; waits for the API, router and DNS | `MICROSHIFT_STORAGE_DRIVER=none` disables LVMS |
 | `keepalived` | Refreshes network facts; installs `keepalived` and `tcpdump`; the check script plus the app hooks in `/usr/libexec/keepalived/` (SELinux type `keepalived_unconfined_script_exec_t`); renders `keepalived.conf`; the handler **reloads** keepalived (with retries) | See section 2 |
 | `gitops` | Enables `gitops-1.21` and installs `microshift-gitops` (a MicroShift restart when newly installed); waits for the Argo CD application controller | |
-| `app` | Applies the per-node ConfigMaps (`store-peer`: `PEER_URL`, `REPLICATION_MODE`; `plc-peer`: `PEER_OPCUA`, `REPLICATION_MODE`, `OPCUA_ENDPOINT` = `opc.tcp://<VIP1>:30484/`); the Argo CD repository secret from the deploy key (`no_log`); the AppProject `failover-ci` and the Applications (failover-probe, replicated-store, opcua-plc); waits for all three rollouts | `APP_DEPLOY_METHOD=direct` applies `apps/*` with `oc apply -k` instead |
+| `app` | Applies the per-node ConfigMaps (`store-peer`: `PEER_URL`, `REPLICATION_MODE`; `plc-peer`: `PEER_OPCUA`, `REPLICATION_MODE`, `OPCUA_ENDPOINT` = `opc.tcp://<VIP1>:30484/`). The peer address is the peer's replication-network address when `REPL_IF`/`REPL_NET` are set, else its management address; the Argo CD repository secret from the deploy key (`no_log`); the AppProject `failover-ci` and the Applications (failover-probe, replicated-store, opcua-plc); waits for all three rollouts | `APP_DEPLOY_METHOD=direct` applies `apps/*` with `oc apply -k` instead |
 
 ### 1.3 Inputs
 
@@ -40,6 +42,10 @@ The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, wit
 | `KEEPALIVED_VIRTUAL_SERVER` | Renders the article's LVS block literally (default off) | dispatch input |
 | `TEARDOWN_KEEP_IMAGES` | Keep the CRI-O image cache on teardown (default true) | variable |
 | `REPLICATION_MODE` | `single-writer` (default) or `islands`; written into the `store-peer` and `plc-peer` ConfigMaps | workflow step: odd run numbers single-writer, even islands; dispatch input `replication_mode` overrides |
+| `REPL_IF` + `REPL_NET`, `ISLAND_A_IF` + `ISLAND_A_NET`, `ISLAND_B_IF` + `ISLAND_B_NET` | Extra lab networks (role `lab_nets`): NIC name and /24 prefix (first three octets) of the replication network and of each island's client network | variables (NIC names) / secrets (prefixes) |
+| `CLIENT_A_HOST`, `CLIENT_B_HOST` | The island client VMs for T26 (SSH aliases); unset: T26 is skipped | secrets |
+| `PRP_ENABLED`, `PRP_IF_A` + `PRP_IF_B`, `PRP_NET` | PRP (role `prp`, T27): on by default, `false` skips `prp0`; the two port NICs; the /24 prefix of `prp0`. With all set, keepalived gets the shadow instance `VI_PRP` on `prp0` (VRID 60, VIP `.10`); the VIP instances and replication are unchanged | variables / secret (prefix) |
+| `SKIP_TEST_GROUPS` | Test groups `run_tests.py` leaves out (`--skip`), e.g. `prp` | variable |
 
 ### 1.3a Layered defense inputs
 
@@ -118,7 +124,8 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 ### 3.3 opcua-plc (`apps/opcua-plc/src/plc.py`, asyncua 2.1.0)
 
 - **Images:** the `registry.access.redhat.com/hi/python:3.15-builder` init container runs `pip install --target /deps asyncua==2.1.0`; `registry.access.redhat.com/hi/python:3.15` (distroless) runs the PLC with `PYTHONPATH=/deps`.
-- **Ports:** OPC-UA 4840 (NodePort 30484), listening on all addresses and **advertising `OPCUA_ENDPOINT`** (the VIP) in its endpoint descriptions; role endpoint 8081 (NodePort 30485, `PUT /role`, `GET /status`).
+- **Ports:** OPC-UA 4840 (NodePort 30484), listening on all addresses and **advertising `OPCUA_ENDPOINT`** (the VIP) in its endpoint descriptions; role endpoint 8081 (NodePort 30485, `PUT /role`, `GET /status`). Direct clients (T26) connect to a node's island-network address on the same NodePort.
+- **Identity:** ApplicationUri `urn:1n1:plc:<node>`; the redundant set is `REDUNDANT_NODES` (default `node01,node02`).
 - **State:** `/data/state.json` (counter, setpoint, epoch; in islands mode also the per-node `counts` and the conflict count) and `/data/journal.jsonl` (setpoint journal), on an LVMS PVC.
 - **Address space** (namespace `urn:1n1:plc`, string node IDs `PLC.<name>`):
 
@@ -130,19 +137,21 @@ All images come from **Red Hat Hardened Images** ([images.redhat.com](https://im
 | `Status/Node`, `Status/Role`, `Status/Epoch`, `Status/Conflicts` | Own status |
 | `Status/SetpointConflicts` (Int64) | Islands: concurrent setpoint writes resolved by last write wins |
 | `Status/PeerRole`, `Status/PeerServiceLevel`, `Status/PeerLastSync` | Peer status, learned over OPC-UA |
-| `Server/ServiceLevel` (standard, i=2267) | 255 active (Healthy), 100 standby (Degraded), 1 catching up (NoData) [OPCUA-P4-SL] |
-| `Server/ServerRedundancy/RedundancySupport` | None (one VIP endpoint plus mirrored state is not OPC UA transparent redundancy; see [REFERENCES](REFERENCES.md#conformance-note-opc-ua-redundancy)) |
+| `Server/ServiceLevel` (standard, i=2267) | 255 active (Healthy); standby 200 in islands mode (Healthy: takes writes), 100 in single-writer mode (Degraded: read-only); 1 catching up (NoData) [OPCUA-P4-SL] |
+| `Server/ServerRedundancy/RedundancySupport` | Hot. Sessions aren't mirrored, so this is non-transparent redundancy for clients that know both servers; see [REFERENCES](REFERENCES.md#conformance-note-opc-ua-redundancy) |
+| `Server/ServerRedundancy/ServerUriArray` | Both servers' ApplicationUris (added as a property; the object's type stays `ServerRedundancyType`) |
 
 - **Methods (on `PLC`):**
 
 | Method | Behaviour |
 |---|---|
-| `WriteSetpoint(Double) → Int64 seq` | ACTIVE only (otherwise `BadInvalidState`). Journal append (fsync), then a synchronous `Replicate` to the peer (300 ms). Idempotent on the value. In islands mode the entry carries `origin`, `oseq` and the writer's version vector |
+| `WriteSetpoint(Double) → Int64 seq` | Single-writer: ACTIVE only (otherwise `BadInvalidState`); journal append (fsync), then a synchronous `Replicate` to the peer (300 ms). Islands: **any role** (active-active), refused only while catching up; journal append, then one synchronous exchange of at most `WRITE_SYNC_S` (0.1 s), and only over a peer session that is already open: after a node loss the survivor acks locally instead of waiting for a reconnect. Idempotent on the value. In islands mode the entry carries `origin`, `oseq` and the writer's version vector |
 | `Replicate(String json) → String json` | Peer-facing. Single-writer: applies journal entries (standby-defers and epoch rules); a standby mirrors the counter, setpoint and epoch. Islands: merges entries and counts, and replies with what the caller lacks |
 | `GetJournal(Int64 since) → String json` | Status plus up to 500 entries from `since` |
 
 - **Replication loop:** single-writer: the active PLC pushes every 100 ms, re-sending a 50-entry overlap behind the peer's acknowledged position. Islands: anti-entropy every 100 ms when active, every 1 s otherwise.
 - **Promotion:** catch-up through `GetJournal(len - 50)`; counter = max(own, peer). Islands: one or more exchanges until nothing is missing.
+- **Start (islands):** the same catch-up before the PLC reports anything but ServiceLevel 1, because a STANDBY takes writes in this mode.
 - **Divergence detection (single-writer):** like the store, a push carries `prev`; a mismatch returns `diverged` and the sender backs off until the prefix matches, so a divergence deeper than the 50-entry overlap is found. A standby truncates any tail beyond the active's `last_seq`.
 - **Metrics in `/status`:** `writes` (accepted `WriteSetpoint` calls), `repl_calls`, `repl_rtt_ms` (moving average of the OPC-UA calls to the peer), `peer_sync_age_s`.
 - **Role lease:** ACTIVE lasts `ROLE_LEASE_S` (3 s) after the last MASTER message from keepalived (notify, or the sync hook every 2 s; the hooks call the PLC first). Without a renewal the PLC steps down by itself. Set to 0 to disable (the localhost tests do).
@@ -171,7 +180,7 @@ NodePort 30881, node-local (the test triggers Node 01's pod). Minidumps are off;
 
 ### 4.1 Groups
 
-`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `gitops`, `maintenance` and `links` run every time. `extras` and `edge` run in the weekly scheduled run or with `--extras` (T12, T17, T25). Each group catches its own exceptions and reports them as `ERR-<group>`.
+`static`, `failover`, `stateful`, `opcua`, `splitbrain`, `direct`, `prp`, `gitops`, `maintenance` and `links` run every time (`direct` reports skip without the island clients, `prp` without `prp0`). `--skip <groups>` (default `$SKIP_TEST_GROUPS`) leaves groups out, e.g. `--skip prp`. `extras` and `edge` run in the weekly scheduled run or with `--extras` (T12, T17, T25). Each group catches its own exceptions and reports them as `ERR-<group>`.
 
 ### 4.2 Metrics
 
@@ -188,6 +197,9 @@ NodePort 30881, node-local (the test triggers Node 01's pod). Minidumps are off;
 | Segment B served after (T24) | Split → first write acknowledged by Node 02 for its segment's client |
 | Single ACTIVE after heal (T24) | Link back → Node 01 ACTIVE and Node 02 STANDBY |
 | Reconverged after heal (T24) | Link back → both PLCs hold the same journal, setpoint and version vector, and both stores the same `ids_sha256` (writers paused at the heal) |
+| Write gap (T26) | Longest interval between two acknowledged writes of one island client (it writes every 100 ms), over the event window ± 1 s. Measured on the client's own clock; the window is mapped with an SSH round-trip clock offset |
+| Read gap (T26) | Longest interval without a heartbeat (`Temperature`, 100 ms) from any server the client has a session on |
+| Lost writes (T26) | Per client: writes it had acknowledged in a phase that Node 01's journal doesn't hold after the merge |
 | Client latency | Round trip of each acknowledged store write and PLC `WriteSetpoint`, and of each successful probe request; p50/p95/p99/max per run |
 | Application metrics | Per node and app, every 2 s (`APP_METRICS_S`): replication lag, time since the last peer sync, replication round trip, writes per second, active or standby |
 | Resources | Per layer and node, every 5 s: CPU in millicores, working-set memory in MB, block IO in KB/s; per NIC KB/s; file system and VG usage every 30 s |
@@ -221,6 +233,12 @@ RTO and RPO follow NIST SP 800-34's definitions [NIST-800-34], measured from the
 | T25b | Edge collapse (extra): CPU | `/triggerCpuSpike?seconds=60&threads=4` | The container's `nr_throttled` grows; API `/readyz` longest gap ≤ 2 s on both nodes (`EDGE_API_GAP_S`); PLC longest gap ≤ 2 s (`EDGE_PLC_GAP_S`) |
 | T25c | Edge collapse (extra): disk | `/triggerDiskFill?mb=400&path=/tmp` | Kubelet `Evicted` Event within 150 s (on Kubernetes 1.35 the evicted pod ends `Succeeded`, FAILURES.md #32); node never `DiskPressure`; `/var` free stays above 15% (`EDGE_NODEFS_MIN_PCT`) |
 | T25d | Edge collapse (extra): whole event | – | No VRRP state change on either node, VIP still on Node 01, MicroShift `NRestarts`/PID and etcd's start time unchanged, API and PLC gaps within the limits |
+| T26a | (not in the article) Direct clients, node loss | Cut Node 01's replication and island links for 20 s (`DIRECT_LOSS_S`, `virsh domif-setlink`) and isolate its VRRP and VIP NIC as T20 does (`isolate_cmd`), then restore. Management stays up | Islands: island A's write gap ≤ 1 s (`DIRECT_GAP_LIMIT_S`), writes acked on Node 02, 0 lost. The VIP client's RTO for the same event is reported. Single-writer: info |
+| T26b | (not in the article) Direct clients, node back | resume | Islands: island A back on Node 01 with 0 failed write attempts, 0 lost, journals converged. Single-writer: info |
+| T26c | (not in the article) Direct clients, replication link cut | `virsh domif-setlink` both replication NICs down, 30 s (`DIRECT_CUT_S`) | Islands: both clients write only to Node 01 (highest ServiceLevel), 0 new setpoint conflicts, 0 lost. Single-writer: info |
+| T26d | (not in the article) Direct clients, island split | replication NICs plus Node 01's island-B NIC and Node 02's island-A NIC down, 30 s | Islands: island B's write gap ≤ 1 s with writes on Node 02, 0 lost per client, journals converged, ≥ 1 setpoint conflict logged. Single-writer: info |
+| T27a / T27b | (not in the article) PRP, one LAN cut | Group `prp`, needs `prp0`. `virsh domif-setlink` LAN A (then LAN B) down on both nodes, 20 s (`PRP_CUT_S`), during a 100/s ping Node 01 → Node 02 over `prp0` | Cut proven (the cut port's `rx_packets` on Node 01 stop, the other port's grow); no state change of the shadow instance `VI_PRP` on either node; 0 pings lost, 0 duplicates |
+| T27c | (not in the article) PRP, both LANs cut (control) | both LANs down on both nodes, 20 s | `VI_PRP` changes state on both nodes, and Node 01 holds the shadow VIP again after the heal. Reports the outcome: split (both MASTER) or FAULT on both (`prp0` down because the cut drops carrier) |
 | T24 | Split brain | all traffic between the nodes dropped on both nodes at once (`INPUT`/`OUTPUT` plus raw `PREROUTING`), 30 s (`SPLIT_SECONDS`); clients for segment A (Node 01), segment B (Node 02) and the VIP | Islands: both islands served, 0 acked writes lost (PLC and store), journals identical, setpoints equal, ≥ 1 conflict logged, single ACTIVE and reconvergence measured. Single-writer: converged on Node 01's history and every lost write reported as discarded (warning when writes were discarded, fail otherwise). VIP contention on the flat lab network is reported, not gated |
 
 Every disruption goes through `disruption()` and `record_event()`, which collect the probe samples, both nodes' keepalived journals and the store/PLC status lines.
@@ -234,6 +252,8 @@ Every disruption goes through `disruption()` and `record_event()`, which collect
 | `test_app_metrics.py` | Percentiles, series with rates and gaps for unreachable instances, the index summary |
 | `test_edge_collapse.py` | `config.yaml.j2` with partitioning on and off, all four eviction signals, log rotation bounds, `lvmd.yaml.j2` for the three layouts, `CPUAffinity`-only drop-ins, the buggy app's limits against its LimitRange and quota, T25's pod and availability helpers, the `https-status` probe |
 | `test_split_local.py` | Two real store and PLC processes on localhost with a TCP proxy that cuts the link (`split_proxy.py`): a split with both sides active, then a heal, in both modes |
+| `test_prp.py` | `VI_PRP` rendered only with PRP, on `prp0`, with the VIP instance byte-identical with and without it (and still first for T03); replication peer unaffected; PRP on by default, VRRP on management; cuts leave `prp0` alone; `journal()` hides `VI_PRP` lines unless asked; ping summary parsing; `--skip prp`; the index summary's PRP fields |
+| `test_direct_local.py` | Client-side failover: two real PLCs and two `DualWatcher` island clients; peer and cross links through `split_proxy.py --blackhole` (silent cut), node loss as `SIGSTOP`. Redundancy nodes and ServiceLevel per mode, STANDBY writes only in islands, node loss and return, replication-only cut, island split. Timing gate 1.5 s here (the lab gates at 1 s) |
 
 Each test loads its own copy of the app module with its own data directory (`conftest.py`), so no state leaks between tests.
 
@@ -303,7 +323,8 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 - `run_tests.py` replaces, in results, evidence and console output:
   - node names, FQDNs and short names → `node01` / `node02`;
   - the domain → `<domain>`;
-  - node IPs → `<nodeXX-ip>`, the gateway → `<gateway>`, VIPs → `<vip1>` / `<vip2>`;
+  - node IPs → `<nodeXX-ip>`, their addresses on the extra lab networks → `<nodeXX-repl-ip>`, `<nodeXX-isla-ip>`, `<nodeXX-islb-ip>`, the gateway → `<gateway>`, VIPs → `<vip1>` / `<vip2>`;
+  - the island client hosts → `client-a` / `client-b`;
   - other private IPs → `<ip>`, MACs → `<mac>`.
 - The workflow masks the secrets and the resolved node IPs, short names and domain in logs.
 - `tools/secret_scan.py` (CI and `.githooks/pre-commit`) blocks registry auth blobs, GitHub tokens, private keys, JWT-like tokens and OCM/registry service-account tokens.
@@ -315,7 +336,19 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 | VRRP (IP protocol 112) | Management NIC, unicast | keepalived adverts |
 | 80 | VIP / node | Route (failover-probe) |
 | 30080, 30400 | VIP / node | failover-probe HTTP, TCP |
-| 30500 | VIP (clients), node IP (peer) | replicated-store API and replication |
-| 30484 | VIP (clients), node IP (peer) | OPC-UA PLC, client and replication |
+| 30500 | VIP (clients), node IP or replication-network IP (peer) | replicated-store API and replication |
+| 30484 | VIP (clients), island-network IPs (T26 clients), node IP or replication-network IP (peer) | OPC-UA PLC, client and replication |
 | 30485 | Node IP (local hooks) | PLC role endpoint |
 | 8008 | Bastion | Lab dashboard (httpd) |
+
+## 9. Lab networks (KVM lab, `lab/kvm/lab.sh nets`)
+
+| Network | Kind | NICs | Addresses | Carries |
+|---|---|---|---|---|
+| `ushift` | NAT | both nodes (management + VIP NIC), runner host, client VMs (management) | DHCP reservations | SSH, VRRP, VIP clients |
+| `ushift-repl` | isolated (no host address) | both nodes | `.11`, `.12` | PLC and store replication |
+| `ushift-isla` | isolated | both nodes, client A | `.11`, `.12`, client `.21` | island A's client |
+| `ushift-islb` | isolated | both nodes, client B | `.11`, `.12`, client `.22` | island B's client |
+| `ushift-prpa`, `ushift-prpb` | isolated | both nodes | none on the ports; `prp0` gets `.11`, `.12` in `LAB_PRP_NET` | PRP LAN A and B: `prp0` with T27's shadow VRRP instance and ping stream |
+
+The nodes' NICs are hot-plugged (`virsh attach-interface --persistent`), so existing VMs need no rebuild; the RHEL guest image names them `eth2`–`eth6` in attach order, and `lab.sh` checks both nodes got the same names. Prefixes default to four /24s (`LAB_REPL_NET`, `LAB_ISLA_NET`, `LAB_ISLB_NET`, `LAB_PRP_NET` override them) and live in the lab env file and repo secrets, not in results.

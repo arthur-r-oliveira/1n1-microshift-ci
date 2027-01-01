@@ -43,6 +43,10 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 33 | OPC-UA PLC | Islands: two setpoints from one node in the same millisecond tied in last-write-wins; the earlier value could stick | fixed |
 | 34 | CI | First CI run on the KVM runner: ssh couldn't resolve the node aliases; the runner ignored its `.path` | fixed |
 | 35 | CI | Artifact storage quota full: publish stopped at "Upload dashboard", then run #1139 published a stub although its tests passed | fixed (results handed over on the runner) |
+| 36 | Unit tests | `test_plc_split_brain[islands-4-4]` failed now and then: node02's island production not counted | fixed |
+| 37 | Lab | A local KVM deploy and test overlapped CI runs #36–#37 on the same nodes: old PLC code came back, MicroShift stopped mid-T26, run #37 published a failure | fixed (lab.sh refuses while a CI job runs) |
+| 38 | Lab / T26 | First clean T26 runs: write gaps of 1.1–2.0 s and wrong conflict counts, from four causes (frozen VM's clock, carrier loss, islands promotion stop, runner windows) | fixed |
+| 39 | Test runner / T27 | T27c expected a MASTER/MASTER split of the shadow VRRP instance; the double-LAN cut put it into FAULT on both nodes instead | fixed (expectation) |
 
 ## Replication and application behaviour
 
@@ -163,6 +167,16 @@ CI installs fresh every run, so CI was never affected.
   - T24 fails in single-writer mode if any segment A write (sent to Node 01) is lost.
 
 ## Test runner and tooling
+
+### 36. Islands split test: node02's production sometimes not counted (fixed)
+
+**Symptom:** `tests/test_split_local.py::test_plc_split_brain[islands-4-4]` failed with `KeyError: 'node02'` at the check that node02's island production was counted: 2 failures in about 60 local runs on 20 Dec 2026, while the client-failover tests were being added (the old and new `plc.py` each passed 20 runs in a row, so the rate is too low to blame either).
+
+**Root cause:** the test healed the split right after node02's writes. node02 counts production on its 100 ms process tick while ACTIVE; on a loaded machine the heal could come before its first tick, so there was nothing to count. A fixed-timing assumption in the test, not a replication defect.
+
+**Fix:** in islands mode the test waits until node02 reports its own count (`wait_for`) before healing.
+
+**Guard:** the test itself; no fixed sleeps in the localhost tests (CLAUDE.md).
 
 ### 6. T24 crashed (fixed)
 
@@ -316,6 +330,61 @@ The same quota then broke run #1139 one step earlier: its tests passed (verdict 
 Root cause in numbers (20 Nov): 1707 artifacts, 4.22 GB, of which the `dashboard-*` artifacts were 4.18 GB (569 × about 7 MB, each a full copy of the site gh-pages already holds). They were deleted, and the workflow no longer uploads the dashboard. `results-*` (37.5 MB) and `junit-*` (2.2 MB) stay.
 
 **Guard:** neither the gh-pages push nor the published results depend on artifact storage, and the largest artifact is gone.
+
+### 37. Local lab work overlapped CI runs on the same nodes (fixed)
+
+**Symptom:** on 19 Dec 2026, while T26 was being brought up on the KVM lab with `lab.sh deploy` and `lab.sh test`:
+- After a direct deploy, the PLC still ran the previous `plc.py` (STANDBY ServiceLevel 100 in islands mode, where the new code reports 200). The deployment used the old `plc-app` ConfigMap, and Argo CD Applications were present.
+- In the local test, T26c failed: during a replication-only cut, client B wrote 208 times to node 02 (78 setpoint conflicts).
+- Afterwards, MicroShift had been removed from both nodes.
+
+**Root cause:** CI wasn't idle. `CONTINUOUS_RUNS` was set to false at 23:21 UTC, but run #36 had started before that. GitHub fixes the `vars` context when a run starts, so #36's `next` job still queued run #37 (23:38–23:59 UTC). Both runs deployed through Argo CD from `main`, which brought back the old code over the local direct deploy. Run #37's tests stopped MicroShift on both nodes during the local T26: keepalived went to FAULT on both, both PLCs dropped to STANDBY (ServiceLevel 200 each), and the tie sent each client to its own island's node. Run #37's teardown then removed the stack. Run #37's own results (verdict fail, published) are just as invalid: the local deploy and tests ran during them.
+
+**Fix:**
+- `lab.sh deploy`, `test` and `down` refuse to start while a job runs on this host's runner (a `Runner.Worker` process); `LAB_FORCE=1` overrides.
+- Pausing CI means setting `CONTINUOUS_RUNS=false` **and** cancelling the run in flight (OPERATIONS.md §7).
+- The direct deploy also removes Argo CD Applications left on a node, so switching from `argocd` to `direct` sticks. They carry no finalizer, so the running workloads stay.
+- The local T26 results of that night are discarded; T26 is re-run on an idle lab.
+
+**Guard:** `no_ci_job` in `lab/kvm/lab.sh`. The reverse direction (CI starting during a local run) has no lock: pause CI first.
+
+### 38. T26 write gaps above 1 s on the KVM lab (fixed)
+
+**Symptom:** the first T26 runs on an idle lab (20 Dec 2026, islands mode) failed T26a and T26d:
+- T26a: island A's longest write gap was 1.115 s after node 01 froze; island B's 1.12 s.
+- T26d: island B's longest gap was 1.96 s, then 1.42 s in the next run.
+- T26d reported 0 setpoint conflicts although both islands wrote throughout.
+
+T20 also reported "node02 MASTER 16.65 s after the cut", which is impossible with a 3.6 s master-down interval.
+
+**Root causes (from the client event logs and node journals):**
+1. **Frozen VM.** T26a first simulated node loss with `virsh suspend`, which stops node 01's clock. After `resume`, it was 20 s behind, and chrony marked all sources "too variable" and never stepped: `makestep 1.0 3` allows a step only in its first three updates. Node journal timestamps (T20's figure) and wall-clock timers were off for the rest of the run, and across later deploys. Stepping the clock is no cure: MicroShift's `sysconfwatch` controller restarts MicroShift on a clock change ("Sending SIGTERM to self"). keepalived then goes to FAULT for ~10 s and the VIP moves to node 02, which in one run happened during T26c and sent both clients to node 02 for 13 s. `virsh domtime --sync` didn't help either: it syncs to the guest's emulated RTC, which was paused too.
+2. **Carrier loss reconfigures the node.** A link cut (`virsh domif-setlink`) made NetworkManager deactivate the `lab-*` connection and remove its address. MicroShift saw the node's address set change ("Updating default router service status") and reprogrammed the NodePort path. OPC-UA sessions and writes on the node's *other*, uncut NICs stalled for 1–2 s, at every cut and every heal.
+3. **Islands promotion stopped writes.** When keepalived promoted node 02 (3.6 s after the loss), the PLC entered CATCHING_UP (ServiceLevel 1, writes rejected) while it tried a 1 s exchange with the frozen peer. Client A had no other server: the write failed (`BadUnexpectedError`), and the client benched that server for 1 s.
+4. **Runner measurement.**
+   - Each phase's ±1 s padding reached into the runner's own `converge()` write pauses (~1.4 s), which then counted as a write gap.
+   - Conflicts were read on node 01 only, but which node logs a concurrent write depends on which side merges the other's entries first. In that run node 02 logged them.
+   - Write ids were fixed per client (A from 3,000,000, B from 4,000,000), and PLC writes are idempotent by id. On a lab that isn't torn down between runs (`lab.sh test` twice), the second run's writes repeated ids already in the journals: no new entries, so no conflicts (T26d reported 0), and "0 acked writes lost" held trivially. CI is unaffected: every run starts from a fresh install.
+
+**Fixes:**
+1. T26a no longer freezes the VM. Node loss cuts node 01's replication and island links on the host, and isolates its VRRP and VIP NIC with T20's `isolate_cmd`; the node's clock keeps running. A first version cut the VIP NIC's link instead: keepalived saw the carrier drop, went to FAULT, and its priority-0 advert reached node 02 over the management NIC (same subnet), so the VIP took over in 1.4 s like a planned stop rather than a node loss. Power loss doesn't stop a clock either: the node reboots with a correct one. The PLC's role lease now uses the monotonic clock, so a clock step can't expire it.
+2. Role `lab_nets` sets `ignore-carrier=yes` for the lab interfaces (`/etc/NetworkManager/conf.d/90-lab-nets.conf`): addresses stay through a link loss, and nothing reconfigures. A production 1+1 with dedicated replication or island links needs the same setting, or a cable pull stalls clients on the node's other links.
+3. In islands mode, promotion changes the role at once and runs one exchange in the background. A STANDBY already takes writes and merges every second. The startup catch-up of a restarted pod is unchanged (T22). The client retries the only remaining server every 50 ms instead of benching it for 1 s.
+4. Phase windows stop at the runner's write pauses, and a phase's conflict count is the larger of the two nodes' deltas. Write ids are new on every run: a base from the clock (10 000 per second), with the writer in the fraction (A .001, B .002, VIP client .003).
+
+**Result:** with fixes 2–4 (node loss still by `virsh suspend`), T26a's write gap was 0.30–0.34 s for island A and 0.26–0.32 s for island B over three runs, against 3.6–4.6 s RTO through the VIP for the same event; T26d's gap was 0.32–0.40 s over two runs. Three runs: unconfirmed until CI collects more.
+
+**Guard:** T26a's node loss is link cuts plus `isolate_cmd` (`tools/run_tests.py`); the `lab_nets` NetworkManager drop-in; `test_direct_local.py` asserts that an islands promotion goes straight to ACTIVE at ServiceLevel 255 (it fails on the old code).
+
+### 39. T27c expected a split; the shadow instance went to FAULT on both nodes (fixed)
+
+**Symptom:** the first local run with PRP (KVM lab, 1 Jan 2027, single-writer) failed T27c: after both PRP LANs were cut for 20 s, node 02's `VI_PRP` never entered MASTER. Its states were FAULT → BACKUP on node 02 and FAULT → BACKUP → MASTER on node 01. T27a and T27b passed: 0 of 2 400 pings lost, no transition, cut proven by the port counters.
+
+**Root cause:** `virsh domif-setlink` drops carrier on the node's own ports. With both ports down, the hsr driver takes `prp0` itself down ("Netlink reports prp0 down" in both journals), and keepalived puts an instance whose interface is down into FAULT. Node 01 also sent a priority-0 advert on the way out. No node held the shadow VIP during the cut: an outage, not a split. A MASTER/MASTER split needs carrier to stay up, such as a switch failing further away, which this cut can't produce. The test expected the wrong thing.
+
+**Fix:** T27c is a control. It passes when `VI_PRP` changes state on both nodes and node 01 is master again after the heal. It reports the outcome (`prp_outcome`): split, or FAULT on both. Re-run of the `prp` group on the same lab: T27a–c pass.
+
+**Guard:** `test_prp.py::test_prp_outcome` classifies the states seen in this run as "FAULT on both".
 
 ## Behaviour by design, reported as findings
 

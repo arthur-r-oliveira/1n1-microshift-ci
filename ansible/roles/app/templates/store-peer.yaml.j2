@@ -1,5 +1,7 @@
 # Per-node settings for the replicated store (not in git: they differ per node).
 {% set peer = groups['microshift_nodes'] | difference([inventory_hostname]) | first %}
+{# Replication runs on the repl network when it exists (lab_nets), else on the management network. #}
+{% set peer_ip = (lab_repl | first).prefix ~ '.' ~ lab_net_octet[peer] if lab_repl else hostvars[peer].ansible_default_ipv4.address %}
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -11,7 +13,7 @@ metadata:
   name: store-peer
   namespace: {{ store_namespace }}
 data:
-  PEER_URL: http://{{ hostvars[peer].ansible_default_ipv4.address }}:{{ store_nodeport }}
+  PEER_URL: http://{{ peer_ip }}:{{ store_nodeport }}
   REPLICATION_MODE: {{ replication_mode }}
 ---
 apiVersion: v1
@@ -25,7 +27,7 @@ metadata:
   name: plc-peer
   namespace: {{ plc_namespace }}
 data:
-  PEER_OPCUA: opc.tcp://{{ hostvars[peer].ansible_default_ipv4.address }}:{{ plc_nodeport }}/
+  PEER_OPCUA: opc.tcp://{{ peer_ip }}:{{ plc_nodeport }}/
   REPLICATION_MODE: {{ replication_mode }}
   # Endpoint the PLC advertises to clients: the VIP, not 0.0.0.0.
   OPCUA_ENDPOINT: opc.tcp://{{ (keepalived_active_vips | first).address }}:{{ plc_nodeport }}/

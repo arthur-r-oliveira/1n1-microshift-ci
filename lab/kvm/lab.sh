@@ -4,6 +4,8 @@
 #
 #   lab/kvm/lab.sh up          # network + two RHEL 9.8 node VMs (package mode)
 #   NODE_IMAGE=disk.qcow2 lab/kvm/lab.sh up   # nodes from a bootc qcow2 (image mode)
+#   lab/kvm/lab.sh nets        # replication, island and PRP LAN A/B networks; hot-plugs the NICs into the nodes
+#   lab/kvm/lab.sh clients     # one small OPC-UA client VM per island (T26, client-side failover)
 #   lab/kvm/lab.sh bastion     # RHEL 9.8 build host for bootc images (user-docs/IMAGE-MODE.md)
 #   lab/kvm/lab.sh deploy      # storage.yml + site.yml from this checkout
 #   lab/kvm/lab.sh test [args] # tools/run_tests.py (default: --extras), then publish locally
@@ -13,7 +15,7 @@
 #   lab/kvm/lab.sh watch       # one screen: nodes + pods, keys trigger the runaway app
 #   lab/kvm/lab.sh cockpit     # Cockpit + PCP on both nodes (local lab only)
 #   lab/kvm/lab.sh runner      # make this host the CI lab: GitHub runner (label ushift-lab)
-#   lab/kvm/lab.sh down [--all] # remove the node VMs and disks (--all: bastion and network too)
+#   lab/kvm/lab.sh down [--all] # remove the node and client VMs (--all: bastion and networks too)
 #
 # Inputs (never committed; see user-docs/OPERATIONS.md "Local KVM lab"):
 #   RHEL_IMAGE   RHEL 9.8 KVM guest image (default ~/Downloads/rhel-9.8-x86_64-kvm.qcow2)
@@ -42,9 +44,35 @@ APPS_GB=${LAB_APPS_GB:-40}
 DASHBOARD_PORT=${LAB_DASHBOARD_PORT:-8088}
 NODES=(node01 node02)
 
-declare -A IP=([node01]=$SUBNET.11 [node02]=$SUBNET.12 [bastion]=$SUBNET.5)
-declare -A MAC=([node01]=52:54:00:15:00:11 [node02]=52:54:00:15:00:12 [bastion]=52:54:00:15:00:05)
+CLIENTS=(client-a client-b)
+CLIENT_MEMORY_MB=${LAB_CLIENT_MEMORY_MB:-1536}
+
+declare -A IP=([node01]=$SUBNET.11 [node02]=$SUBNET.12 [bastion]=$SUBNET.5 [client-a]=$SUBNET.31 [client-b]=$SUBNET.32)
+declare -A MAC=([node01]=52:54:00:15:00:11 [node02]=52:54:00:15:00:12 [bastion]=52:54:00:15:00:05
+                [client-a]=52:54:00:15:00:31 [client-b]=52:54:00:15:00:32)
 declare -A VIPMAC=([node01]=52:54:00:15:00:21 [node02]=52:54:00:15:00:22)
+
+# Extra isolated networks (no host address, no NAT), for client-side failover
+# (T26): replication between the nodes, and one client network per island.
+# Both nodes sit on both island networks (their own island plus the cross
+# link), so a split is a real link cut: virsh domif-setlink, no iptables.
+# Nodes get .11/.12 on each (Ansible role lab_nets), island clients .21/.22.
+# prpa/prpb: the two independent LANs of a PRP pair (IEC 62439-3, role prp);
+# the nodes' prp0 sits on both and gets .11/.12 in PRP_NET, for T27's own
+# traffic. LAB_PRP_ENABLED=false writes PRP_ENABLED=false (no prp0).
+EXTRA_NETS=(repl isla islb prpa prpb)
+declare -A NET_PREFIX=([repl]=${LAB_REPL_NET:-192.168.151} [isla]=${LAB_ISLA_NET:-192.168.152}
+                       [islb]=${LAB_ISLB_NET:-192.168.153})
+PRP_PREFIX=${LAB_PRP_NET:-192.168.154}
+declare -A NET_BRIDGE=([repl]=virbr-usrepl [isla]=virbr-usisla [islb]=virbr-usislb
+                       [prpa]=virbr-usprpa [prpb]=virbr-usprpb)
+nic_mac() { # node|client net -> MAC of that VM's NIC on that network
+  local id; case $2 in repl) id=1 ;; isla) id=2 ;; islb) id=3 ;; prpa) id=4 ;; prpb) id=5 ;; esac
+  case $1 in node01) echo "52:54:00:15:0$id:11" ;; node02) echo "52:54:00:15:0$id:12" ;;
+             client-a) echo "52:54:00:15:02:21" ;; client-b) echo "52:54:00:15:03:22" ;; esac
+}
+declare -A CLIENT_NET=([client-a]=isla [client-b]=islb)
+declare -A CLIENT_OCTET=([client-a]=21 [client-b]=22)
 
 die() { echo "lab: $*" >&2; exit 1; }
 log() { echo "lab: $*"; }
@@ -69,7 +97,7 @@ ensure_key() {
   mkdir -p "$STATE" && chmod 0700 "$STATE"
   [[ -f $STATE/id_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C ushift-lab -f "$STATE/id_ed25519"
   {
-    for n in "${NODES[@]}" bastion; do
+    for n in "${NODES[@]}" bastion "${CLIENTS[@]}"; do
       printf 'Host ushift-%s\n  HostName %s\n' "$n" "${IP[$n]}"
     done
     printf 'Host *\n  User root\n  IdentityFile %s/id_ed25519\n  IdentitiesOnly yes\n' "$STATE"
@@ -95,6 +123,100 @@ ensure_network() {
 </network>
 EOF
   virsh net-autostart "$NET" && virsh net-start "$NET"
+}
+
+ensure_extra_networks() {
+  local x
+  for x in "${EXTRA_NETS[@]}"; do
+    virsh net-info "$NET-$x" >/dev/null 2>&1 && continue
+    # Isolated L2 segment: no <ip>, so the host has no address on it and
+    # libvirt neither routes nor NATs it.
+    virsh net-define /dev/stdin <<NETXML
+<network>
+  <name>$NET-$x</name>
+  <bridge name='${NET_BRIDGE[$x]}' stp='on' delay='0'/>
+</network>
+NETXML
+    virsh net-autostart "$NET-$x" && virsh net-start "$NET-$x"
+  done
+  # Mgmt DHCP reservations for the client VMs (networks defined before them lack these).
+  local c
+  for c in "${CLIENTS[@]}"; do
+    virsh net-dumpxml "$NET" | grep -q "${MAC[$c]}" && continue
+    virsh net-update "$NET" add-last ip-dhcp-host \
+      "<host mac='${MAC[$c]}' name='ushift-$c' ip='${IP[$c]}'/>" --live --config >/dev/null
+  done
+}
+
+has_nic() { virsh domiflist "$1" | grep -qi "$2"; }
+
+# Replication and island NICs for the nodes, hot-plugged (no rebuild). New
+# NICs get the next ethN names in the RHEL guest image, in attach order.
+cmd_nets() {
+  need_libvirt
+  ensure_key; ensure_network; ensure_extra_networks
+  local n x live
+  for n in "${NODES[@]}"; do
+    live=()
+    [[ $(virsh domstate "ushift-$n") == running ]] && live=(--live)
+    for x in "${EXTRA_NETS[@]}"; do
+      has_nic "ushift-$n" "$(nic_mac "$n" "$x")" && continue
+      virsh attach-interface "ushift-$n" network "$NET-$x" --mac "$(nic_mac "$n" "$x")" --model virtio \
+        --persistent "${live[@]}" >/dev/null
+      log "ushift-$n: NIC on $NET-$x"
+    done
+  done
+  lab_path
+  write_env
+  log "nets ready. Next: lab/kvm/lab.sh clients, then lab/kvm/lab.sh deploy (role lab_nets sets the addresses)"
+}
+
+# One small client VM per island (OPC-UA DualWatcher, T26): a mgmt NIC for SSH
+# and packages, and a NIC on its island network with a static address.
+cmd_clients() {
+  need_libvirt
+  [[ -f $RHEL_IMAGE ]] || die "RHEL 9.8 KVM guest image not found at $RHEL_IMAGE (set RHEL_IMAGE)"
+  [[ -f $STATE/rhsm.env ]] || die "missing $STATE/rhsm.env (RHSM_ORG, RHSM_ACTIVATION_KEY)"
+  ensure_key; ensure_network; ensure_extra_networks; ensure_pool
+  upload "$RHEL_IMAGE" rhel-9.8-base.qcow2 qcow2
+  local c
+  for c in "${CLIENTS[@]}"; do
+    if virsh dominfo "ushift-$c" >/dev/null 2>&1; then log "ushift-$c exists"; continue; fi
+    virsh vol-create-as "$POOL" "ushift-$c.qcow2" 20G --format qcow2 \
+      --backing-vol rhel-9.8-base.qcow2 --backing-vol-format qcow2 >/dev/null
+    upload "$(seed_iso "$c" 1 python3.12 python3.12-pip)" "ushift-$c-seed.iso" raw
+    virt-install --name "ushift-$c" --osinfo rhel9.7 --import --noautoconsole \
+      --vcpus 1 --cpu host-passthrough --memory "$CLIENT_MEMORY_MB" --machine q35 --boot uefi \
+      --disk "vol=$POOL/ushift-$c.qcow2,bus=virtio" \
+      --disk "vol=$POOL/ushift-$c-seed.iso,device=cdrom,bus=sata" \
+      --network "network=$NET,mac=${MAC[$c]},model=virtio" \
+      --network "network=$NET-${CLIENT_NET[$c]},mac=$(nic_mac "$c" "${CLIENT_NET[$c]}"),model=virtio" \
+      --graphics none --rng /dev/urandom
+  done
+  lab_path
+  for c in "${CLIENTS[@]}"; do
+    log "waiting for ushift-$c (cloud-init, RHSM registration, python3.12)"
+    for _ in $(seq 120); do ssh -o ConnectTimeout=5 "ushift-$c" 'cloud-init status --wait >/dev/null; true' 2>/dev/null && break; sleep 5; done
+    local x=${CLIENT_NET[$c]}
+    # Island NIC: static, no gateway (the mgmt NIC keeps the default route);
+    # the asyncua version the tests pin, in a venv run_tests.py uses.
+    ssh "ushift-$c" bash -s -- "$(nic_mac "$c" "$x")" "${NET_PREFIX[$x]}.${CLIENT_OCTET[$c]}/24" <<'CLIENTSETUP' \
+      || die "client setup failed on ushift-$c"
+set -e
+mac=$1 addr=$2
+dev=$(ip -o link | awk -F': ' -v m="$mac" 'index($0, m) {print $2}')
+[ -n "$dev" ] || { echo "no NIC with $mac" >&2; exit 1; }
+nmcli -t -f NAME,DEVICE connection show | awk -F: -v d="$dev" '$2 == d && $1 != "island" {print $1}' |
+  while read -r n; do nmcli connection delete "$n" >/dev/null; done
+nmcli connection show island >/dev/null 2>&1 || nmcli connection add type ethernet con-name island ifname "$dev"   ipv4.method manual ipv4.addresses "$addr" ipv4.never-default yes ipv6.method disabled >/dev/null
+nmcli connection up island >/dev/null
+[ -x /opt/opcua-client/bin/python ] || python3.12 -m venv /opt/opcua-client
+/opt/opcua-client/bin/pip install -q 'asyncua==2.1.0'
+CLIENTSETUP
+    virsh autostart "ushift-$c" >/dev/null
+  done
+  write_env
+  log "clients ready (ushift-client-a on island A, ushift-client-b on island B)"
 }
 
 ensure_pool() {
@@ -210,6 +332,25 @@ write_env() {
   local vipnic
   vipnic=$(ssh ushift-node01 "ip -o link | awk -F': ' '/${VIPMAC[node01]}/ {print \$2}'")
   [[ -n $vipnic ]] || die "could not find the VIP NIC on ushift-node01"
+  # Extra NICs (lab.sh nets): their names, which must match on both nodes.
+  local extra="" x a b c
+  for x in "${EXTRA_NETS[@]}"; do
+    has_nic ushift-node01 "$(nic_mac node01 "$x")" || continue
+    a=$(ssh ushift-node01 "ip -o link | awk -F': ' '/$(nic_mac node01 "$x")/ {print \$2}'")
+    b=$(ssh ushift-node02 "ip -o link | awk -F': ' '/$(nic_mac node02 "$x")/ {print \$2}'")
+    [[ -n $a && $a == "$b" ]] || die "$x NIC: names differ or are missing on the nodes ('$a' vs '$b'); re-run lab.sh nets"
+    case $x in
+      repl) extra+="REPL_IF=$a"$'\n'"REPL_NET=${NET_PREFIX[repl]}"$'\n' ;;
+      isla) extra+="ISLAND_A_IF=$a"$'\n'"ISLAND_A_NET=${NET_PREFIX[isla]}"$'\n' ;;
+      islb) extra+="ISLAND_B_IF=$a"$'\n'"ISLAND_B_NET=${NET_PREFIX[islb]}"$'\n' ;;
+      prpa) extra+="PRP_IF_A=$a"$'\n'"PRP_NET=$PRP_PREFIX"$'\n'"PRP_ENABLED=${LAB_PRP_ENABLED:-true}"$'\n' ;;
+      prpb) extra+="PRP_IF_B=$a"$'\n' ;;
+    esac
+  done
+  for c in "${CLIENTS[@]}"; do
+    virsh dominfo "ushift-$c" >/dev/null 2>&1 || continue
+    case $c in client-a) extra+="CLIENT_A_HOST=ushift-client-a"$'\n' ;; client-b) extra+="CLIENT_B_HOST=ushift-client-b"$'\n' ;; esac
+  done
   umask 077
   cat > "$STATE/env" <<EOF
 NODE0_HOST=ushift-node01
@@ -220,7 +361,18 @@ STORAGE_APPS_DISK=/dev/vdb
 APP_DEPLOY_METHOD=direct
 BUGGY_APP_ENABLED=true
 RAW_EVIDENCE_DIR=$STATE/raw
+${extra}
 EOF
+}
+
+# The lab has one set of nodes. A CI job on this host's runner (Runner.Worker)
+# and a local deploy or test must not overlap: each undoes the other's state
+# (FAILURES.md #37). LAB_FORCE=1 skips the check.
+no_ci_job() {
+  [[ ${LAB_FORCE:-0} == 1 ]] && return 0
+  if pgrep -f 'Runner\.Worker' >/dev/null; then
+    die "a GitHub Actions job is running on this host's runner; wait for it (or cancel the run) and retry"
+  fi
 }
 
 load_env() {
@@ -239,6 +391,7 @@ load_env() {
 
 cmd_deploy() {
   load_env
+  no_ci_job
   cd "$REPO/ansible"
   ansible-playbook storage.yml
   ansible-playbook site.yml
@@ -246,6 +399,7 @@ cmd_deploy() {
 
 cmd_test() {
   load_env
+  no_ci_job
   cd "$REPO"
   local args=("$@"); [[ ${#args[@]} -gt 0 ]] || args=(--extras)
   mkdir -p results/kvm
@@ -348,8 +502,9 @@ EOF
 }
 
 cmd_down() {
+  no_ci_job
   need_libvirt
-  local vms=("${NODES[@]}")
+  local vms=("${NODES[@]}" "${CLIENTS[@]}")
   [[ ${1:-} == --all ]] && vms+=(bastion)
   for n in "${vms[@]}"; do
     virsh destroy "ushift-$n" >/dev/null 2>&1 || true
@@ -357,14 +512,17 @@ cmd_down() {
     rm -rf "$STATE/seed-$n"
   done
   if [[ ${1:-} == --all ]]; then
-    virsh net-destroy "$NET" >/dev/null 2>&1 || true
-    virsh net-undefine "$NET" >/dev/null 2>&1 || true
+    local x
+    for x in "" "${EXTRA_NETS[@]/#/-}"; do
+      virsh net-destroy "$NET$x" >/dev/null 2>&1 || true
+      virsh net-undefine "$NET$x" >/dev/null 2>&1 || true
+    done
   fi
   rm -f "$STATE/env" "$STATE/known_hosts"
   log "down (the base image stays in pool $POOL; virsh vol-delete --pool $POOL rhel-9.8-base.qcow2 removes it)"
 }
 
 case ${1:-} in
-  up|bastion|deploy|test|dashboard|offline|rings|watch|cockpit|runner|down) c=$1; shift; "cmd_$c" "$@" ;;
-  *) sed -n '2,27p' "$0"; exit 2 ;;
+  up|nets|clients|bastion|deploy|test|dashboard|offline|rings|watch|cockpit|runner|down) c=$1; shift; "cmd_$c" "$@" ;;
+  *) sed -n '2,29p' "$0"; exit 2 ;;
 esac

@@ -31,7 +31,7 @@ BADGE_DAYS = 90  # ~13 runs at the weekly schedule
 # to publish anything that slipped through.
 PRIVATE_IP_RE = re.compile(r"\b(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)(?:\.\d{1,3}){2,3}\b")
 MAC_RE = re.compile(r"\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b", re.I)
-LAB_ENV = ("NODE0_HOST", "NODE1_HOST", "VIP_ADDRESS", "VIP2_ADDRESS")
+LAB_ENV = ("NODE0_HOST", "NODE1_HOST", "VIP_ADDRESS", "VIP2_ADDRESS", "CLIENT_A_HOST", "CLIENT_B_HOST")
 
 
 def lab_identifiers(environ=os.environ):
@@ -150,6 +150,25 @@ def summary(r):
                        if k in ("reconverged_after_s", "single_active_after_s", "segment_b_serving_after_s",
                                 "plc_writes_lost", "plc_discarded", "store_lost", "store_discarded",
                                 "setpoint_conflicts", "both_active_plc")},
+        # T26 (client-side failover): island A's longest write gap after node 01's
+        # loss, and the same event through the VIP.
+        "direct": {k: v for k, v in {
+            "gap_s": ((r.get("direct") or {}).get("T26a_A") or {}).get("write_gap_s"),
+            "vip_rto_s": ((r.get("direct") or {}).get("vip") or {}).get("rto_s"),
+            "split_gap_s": ((r.get("direct") or {}).get("T26d_B") or {}).get("write_gap_s"),
+            "lost": sum(((r.get("direct") or {}).get("lost_total") or {}).values()) if r.get("direct") else None,
+        }.items() if v is not None},
+        # T27 (prp0 deployed): packets lost per single-LAN cut, and shadow VRRP
+        # transitions across both single-LAN cuts (0 expected).
+        "prp_enabled": bool(r.get("prp_enabled")),
+        "prp": {k: v for k, v in {
+            "ping_lost_a": ((r.get("prp") or {}).get("T27a") or {}).get("ping_lost"),
+            "ping_lost_b": ((r.get("prp") or {}).get("T27b") or {}).get("ping_lost"),
+            "vrrp_changes_single_lan": sum(len(states) for t in ("T27a", "T27b")
+                                           for states in (((r.get("prp") or {}).get(t) or {})
+                                                          .get("vrrp_changes") or {}).values())
+            if r.get("prp") else None,
+        }.items() if v is not None},
         "resources": resource_summary(r),
         "app": app_summary(r),
     }

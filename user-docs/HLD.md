@@ -117,7 +117,7 @@ Both stateful workloads use **primary-backup replication** [DS4 §Consistency an
 |---|---|---|
 | Protocol to the client | HTTP (NodePort 30500) | OPC-UA (NodePort 30484): subscriptions plus the `WriteSetpoint` method |
 | Replication between instances | HTTP `POST /replicate`, `GET /records` | OPC-UA method calls `Replicate`, `GetJournal` |
-| Status exposed | `/stats` | `ServiceLevel` (255 Healthy/active, 100 Degraded/standby, 1 NoData/catching up [OPCUA-P4-SL]), `Peer.*` nodes |
+| Status exposed | `/stats` | `ServiceLevel` (255 Healthy/active; standby 200 Healthy in islands mode, where it takes writes, 100 Degraded in single-writer mode; 1 NoData/catching up [OPCUA-P4-SL]), `RedundancySupport` Hot, `ServerUriArray`, `Peer.*` nodes |
 | Role source | keepalived notify and sync hooks | keepalived notify and sync hooks (port 30485) |
 
 ### 4.4 Islands and split brain
@@ -205,6 +205,99 @@ The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/Do
 
 The control-plane view held in all five runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab.sh test` now marks such runs `+dirty` in their ref.
 
+### 4.8 Client-side failover next to the VIP (T26)
+
+The VIP path waits for keepalived: after a node loss, the 3.61 s VRRP master-down interval plus the PLC's promotion. Some plants can't wait that long. The same deployment therefore also serves a second path: each island has its own OPC-UA client (SCADA/HMI) that knows **both** nodes' addresses, bypasses keepalived, detects the failure itself and writes to the surviving node. This is OPC UA **non-transparent server redundancy** [OPCUA-P4-6.6]: the servers expose `ServerRedundancy` (`RedundancySupport`, `ServerUriArray`) and `ServiceLevel`; the client keeps a session and a subscription on every server ("Hot") and uses the one with the highest ServiceLevel.
+
+| | VIP path (T18–T24) | Direct path (T26) |
+|---|---|---|
+| Client knows | the VIP | both nodes' island addresses |
+| Who detects a failure | keepalived (health check, VRRP adverts) | the client: no heartbeat for 0.3 s, or a write that times out or is refused |
+| Writes go to | the VRRP MASTER | the reachable server with the highest ServiceLevel; a tie goes to the own island's node |
+| Node loss costs at least | 3.61 s (master-down interval) | the client's detection plus one write |
+| Needs | nothing on the client | islands mode (active-active writes), a client that implements the switch |
+
+Both paths run against the same PLC pods at the same time, and T26 measures them on the same events.
+
+**Active-active writes.** In islands mode a STANDBY accepts writes too, so the survivor takes them at once, without a promotion. The rules for diverged histories are those of section 4.4: union merge, G-counter, last-write-wins setpoint with conflicts logged. VIP clients only reach the MASTER, so nothing changes for them. In single-writer mode a STANDBY stays read-only (ServiceLevel 100), and a direct client can only wait for keepalived: T26 then reports for comparison, without gating.
+
+**One writer while clients see both nodes.** The MASTER reports 255 and the STANDBY 200, so every client that can reach the MASTER writes there; keepalived stays the tiebreaker. Histories diverge only when a client can reach just the other node, which is an island split.
+
+| ServiceLevel | Meaning (Part 4 subrange) | Client |
+|---|---|---|
+| 255 | ACTIVE, Healthy | preferred |
+| 200 | STANDBY in islands mode, Healthy (takes writes) | used if the MASTER is unreachable |
+| 100 | STANDBY in single-writer mode, Degraded (read-only) | writes refused |
+| 1 | catching up after a start or promotion, NoData | not used |
+
+**Near-zero RPO.** A write is replicated synchronously to the peer within 0.1 s when a peer session is open; otherwise it is acknowledged locally (availability first) and anti-entropy sends it later. Writes acknowledged by a node that is then lost stay on that node until it returns, and are merged then: T26 checks that none is lost after the merge.
+
+**Lab topology.** Separate networks make the cuts real (KVM lab, `lab/kvm/lab.sh nets` and `clients`; details in [LLD §9](LLD.md#9-lab-networks-kvm-lab-labkvmlabsh-nets)):
+
+| Network | Members | Carries |
+|---|---|---|
+| management (NAT) | both nodes, runner, client VMs | SSH, VRRP, VIP clients |
+| replication (isolated) | both nodes | PLC and store replication |
+| island A (isolated) | both nodes, client A | island A's client |
+| island B (isolated) | both nodes, client B | island B's client |
+
+Client and replication paths are cut for real (`virsh domif-setlink` on the runner host). Node loss cuts Node 01's replication and island links, and isolates its VRRP and VIP NIC exactly as T20 does (VRRP dropped before the VIP NIC goes down; otherwise keepalived's FAULT advert reaches Node 02 over the management NIC and the takeover is a planned one). Management stays up for the runner. A frozen VM (`virsh suspend`) was tried first: it comes back with a stale clock, and stepping the clock restarts MicroShift, which moves the VIP ([FAILURES.md #38](FAILURES.md)). An island split cuts replication and both cross links (Node 01 on island B, Node 02 on island A); VRRP on the management network is untouched, so keepalived doesn't split, and island B's writes are taken by Node 02 as STANDBY.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant A as Island A client
+  participant N1 as Node 01 (MASTER, 255)
+  participant N2 as Node 02 (STANDBY, 200)
+  A->>N1: WriteSetpoint (sessions open on both nodes)
+  N1->>N2: Replicate (≤ 0.1 s, then ack)
+  Note over N1: node lost (links cut)
+  A--xN1: no heartbeat for 0.3 s: abort the write in flight
+  A->>N2: same write id
+  N2-->>A: ack (STANDBY takes writes in islands mode)
+  Note over N1,N2: Node 01 back: catch-up (ServiceLevel 1), merge, then 255
+  A->>N1: back to its own node
+```
+
+**What the standard doesn't cover.** OPC UA assumes the servers of a redundant set keep their data in step and doesn't say how, or what happens when they can't talk. Accepting writes on both sides and merging later is this application's choice. Sessions and subscriptions aren't mirrored between the servers (that would be HotAndMirrored or Transparent), so the client holds its own session on each one. See [REFERENCES](REFERENCES.md#conformance-note-opc-ua-redundancy).
+
+**Evidence.** The localhost tests (`tests/test_direct_local.py`) check the logic in every lint run. Timing comes only from T26 on the lab; no finding is drawn from it until enough runs exist in both modes. First local KVM runs (3, islands mode, 20 Dec 2026, uncommitted branch `direct-client-failover`; unconfirmed):
+
+| Event | Direct client, longest write gap | VIP client, same event |
+|---|---|---|
+| Node 01 loss (T26a, silent: no priority-0 advert) | island A 0.30–0.39 s, island B 0.21–0.22 s | RTO 2.9 and 3.6 s; one run 9.7 s, not explained yet (T20's published maximum is 4.8 s) |
+| Node 01 back (T26b) | island A 0.15–0.21 s | n/a |
+| Replication cut only (T26c) | every write on Node 01: one writer, 0 conflicts | n/a |
+| Island split, 30 s (T26d) | island B 0.56–0.60 s; ~330 conflicts logged, last write wins | n/a |
+
+0 acknowledged writes lost per writer in every run. The first runs on the lab exposed four lab and runner defects, fixed before these numbers ([FAILURES.md #38](FAILURES.md)).
+
+### 4.9 PRP between the nodes (T27)
+
+The article puts VRRP on the management NIC. One switch or cable between the two nodes is then a single point of failure for VRRP: losing it is the split brain of T24. PRP (Parallel Redundancy Protocol, IEC 62439-3) is the plant-network answer. Each node joins two independent LANs, sends every frame on both, and the receiver keeps the first copy. Losing one LAN costs no frame and no time.
+
+Role `prp` builds `prp0` on each node on every run, unless `PRP_ENABLED=false` or the lab lacks the two NICs. It is a kernel `hsr` device in PRP mode over two NICs on the lab networks `prpa` and `prpb`, with no gateway, so MicroShift keeps `br-ex` on the management NIC. This is the side-network layout that passed on Single Node OpenShift in [PRP-OCP]. Putting `prp0` under `br-ex` is blocked there and not tried here.
+
+**The article's paths stay as they are.** If the VIP instances and replication moved onto `prp0`, every other result (T05/T06, T18–T26) would describe a layout the article doesn't have. Instead, `prp0` carries T27's own traffic:
+
+| Traffic on `prp0` | What it stands for |
+|---|---|
+| Shadow keepalived instance `VI_PRP` (VRID 60, `advert_int 1`, priority 100/99, unicast, a VIP at `.10` of `PRP_NET`, no health check) | VRRP between the nodes, with the same timers as the VIP instances. It changes state only when adverts over the PRP pair stop |
+| 100/s ping from Node 01 to Node 02 (reply timeout 1 s) | Any traffic between the nodes, such as replication |
+
+`VI_PRP` has no `notify` hooks and its VIP isn't used by any client. `journal()` in `run_tests.py` drops its lines, so the other tests read the VIP instances only.
+
+**What T27 checks.**
+- **One LAN cut (T27a: LAN A, T27b: LAN B).** `virsh domif-setlink` on both nodes, 20 s. To pass:
+  - `VI_PRP` changes state on neither node;
+  - 0 pings lost, 0 duplicates (a duplicate means the receiver failed to drop the second copy);
+  - the cut is proven: the cut port's receive counter stops while the other one keeps counting. Zero loss alone proves nothing, because a cut that never happened also loses nothing ([PRP-OCP] found this with a no-op cut).
+- **Both LANs cut (T27c).** A control: `VI_PRP` must change state on both nodes, and Node 01 must be master again after the heal. Without it, the silence in T27a/b could mean the instance doesn't react at all. `virsh domif-setlink` drops carrier on the nodes' own ports. With both down, `prp0` itself goes down, and keepalived puts `VI_PRP` into FAULT on both nodes: no MASTER anywhere, an outage rather than a split (first local run, 1 Jan 2027; unconfirmed). A MASTER/MASTER split needs carrier to stay up, such as a switch failing further away, which this cut can't produce. T27c reports which of the two happened.
+
+**Scope.** PRP protects the path, not the nodes. T27 shows what PRP would give the article's VRRP, not a measurement of the VIP instances themselves. Leave T27 out with the `prp` group (`run_tests.py --skip prp`, or the repo variable `SKIP_TEST_GROUPS=prp`). Leave `prp0` out entirely with `PRP_ENABLED=false`.
+
+On RHEL 9.8 (kernel 5.14.0-687.5.3.el9_8) `hsr.ko` ships in `kernel-modules-core`, a base package, so image-mode builds need nothing extra. NetworkManager 1.54.3 has the `hsr` connection type (checked on the KVM lab, 1 Jan 2027). If `modinfo hsr` finds nothing on another build, role `prp` installs `kernel-modules-extra` (package mode). Each run records the providing package in `environment.hsr_module`. No runs yet, so no finding until there are.
+
 ## 5. Non-functional design
 
 - **Repeatability:** a fresh install per run, a pinned controller toolchain (`tools/ci-setup.sh`), pinned collections, and pinned image tags for the workloads.
@@ -227,7 +320,7 @@ The control-plane view held in all five runs: API `/readyz` was 100% available o
 
 ## 6. Environment and constraints
 
-- **Since 19 Nov 2026 (the KVM lab):** two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk for VG `apps`) on the maintainer's Fedora workstation (`lab/kvm/lab.sh`). Each has a management NIC and a VIP NIC (`eth1`) on one private NAT subnet. The GitHub runner (`kvm-ushift-lab`, label `ushift-lab`) runs on the same workstation as a user service and starts at boot. CI runs only while the workstation is powered on.
+- **Since 19 Nov 2026 (the KVM lab):** two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk for VG `apps`) on the maintainer's Fedora workstation (`lab/kvm/lab.sh`). Each has a management NIC and a VIP NIC (`eth1`) on one private NAT subnet. Since Dec 2026 also three isolated networks (replication, island A, island B) and two small island client VMs (1 vCPU, 1.5 GiB) for T26 (section 4.8), and two more isolated networks, PRP LAN A and B, for T27 (section 4.9). The GitHub runner (`kvm-ushift-lab`, label `ushift-lab`) runs on the same workstation as a user service and starts at boot. CI runs only while the workstation is powered on.
 - **Before (runs up to early Nov 2026):** two RHEL 9.8 VMs (4 vCPU, 16 GB) with a management NIC and a VIP NIC (`ens224`), plus a bastion VM for the runner. The bastion runner went offline. Compare results across the two labs by date and commit, not as one series.
 - The repository is public since Dec 2026, and the dashboard is on [GitHub Pages](https://arthur-r-oliveira.github.io/1n1-microshift-ci/), served from the `gh-pages` branch. `lab/kvm/lab.sh dashboard` serves local KVM runs on the workstation.
 - The lab blocks the public NTP pool, so an internal NTP server is configured.
@@ -254,6 +347,9 @@ The control-plane view held in all five runs: API `/readyz` was 100% available o
 | 15 | **Workload partitioning** instead of systemd resource limits on MicroShift | Pinning keeps app pods off the platform CPUs without giving the kernel a reason to kill etcd |
 | 16 | App PVCs in a **separate thin pool**, chosen by `storage.yml` and detected by `site.yml` | A full pool fails PVC writes only; the root filesystem (etcd, images, logs) is protected by ephemeral limits and `evictionHard` instead |
 | 17 | `DOTNET_GCHeapHardLimit=0x40000000` (1 GiB, above the 384Mi limit) for the runaway app | With the GC's own cap at or below the container limit, the leak ends in an in-process `OutOfMemoryException` or an abort, not the kernel's OOM kill that T25a checks (FAILURES.md #31) |
+| 18 | **Active-active writes in islands mode**, with ServiceLevel 255 MASTER / 200 STANDBY | Direct clients (T26) switch to the survivor without waiting for keepalived, while clients that see both nodes still agree on one writer; VIP clients are unaffected |
+| 19 | **Real link cuts** on separate lab networks (`virsh domif-setlink`) for T26 | A cut that keeps the client↔survivor path while removing replication can't be expressed with one shared network; real cuts are silent, like a failed link |
+| 20 | **PRP on every run, with its own traffic** (`prp0` as a side network: a shadow VRRP instance and a ping stream); the VIP instances and replication stay on the article's paths | T27 runs by default without changing what the other tests measure. A side network because `prp0` under `br-ex` is blocked on OpenShift [PRP-OCP] |
 
 ## 8. References
 

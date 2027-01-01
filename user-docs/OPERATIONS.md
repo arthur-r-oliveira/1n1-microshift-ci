@@ -11,7 +11,7 @@ Commands assume the `gh` CLI is logged in with access to the repository. `R=arth
 | Run with the extras (as the weekly run does) | `gh workflow run validate.yml -R $R -f run_extras=true` |
 | Run with a given replication mode | `gh workflow run validate.yml -R $R -f replication_mode=islands` (or `single-writer`; default `auto` alternates by run number) |
 | **Start** continuous runs (back to back, ~3/hour) | `gh variable set CONTINUOUS_RUNS -R $R -b true`, then start one run |
-| **Stop** continuous runs (back to the weekly schedule) | `gh variable delete CONTINUOUS_RUNS -R $R` (the run in progress finishes and doesn't chain) |
+| **Stop** continuous runs (back to the weekly schedule) | `gh variable delete CONTINUOUS_RUNS -R $R`. The run in progress still chains one more: GitHub fixes `vars` when a run starts (FAILURES.md #37). To free the lab now, also cancel it: `gh run cancel <id> -R $R` |
 | Pause the weekly schedule | `gh workflow disable validate.yml -R $R`; resume with `gh workflow enable validate.yml -R $R` |
 | Stop right now | `gh run cancel <id> -R $R` (teardown still runs; the chain stops) |
 | Commit without starting a run | put `[skip ci]` in the commit message |
@@ -67,6 +67,13 @@ Repo settings for this lab:
 | Secret | `VIP_ADDRESS` | the lab VIP (see `~/.config/ushift-lab/env`) |
 | Variable | `VIP_INTERFACE` | `eth1` |
 | Variable | `BUGGY_APP_ENABLED` | `true` |
+| Secret | `CLIENT_A_HOST`, `CLIENT_B_HOST` | `ushift-client-a`, `ushift-client-b` (SSH aliases; T26) |
+| Secret | `REPL_NET`, `ISLAND_A_NET`, `ISLAND_B_NET` | the three /24 prefixes from `~/.config/ushift-lab/env` |
+| Variable | `REPL_IF`, `ISLAND_A_IF`, `ISLAND_B_IF` | the NIC names from `~/.config/ushift-lab/env` (`eth2`–`eth4`) |
+| Secret | `PRP_NET` | the `prp0` /24 prefix from `~/.config/ushift-lab/env` (T27) |
+| Variable | `PRP_IF_A`, `PRP_IF_B` | the PRP NIC names from `~/.config/ushift-lab/env` (`eth5`, `eth6`) |
+| Variable | `PRP_ENABLED` | unset (on). `false` skips `prp0`, and T27 then reports skip |
+| Variable | `SKIP_TEST_GROUPS` | unset. Comma-separated test groups to leave out, e.g. `prp` to skip T27 but keep `prp0` |
 
 `NTP_SERVERS` is unset, so chrony uses its default pool.
 
@@ -108,6 +115,8 @@ CI runs only while the workstation is on: keep it on (not suspended) on Mondays 
 
 The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25) without the CI lab. Two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk) sit on a private NAT network. Each has a management NIC and a VIP NIC on the same subnet, as in the CI lab. Nothing is published to gh-pages.
 
+**Shared with CI:** when this host also runs the self-hosted runner, CI and `lab.sh` drive the same VMs. `lab.sh deploy`, `test` and `down` refuse to start while a CI job runs (`LAB_FORCE=1` overrides). Nothing stops CI from starting during a local run, so pause it first: stop continuous runs and cancel the run in flight (§1, FAILURES.md #37).
+
 **Once:**
 1. `sudo systemctl enable --now virtqemud.socket virtnetworkd.socket virtstoraged.socket virtnodedevd.socket`, then `sudo usermod -aG libvirt $USER`, then log in again.
 2. Download the RHEL 9.8 KVM guest image (qcow2) from the Customer Portal to `~/Downloads/rhel-9.8-x86_64-kvm.qcow2`, or set `RHEL_IMAGE`.
@@ -119,6 +128,8 @@ The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25
 | Step | Command | Notes |
 |---|---|---|
 | VMs | `lab/kvm/lab.sh up` | cloud-init registers them; a lab-only SSH key and `ssh`/`scp` wrappers live in `~/.config/ushift-lab` |
+| Networks for T26 and T27 | `lab/kvm/lab.sh nets` | Five isolated networks (replication, island A, island B, PRP LAN A, PRP LAN B); hot-plugs five NICs into each node (no rebuild) and adds their names and prefixes to `~/.config/ushift-lab/env`. Deploy again afterwards: role `lab_nets` sets the addresses and replication moves to the new network. Role `prp` then builds `prp0` and T27 runs with the other groups (alone: `lab/kvm/lab.sh test --only prp`; without it: `--skip prp`). `LAB_PRP_ENABLED=false` for `nets` writes `PRP_ENABLED=false`, so no `prp0` |
+| Island clients for T26 | `lab/kvm/lab.sh clients` | Two RHEL 9.8 VMs (1 vCPU, 1.5 GiB, registered with the same activation key): a management NIC plus a static address on their island network, and `asyncua` in `/opt/opcua-client` |
 | Deploy | `lab/kvm/lab.sh deploy` | `storage.yml` (second disk → VG `apps`) and `site.yml`, `APP_DEPLOY_METHOD=direct` from this checkout, `BUGGY_APP_ENABLED=true`. The nodes pull DotNetBuggyApp from quay.io by digest |
 | Test | `lab/kvm/lab.sh test` (default `--extras`) or `lab/kvm/lab.sh test --only edge` | results in `results/kvm/`, raw evidence in `~/.config/ushift-lab/raw`, site in `site-kvm/` |
 | Dashboard | `lab/kvm/lab.sh dashboard` | `http://127.0.0.1:8088/`, localhost only |
@@ -126,7 +137,7 @@ The same 1+1 lab on a Fedora KVM workstation. It is for trying changes (e.g. T25
 | Ring dump | `lab/kvm/lab.sh rings [1 2 3]` | each ring's live config on both nodes, as raw CLI output |
 | Live view | `lab/kvm/lab.sh watch` | one screen: per-core CPU (platform vs app cores), memory, MicroShift+etcd memory, per-pod CPU/memory/last end, API latency, VIP, PLC roles. Keys `m` `c` `d` trigger the runaway app on Node 01, `r` restarts it, `q` quits |
 | Cockpit + PCP | `lab/kvm/lab.sh cockpit` | `https://<node>:9090`, user `demo`, password in `~/.config/ushift-lab/cockpit.pass`. Local lab only: not in `site.yml`, so CI runs don't carry its overhead. PSI is off on RHEL 9 unless the kernel argument `psi=1` is set |
-| Remove | `lab/kvm/lab.sh down` (`--all` also removes the bastion and the network) | |
+| Remove | `lab/kvm/lab.sh down` (removes the node and client VMs; `--all` also the bastion and the networks) | |
 
 **Your own shell:** the aliases exist only in the lab's SSH config. Run `export PATH=~/.config/ushift-lab/bin:$PATH` first, then `ssh ushift-node01` works (root, lab key). `~/.config/ushift-lab/ACCESS.md` lists the node IPs, the VIP, the app URLs and demo commands.
 

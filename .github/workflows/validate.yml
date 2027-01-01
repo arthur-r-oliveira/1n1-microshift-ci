@@ -58,6 +58,27 @@ env:
   VIP2_ENABLED: ${{ vars.VIP2_ENABLED || 'false' }}
   VIP_INTERFACE: ${{ vars.VIP_INTERFACE || 'ens224' }}
   NTP_SERVERS: ${{ secrets.NTP_SERVERS }}
+  # Client-side failover (T26, KVM lab: lab/kvm/lab.sh nets, clients): the island
+  # client VMs (SSH aliases) and the extra networks. Unset: T26 is skipped and
+  # replication stays on the management network.
+  CLIENT_A_HOST: ${{ secrets.CLIENT_A_HOST }}
+  CLIENT_B_HOST: ${{ secrets.CLIENT_B_HOST }}
+  REPL_NET: ${{ secrets.REPL_NET }}
+  ISLAND_A_NET: ${{ secrets.ISLAND_A_NET }}
+  ISLAND_B_NET: ${{ secrets.ISLAND_B_NET }}
+  REPL_IF: ${{ vars.REPL_IF }}
+  ISLAND_A_IF: ${{ vars.ISLAND_A_IF }}
+  ISLAND_B_IF: ${{ vars.ISLAND_B_IF }}
+  # PRP (T27): prp0 over two LANs (lab/kvm/lab.sh nets, role prp), carrying
+  # only T27's shadow VRRP instance and ping stream; VRRP and replication stay
+  # on the article's paths. Deployed when the NICs and prefix are set;
+  # PRP_ENABLED=false skips it. Unset NICs: T27 is skipped.
+  PRP_ENABLED: ${{ vars.PRP_ENABLED || 'true' }}
+  PRP_NET: ${{ secrets.PRP_NET }}
+  PRP_IF_A: ${{ vars.PRP_IF_A }}
+  PRP_IF_B: ${{ vars.PRP_IF_B }}
+  # Test groups to leave out (comma-separated, e.g. 'prp'); run_tests.py --skip.
+  SKIP_TEST_GROUPS: ${{ vars.SKIP_TEST_GROUPS }}
   MICROSHIFT_VERSION: ${{ inputs.microshift_version || '4.22' }}
   APP_DEPLOY_METHOD: ${{ vars.APP_DEPLOY_METHOD || 'argocd' }}
   APP_REPO_URL: git@github.com:${{ github.repository }}.git
@@ -143,7 +164,8 @@ jobs:
         run: tools/ci-setup.sh
       - name: Mask lab identifiers in logs
         run: |
-          for h in "$NODE0_HOST" "$NODE1_HOST"; do
+          for h in "$NODE0_HOST" "$NODE1_HOST" "$CLIENT_A_HOST" "$CLIENT_B_HOST"; do
+            [ -n "$h" ] || continue
             echo "::add-mask::${h%%.*}"
             echo "::add-mask::${h#*.}"
             # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
@@ -185,7 +207,8 @@ jobs:
         run: tools/ci-setup.sh
       - name: Mask lab identifiers in logs
         run: |
-          for h in "$NODE0_HOST" "$NODE1_HOST"; do
+          for h in "$NODE0_HOST" "$NODE1_HOST" "$CLIENT_A_HOST" "$CLIENT_B_HOST"; do
+            [ -n "$h" ] || continue
             echo "::add-mask::${h%%.*}"
             echo "::add-mask::${h#*.}"
             # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
@@ -342,7 +365,8 @@ jobs:
         run: tools/ci-setup.sh
       - name: Mask lab identifiers in logs
         run: |
-          for h in "$NODE0_HOST" "$NODE1_HOST"; do
+          for h in "$NODE0_HOST" "$NODE1_HOST" "$CLIENT_A_HOST" "$CLIENT_B_HOST"; do
+            [ -n "$h" ] || continue
             echo "::add-mask::${h%%.*}"
             echo "::add-mask::${h#*.}"
             # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.

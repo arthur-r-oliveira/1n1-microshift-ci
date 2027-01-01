@@ -14,10 +14,19 @@ own when the session breaks. From what it observed it computes, per event:
 
 Library for run_tests.py, or standalone:
     tools/opcua_client.py --vip 10.0.0.10 --nodes 10.0.0.1,10.0.0.2 --duration 30
+
+DualWatcher, client-side failover across both servers (T26), runs on an
+island's client VM until a stop file appears; run_tests.py drives it over SSH:
+    opcua_client.py dual --endpoints node01=10.0.1.11:30484,node02=10.0.1.12:30484 \
+        --home node01 --first-value 3000000 --state-dir /var/tmp/dual-a
+It keeps <state-dir>/status.json current (every 0.2 s), writes everything it
+saw to <state-dir>/data.json on exit, pauses writes while <state-dir>/pause
+exists and stops when <state-dir>/stop appears.
 """
 import argparse
 import asyncio
 import json
+import os
 import threading
 import time
 
@@ -241,6 +250,206 @@ class Watcher:
         return lines[-300:]
 
 
+class DualWatcher:
+    """Client-side failover across both servers (OPC UA non-transparent
+    redundancy, "Hot": a session and subscription open on every server).
+
+    Writes go to the reachable server with the highest ServiceLevel; a tie
+    goes to `home`, the client's own island. A write that times out or is
+    rejected, or a server that sends no data change for `stale_after`, sends
+    the same write id straight to the other server. keepalived isn't involved:
+    in islands mode (active-active) any healthy server takes the write.
+
+    endpoints: {"node01": "host:port", "node02": "host:port"}.
+    """
+
+    def __init__(self, endpoints, home, write_every=0.1, write_timeout=0.6, stale_after=0.3,
+                 first_value=3_000_000.0, pause_file=None):
+        self.endpoints, self.home = dict(endpoints), home
+        self.write_every, self.write_timeout, self.stale_after = write_every, write_timeout, stale_after
+        self.pause_file = pause_file
+        self.samples = []    # (t, label, counter, service_level): heartbeat (Temperature) from each server
+        self.events = []     # (t, kind, detail): up / down / write-ok / write-fail / switch
+        self.acked = {}      # write id -> (t, label, seq)
+        self.write_ms = []
+        self._srv = {k: {"up": False, "sl": 0, "last": 0.0, "c": None, "ns": None, "bad_until": 0.0}
+                     for k in self.endpoints}
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._paused = threading.Event()
+        self._next_value = float(first_value)
+        self._target = None
+        self._thread = threading.Thread(target=lambda: asyncio.run(self._main()), daemon=True)
+
+    def _event(self, kind, detail=""):
+        with self._lock:
+            self.events.append((time.time(), kind, detail))
+
+    async def _main(self):
+        await asyncio.gather(*(self._server_loop(k) for k in self.endpoints), self._writer())
+
+    async def _server_loop(self, label):
+        s = self._srv[label]
+        while not self._stop.is_set():
+            c = Client(url(self.endpoints[label]), timeout=1.0)
+            try:
+                await asyncio.wait_for(c.connect(), 1.5)
+                ns = await c.get_namespace_index(NS)
+                counter = c.get_node(f"ns={ns};s=PLC.Counter")
+                # Temperature changes every 100 ms in any role: the heartbeat. The
+                # Counter only moves on the ACTIVE (it runs the process), so a
+                # STANDBY cut off from its peer would look dead by the Counter.
+                temp = c.get_node(f"ns={ns};s=PLC.Temperature")
+                sl = c.get_node(ua.ObjectIds.Server_ServiceLevel)
+                dw = self
+
+                class Handler:
+                    def datachange_notification(self, node, val, data):
+                        now = time.time()
+                        if node == sl:
+                            s["sl"] = val
+                        elif node == counter:
+                            s["counter"] = val
+                        else:
+                            s["last"] = now
+                            with dw._lock:
+                                dw.samples.append((now, label, s.get("counter"), s["sl"]))
+
+                sub = await c.create_subscription(100, Handler())
+                await sub.subscribe_data_change([sl, counter, temp])
+                s.update(up=True, last=time.time(), c=c, ns=ns)
+                self._event("up", label)
+                while not self._stop.is_set():
+                    await asyncio.sleep(0.05)
+                    if time.time() - s["last"] > self.stale_after:
+                        raise TimeoutError("no data change")
+            except Exception as e:
+                if s["up"]:
+                    self._event("down", f"{label} {type(e).__name__}")
+            finally:
+                s.update(up=False, c=None)
+                try:
+                    await asyncio.wait_for(c.disconnect(), 0.5)
+                except Exception:
+                    pass
+            await asyncio.sleep(0.2)
+
+    def _choose(self):
+        now = time.time()
+        live = [k for k, s in self._srv.items() if s["up"] and s["sl"] >= 2]
+        # A server whose write just failed sits out for a second, unless it is
+        # the only one left: then retry it rather than not write at all.
+        ok = [k for k in live if now >= self._srv[k]["bad_until"]] or live
+        return max(ok, key=lambda k: (self._srv[k]["sl"], k == self.home)) if ok else None
+
+    async def _writer(self):
+        next_write = time.time()
+        while not self._stop.is_set():
+            await asyncio.sleep(0.01)
+            if time.time() < next_write or self._paused.is_set() or (
+                    self.pause_file and os.path.exists(self.pause_file)):
+                continue
+            k = self._choose()
+            if k is None:
+                continue
+            if k != self._target:
+                self._event("switch", f"{self._target}->{k}")
+                self._target = k
+            s, v, t_w = self._srv[k], self._next_value, time.time()
+            try:
+                seq = await self._write_or_abort(s, v)
+                with self._lock:
+                    self.acked[f"{v:.3f}"] = (time.time(), k, seq)
+                    self.write_ms.append(round((time.time() - t_w) * 1000, 1))
+                self._next_value += 1.0
+                next_write = t_w + self.write_every
+            except Exception as e:  # timeout, rejected, session gone: same id, other server, now
+                s["bad_until"] = time.time() + 1.0
+                if self._choose() == k:  # same id: the other server at once, the same one paced
+                    next_write = time.time() + 0.05
+                self._event("write-fail", f"{k} {type(e).__name__}")
+
+    async def _write_or_abort(self, s, v):
+        """WriteSetpoint, given up as soon as the server's heartbeat goes stale
+        (a frozen server shows that after stale_after), not only on timeout."""
+        call = asyncio.ensure_future(_call(s["c"], s["ns"], "WriteSetpoint", ua.Variant(v, ua.VariantType.Double)))
+        t0 = time.time()
+        try:
+            while not call.done():
+                await asyncio.wait([call], timeout=0.02)
+                if call.done():
+                    break
+                if time.time() - t0 > self.write_timeout:
+                    raise asyncio.TimeoutError("write timeout")
+                if not s["up"] or time.time() - s["last"] > self.stale_after:
+                    raise ConnectionError("server went silent during the write")
+            return call.result()
+        finally:
+            if not call.done():
+                call.cancel()
+
+    def start(self):
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        self._thread.join(10)
+
+    def pause_writes(self, settle=1.0):
+        self._paused.set()
+        time.sleep(settle)
+
+    def resume_writes(self):
+        self._paused.clear()
+
+    def wait_ready(self, timeout=20):
+        """Until a session is up on every server and a first write was acked."""
+        t0 = time.time()
+        while time.time() - t0 < timeout:
+            if all(s["up"] for s in self._srv.values()) and self.acked:
+                return True
+            time.sleep(0.05)
+        return False
+
+    def data(self):
+        with self._lock:
+            return {"samples": list(self.samples), "events": list(self.events),
+                    "acked": dict(self.acked), "write_ms": list(self.write_ms)}
+
+    def acked_ids(self, since=None, until=None):
+        return acked_ids(self.data(), since, until)
+
+
+def acked_ids(d, since=None, until=None):
+    return {i for i, a in d["acked"].items()
+            if (since is None or a[0] >= since) and (until is None or a[0] <= until)}
+
+
+def _longest(ts, since, until):
+    pts = [since] + sorted(t for t in ts if since <= t <= until) + [until]
+    before = [t for t in ts if t < since]
+    if before:
+        pts[0] = max(before)
+    return round(max(b - a for a, b in zip(pts, pts[1:])), 3)
+
+
+def dual_metrics(d, since, until):
+    """Client-side metrics over [since, until] from a DualWatcher's data (no
+    clock sync with other hosts needed): the longest gap between acked writes
+    and between data changes from any server, failed writes and switches."""
+    acks = [a[0] for a in d["acked"].values()]
+    ev = [e for e in d["events"] if since <= e[0] <= until]
+    in_win = [a for a in d["acked"].values() if since <= a[0] <= until]
+    return {"write_gap_s": _longest(acks, since, until),
+            "read_gap_s": _longest([s[0] for s in d["samples"]], since, until),
+            "writes_acked": len(in_win),
+            "acked_by": {k: sum(1 for a in in_win if a[1] == k) for k in sorted({a[1] for a in in_win})},
+            "write_fails": sum(1 for e in ev if e[1] == "write-fail"),
+            "switches": [e[2] for e in ev if e[1] == "switch"],
+            "last_target": next((a[1] for a in sorted(d["acked"].values())[::-1] if a[0] <= until), None)}
+
+
 def verify_writes(acked_ids, hosts):
     """Acked setpoint writes present on each PLC, and whether journals match."""
     out, logs = {"acked": len(acked_ids), "nodes": {}}, {}
@@ -265,7 +474,45 @@ def verify_writes(acked_ids, hosts):
     return out
 
 
+def _dump(path, obj):
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f)
+    os.replace(tmp, path)
+
+
+def dual_main(argv):
+    ap = argparse.ArgumentParser(prog="opcua_client.py dual")
+    ap.add_argument("--endpoints", required=True, help="label=host:port,label=host:port")
+    ap.add_argument("--home", required=True, help="label of the client's own island node")
+    ap.add_argument("--first-value", type=float, default=3_000_000.0)
+    ap.add_argument("--state-dir", required=True)
+    args = ap.parse_args(argv)
+    d = args.state_dir
+    os.makedirs(d, exist_ok=True)
+    for f in ("stop", "pause", "data.json"):
+        if os.path.exists(os.path.join(d, f)):
+            os.remove(os.path.join(d, f))
+    eps = dict(e.split("=", 1) for e in args.endpoints.split(","))
+    w = DualWatcher(eps, args.home, first_value=args.first_value, pause_file=os.path.join(d, "pause")).start()
+    try:
+        while not os.path.exists(os.path.join(d, "stop")):
+            time.sleep(0.2)
+            data = w.data()
+            last = max(data["acked"].values(), default=None)
+            _dump(os.path.join(d, "status.json"), {
+                "t": time.time(), "acks": len(data["acked"]), "last_ack": last[0] if last else None,
+                "last_target": last[1] if last else None,
+                "up": {k: s["up"] for k, s in w._srv.items()}, "sl": {k: s["sl"] for k, s in w._srv.items()}})
+    finally:
+        w.stop()
+        _dump(os.path.join(d, "data.json"), w.data())
+
+
 def main():
+    import sys
+    if sys.argv[1:2] == ["dual"]:
+        return dual_main(sys.argv[2:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--vip", required=True)
     ap.add_argument("--nodes", help="comma-separated node addresses for journal verification")
