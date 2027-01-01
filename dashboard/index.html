@@ -3,26 +3,167 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>1+1 MicroShift failover — doc validation CI</title>
+<title>MicroShift 1+1: two-node edge redundancy, verified by CI</title>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div class="viz-root">
   <header class="top">
     <div>
-      <h1>1+1 MicroShift + Keepalived failover</h1>
-      <p class="sub">Continuous validation of the 1+1 MicroShift failover guidance in <a href="https://access.redhat.com/solutions/7127121">KCS 7127121</a></p>
+      <h1>MicroShift 1+1: two-node edge redundancy</h1>
+      <p class="sub">Two independent MicroShift nodes behind a keepalived virtual IP, as described in <a href="https://access.redhat.com/solutions/7127121">KCS 7127121</a>. CI rebuilds the setup, breaks it on purpose and publishes what clients saw.</p>
     </div>
     <button id="theme" class="ghost" type="button" aria-label="Toggle dark mode">Theme</button>
   </header>
 
   <nav class="tabs" role="tablist" aria-label="Views">
-    <button type="button" role="tab" id="tab-overview" aria-controls="view-overview" aria-selected="true">Overview</button>
+    <button type="button" role="tab" id="tab-why" aria-controls="view-why" aria-selected="true">Why it matters</button>
+    <button type="button" role="tab" id="tab-overview" aria-controls="view-overview" aria-selected="false">CI results</button>
     <button type="button" role="tab" id="tab-details" aria-controls="view-details" aria-selected="false">Run details</button>
   </nav>
 
+  <!-- ======================================================= WHY IT MATTERS -->
+  <div id="view-why" role="tabpanel" aria-labelledby="tab-why">
+    <section class="hero">
+      <p class="eyebrow">For Red Hat product and field teams</p>
+      <h2 class="hero-title">Redundancy from two small edge devices, without a cluster</h2>
+      <p class="lede">MicroShift runs on one device and doesn't cluster. Customers still ask for a second device that takes over when the first one stops. The answer in KCS 7127121 is a 1+1 pair: two independent MicroShift nodes, with keepalived moving a virtual IP (VIP) to whichever node is healthy. This page shows what that buys a customer, what it costs and where it stops. Every measurement on it is computed from the CI runs when the page loads.</p>
+      <p id="why-meta" class="muted"></p>
+    </section>
+
+    <section class="tiles why-tiles" id="why-tiles" aria-label="Headline results"></section>
+
+    <section class="sowhat" aria-label="So what">
+      <article class="card">
+        <h3>The gap</h3>
+        <p>Plants, stores and cell sites want redundancy from two small devices. MicroShift doesn't cluster, and the OpenShift two-node topologies need server-class machines, plus a BMC on each node for fencing.</p>
+      </article>
+      <article class="card">
+        <h3>The answer</h3>
+        <p>Two MicroShift nodes share a VIP managed by keepalived from RHEL AppStream, a supported configuration. Clients keep one address. Applications keep their own data in sync, and Argo CD keeps the deployments identical on both nodes.</p>
+      </article>
+      <article class="card">
+        <h3>The proof</h3>
+        <p>Every CI run installs the pair from scratch on two nodes, then stops, cuts and splits them on purpose. It measures what a client saw and checks each claim in the article. Differences from the article go back to its author as findings.</p>
+      </article>
+    </section>
+
+    <section class="card" id="scene-card">
+      <h2>What a client sees when a node goes away</h2>
+      <p class="muted">A replay of real CI samples: one web request every 100 ms through the VIP. Choose the failure, then play or drag the time slider.</p>
+      <div class="scene-controls">
+        <div class="seg" role="group" aria-label="Failure">
+          <button type="button" data-ev="failover" aria-pressed="true">Planned stop</button>
+          <button type="button" data-ev="opcua-nodeloss" aria-pressed="false">Node loss</button>
+        </div>
+        <button type="button" id="scene-play" class="ghost">Play</button>
+        <label class="scrub">Time <input type="range" id="scene-t" min="0" max="10" step="0.1" value="0" aria-describedby="scene-clock"></label>
+        <span id="scene-clock" class="clock">—</span>
+      </div>
+      <p id="scene-what" class="muted scene-what"></p>
+      <div id="scene" class="scene"></div>
+      <p id="scene-caption" class="scene-caption" aria-live="polite"></p>
+      <div id="scene-strip" class="chart"></div>
+      <p class="muted"><span id="scene-src"></span> <a href="#" id="scene-open">Open this event in Run details</a></p>
+    </section>
+
+    <section class="card" id="direct-card">
+      <h2>Direct OPC UA clients: no VIP in the path <span id="direct-tag" class="tag"></span></h2>
+      <p class="muted">Clients on each plant segment (island) keep an OPC UA session open to both nodes and pick the server themselves (OPC UA non-transparent redundancy). A client that reaches the VIP is shown alongside. How fast they switch depends on the replication mode.</p>
+      <div class="scene-controls">
+        <div class="seg" role="group" aria-label="Replication mode" id="direct-mode">
+          <button type="button" data-v="single-writer" aria-pressed="true">Single-writer</button>
+          <button type="button" data-v="islands" aria-pressed="false">Islands</button>
+        </div>
+        <div class="seg" role="group" aria-label="Phase" id="direct-phase">
+          <button type="button" data-v="T26a" aria-pressed="true">Node 01 lost</button>
+          <button type="button" data-v="T26b" aria-pressed="false">Node 01 back</button>
+        </div>
+        <button type="button" id="direct-play" class="ghost">Play</button>
+        <label class="scrub">Time <input type="range" id="direct-t" min="0" max="10" step="0.1" value="0" aria-describedby="direct-clock"></label>
+        <span id="direct-clock" class="clock">—</span>
+      </div>
+      <p class="schematic-note">Schematic: the durations are the measurements of the run named below; the moving dots are illustrative, not individual writes.</p>
+      <div id="direct-scene" class="scene"></div>
+      <p id="direct-caption" class="scene-caption" aria-live="polite"></p>
+      <div id="direct-strip" class="chart"></div>
+      <p class="muted" id="direct-src"></p>
+    </section>
+
+    <section class="card" id="repl-card">
+      <h2>Replication and recovery</h2>
+      <p class="muted">The store and the PLC keep their own data in sync between the nodes: there is no shared storage. What happens to writes when a node stops, comes back, or loses its peer. Replayed from the apps' own counters, polled on both nodes every 2 s, and the writer's 100 ms samples.</p>
+      <div class="scene-controls">
+        <div class="seg" role="group" aria-label="Scenario" id="repl-scen">
+          <button type="button" data-v="store-failover" aria-pressed="true">Failover with writes</button>
+          <button type="button" data-v="store-failback" aria-pressed="false">Failback catch-up</button>
+          <button type="button" data-v="split-brain" aria-pressed="false">Split brain</button>
+        </div>
+        <div class="seg" role="group" aria-label="Replication mode" id="repl-mode" hidden>
+          <button type="button" data-v="single-writer" aria-pressed="true">Single-writer</button>
+          <button type="button" data-v="islands" aria-pressed="false">Islands</button>
+        </div>
+        <button type="button" id="repl-play" class="ghost">Play</button>
+        <label class="scrub">Time <input type="range" id="repl-t" min="0" max="10" step="0.1" value="0" aria-describedby="repl-clock"></label>
+        <span id="repl-clock" class="clock">—</span>
+      </div>
+      <p id="repl-what" class="muted scene-what"></p>
+      <div id="repl-scene" class="scene"></div>
+      <p id="repl-caption" class="scene-caption" aria-live="polite"></p>
+      <div id="repl-strip" class="chart"></div>
+      <p class="muted" id="repl-src"></p>
+    </section>
+
+    <section class="card">
+      <h2>Who benefits</h2>
+      <p class="muted">What each group gets, and the checks behind it. The pass counts cover the same runs as the tiles above.</p>
+      <div id="why-personas" class="personas"></div>
+    </section>
+
+    <section class="card">
+      <h2>Footprint: what it takes in hardware</h2>
+      <p class="muted">The cost question, answered in machines and requirements rather than prices. Minimums are Red Hat's published figures, checked 1 Jan 2027, and exclude workloads.</p>
+      <div class="table-wrap"><table class="compare">
+        <thead><tr><th></th><th>MicroShift 1+1 (this CI)</th><th>OpenShift Two-Node with Arbiter</th><th>OpenShift Two-Node with Fencing</th><th>OpenShift compact 3-node</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Machines</th><td class="hl">2</td><td>2, plus a small arbiter (2 vCPU, 8 GB RAM, 50 GB SSD)</td><td>2</td><td>3</td></tr>
+          <tr><th scope="row">BMC on each node</th><td class="hl">Not needed</td><td>Not needed</td><td>Required (Redfish)</td><td>Not needed</td></tr>
+          <tr><th scope="row">Minimum per node</th><td class="hl">2 CPU cores, 2 GB RAM for RHEL and MicroShift</td><td>4 vCPU, 16 GB RAM per control plane node</td><td>4 vCPU, 16 GB RAM</td><td>4 vCPU, 16 GB RAM</td></tr>
+          <tr><th scope="row">Control plane</th><td class="hl">Two independent single-node clusters, no shared etcd</td><td>One cluster, 3 etcd members (the arbiter holds the third)</td><td>One cluster, 2 etcd members, Pacemaker fences the lost node</td><td>One cluster, 3 etcd members</td></tr>
+          <tr><th scope="row">Who keeps application state in sync</th><td class="hl">The application</td><td>The platform and its storage</td><td>The platform and its storage</td><td>The platform and its storage</td></tr>
+          <tr><th scope="row">Status</th><td class="hl">Supported configuration (KCS 7127121)</td><td>GA since OpenShift 4.20, bare metal</td><td>GA in OpenShift 4.22</td><td>GA</td></tr>
+        </tbody>
+      </table></div>
+      <p class="muted sources">Sources:
+        <a href="https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.22/html/getting_ready_to_install_microshift/microshift-install-get-ready">MicroShift 4.22, Getting ready to install</a> ·
+        <a href="https://docs.redhat.com/en/documentation/openshift_container_platform/4.22/html/installing_an_on-premise_cluster_with_the_agent-based_installer/preparing-to-install-with-agent-based-installer">OpenShift 4.22, Preparing to install with the Agent-based Installer</a> (arbiter sizing, Redfish fencing) ·
+        <a href="https://www.redhat.com/en/blog/two-node-openshift-fencing-improves-reliability-edge">Two-node OpenShift with fencing (GA in 4.22)</a> ·
+        <a href="https://developers.redhat.com/articles/2026/09/18/matching-openshift-edge-topologies-your-physical-footprint">Matching OpenShift edge topologies to your physical footprint</a> ·
+        <a href="https://access.redhat.com/solutions/7127121">KCS 7127121</a></p>
+      <h3>Measured on Node 01</h3>
+      <p class="muted" id="why-foot-note"></p>
+      <div id="why-foot" class="chart"></div>
+    </section>
+
+    <section class="card">
+      <h2>Trade-offs to state up front</h2>
+      <p class="muted">Where the pattern stops. Say these before a customer finds them.</p>
+      <ul id="why-trade" class="trade"></ul>
+    </section>
+
+    <section class="card">
+      <h2>Where to go next</h2>
+      <ul class="next">
+        <li><a href="https://access.redhat.com/solutions/7127121">KCS 7127121</a>: the guidance under test.</li>
+        <li><a href="#overview" data-view="overview">CI results</a>: pass rates, failover statistics per run, replication modes, resource use, and the doc findings for the article author.</li>
+        <li><a href="#run" data-view="details">Run details</a>: every check, timeline and keepalived journal of a single run.</li>
+        <li><a href="https://github.com/arthur-r-oliveira/1n1-microshift-ci/blob/main/user-docs/HLD.md">Design (HLD)</a> and <a href="https://github.com/arthur-r-oliveira/1n1-microshift-ci/blob/main/user-docs/FAILURES.md">failures found so far</a>, with root causes and fixes.</li>
+      </ul>
+    </section>
+  </div>
+
   <!-- ============================================================ OVERVIEW -->
-  <div id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+  <div id="view-overview" role="tabpanel" aria-labelledby="tab-overview" hidden>
     <section class="filters" aria-label="Time range">
       <label>Range <select id="range-select">
         <option value="24">Last 24 hours</option>

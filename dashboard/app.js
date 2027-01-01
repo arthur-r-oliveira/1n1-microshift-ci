@@ -1115,6 +1115,1229 @@ function renderOverview() {
   renderHistory();
 }
 
+// ------------------------------------------------------------- why it matters
+// Product view: the same published runs, summarised for PM and field teams.
+// Numbers are computed here from data/index.json; nothing is hard-coded.
+
+const WHY_DAYS = 90;
+const LEAD_S = 3;  // every timeline starts 3 s before its trigger (run_tests.py: t_client - 3)
+const GITHUB = "https://github.com/arthur-r-oliveira/1n1-microshift-ci/blob/main/";
+let FINDINGS = [];
+let SCENE_RUN = null;
+const SCENE = { ev: "failover", t: 0, playing: false, raf: 0, last: 0, d: null, started: false };
+// Environment facts (RHEL release, VM size): the replay's run, else the latest loaded run.
+const envRun = () => (SCENE_RUN?.environment ? SCENE_RUN : RUN);
+const reducedMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// Runs of the current test definitions in the last WHY_DAYS days, independent of the CI results filters.
+function whyRuns() {
+  const vers = INDEX.runs.map((r) => r.tests_version).filter((v) => typeof v === "number");
+  const cur = vers.length ? Math.max(...vers) : null;
+  const cut = Date.now() - WHY_DAYS * 86400e3;
+  return INDEX.runs.filter((r) => Date.parse(r.started) >= cut && (cur === null || r.tests_version === cur));
+}
+
+const day = (iso) => new Date(iso).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+const span = (runs) => (runs.length ? `${runs.length} runs, ${day(runs[0].started)} – ${day(runs[runs.length - 1].started)}` : "no runs");
+const testVals = (runs, id) => runs.map((r) => r.tests?.[id]?.v).filter((v) => typeof v === "number");
+const med = (vals) => quantile(vals, 0.5);
+const f1 = (v) => (v === null || v === undefined ? "—" : Number(v).toFixed(1));
+const f2 = (v) => (v === null || v === undefined ? "—" : Number(v).toFixed(2));
+
+function renderWhyTiles() {
+  const runs = whyRuns();
+  const box = $("#why-tiles");
+  box.replaceChildren();
+  const last = INDEX.runs[INDEX.runs.length - 1];
+  $("#why-meta").textContent = runs.length
+    ? `Live from ${span(runs)}, current test definitions. Last run #${last.run_number || last.run_id}, ${timeAgo(last.started)}.`
+    : "No CI runs published yet.";
+  if (!runs.length) return;
+  const t05 = testVals(runs, "T05");
+  const t20 = testVals(runs, "T20");
+  const lostRuns = runs.filter((r) => typeof r.store_lost === "number");
+  const clean = lostRuns.filter((r) => r.store_lost === 0).length;
+  const pass = runs.filter((r) => r.verdict === "pass").length;
+  const versions = [...new Set(runs.map((r) => (r.microshift || "").split("-")[0]).filter(Boolean))].sort(byTestId);
+  box.append(
+    statTile("Planned maintenance: service back on Node 02", f1(med(t05)), "s",
+      `Median time to Node 02's first answer after MicroShift is stopped on Node 01 (T05), ${t05.length} runs. `
+      + `Range ${f1(Math.min(...t05))}–${f1(Math.max(...t05))} s. The article says about 3 s.`),
+    statTile("Unplanned node loss: plant data flowing again", f1(med(t20)), "s",
+      `Median time until the OPC UA client gets data from Node 02 after Node 01 drops off the network without warning (T20), ${t20.length} runs. `
+      + `Range ${f1(Math.min(...t20))}–${f1(Math.max(...t20))} s.`),
+    statTile("Planned failovers with no acknowledged write lost", `${clean} of ${lostRuns.length}`, "runs",
+      `Stateful store written 20 times a second through failover and failback (T14, T15).`
+      + (clean < lostRuns.length ? ` ${lostRuns.length - clean} runs lost writes: see CI results.` : ""),
+      clean === lostRuns.length ? "pass" : "warn"),
+    statTile("Runs passing every check", pct(pass, runs.length), "",
+      `${pass} of ${runs.length} runs. Tested on MicroShift ${versions.join(", ") || "—"}`
+      + (envRun()?.environment?.rhel ? `, ${envRun().environment.rhel.replace("Red Hat Enterprise Linux release", "RHEL").replace(/ \(.*\)/, "")}` : "")
+      + `, keepalived ${(last.keepalived || "—").split("-")[0]}.`),
+  );
+}
+
+// One test's record in the given runs: "T18 219/221".
+function testRecord(runs, id) {
+  const have = runs.filter((r) => r.tests?.[id]);
+  const ok = have.filter((r) => r.tests[id].s === "pass").length;
+  return { id, ok, n: have.length };
+}
+
+const PERSONAS = [
+  { who: "Plant and OT operators",
+    gets: "The simulated PLC keeps its process state and setpoints when the active node stops or drops off the network. The OPC UA client reconnects on its own, and the PLC's data survives a pod restart.",
+    tests: ["T18", "T19", "T20", "T22"] },
+  { who: "Edge site IT",
+    gets: "Patch or restart one node while the other serves. Service moves back to Node 01 on its own afterwards. One rule: never restart both at once, because that is a full outage.",
+    tests: ["T05", "T06", "T08", "T10"] },
+  { who: "Red Hat field teams and SAs",
+    gets: "A recipe rebuilt from scratch on every run, with the MicroShift, RHEL and keepalived versions it was tested on. This page can be shown to a customer as it is.",
+    tests: ["T01", "T02", "T03", "T09"] },
+  { who: "Support and the KCS author",
+    gets: "Each difference between the article and a working setup is written up as a finding, with the runs it rests on.",
+    tests: [], findings: true },
+];
+
+function renderPersonas() {
+  const runs = whyRuns();
+  const box = $("#why-personas");
+  box.replaceChildren();
+  for (const p of PERSONAS) {
+    const c = el("article", { class: "persona" });
+    c.append(el("h3", {}, p.who), el("p", {}, p.gets));
+    const ev = el("p", { class: "evidence" });
+    if (p.findings) {
+      const major = FINDINGS.filter((f) => f.severity === "major").length;
+      ev.append(document.createTextNode(FINDINGS.length
+        ? `${FINDINGS.length} findings for the article author (${major} major).`
+        : "Findings not loaded."));
+    } else {
+      const recs = p.tests.map((id) => testRecord(runs, id)).filter((r) => r.n);
+      const all = recs.every((r) => r.ok === r.n);
+      ev.append(statusIcon(all ? "pass" : "warn"), document.createTextNode(" "));
+      ev.append(document.createTextNode(recs.map((r) => `${r.id} ${r.ok}/${r.n}`).join(" · ") + " runs passed"));
+    }
+    c.append(ev);
+    box.append(c);
+  }
+}
+
+function renderTradeoffs() {
+  const runs = whyRuns();
+  const ul = $("#why-trade");
+  ul.replaceChildren();
+  const bySplit = (mode) => runs.filter((r) => runMode(r) === mode && r.splitbrain);
+  const sw = bySplit("single-writer");
+  const isl = bySplit("islands");
+  const sbMed = (rs, k) => {
+    const v = med(rs.map((r) => r.splitbrain[k]).filter((x) => typeof x === "number"));
+    return v === null ? "—" : String(Math.round(v));
+  };
+  const appfail = runs.map((r) => r.opcua_appfail_outage_s).filter((v) => typeof v === "number");
+  const t10 = testVals(runs, "T10");
+  const items = [
+    ["Applications must replicate their own data.",
+      " There is no shared storage and no shared etcd. The CI's store and PLC replicate to their peer themselves (T13, T21). An off-the-shelf stateful app needs its own replication, or it loses data on a node loss."],
+    ["keepalived watches MicroShift, not the application.",
+      ` When only the PLC pod crashed, clients saw a median ${f1(med(appfail))} s outage (${appfail.length} runs) until Kubernetes restarted it on the same node. The VIP didn't move (T23). Add an application check to keepalived if that matters.`],
+    ["A split brain costs data unless the application is built for it.",
+      ` When the nodes lose each other for 30 s, both serve. In single-writer mode a median of ${sbMed(sw, "store_lost")} store writes and ${sbMed(sw, "plc_writes_lost")} PLC writes per split were discarded and reported (${sw.length} runs). In islands mode, where each side keeps its own plant segment and merges on heal, a median of ${sbMed(isl, "store_lost")} were lost (${isl.length} runs) (T24).`],
+    ["Never restart both nodes at once.",
+      ` Restarting MicroShift on both nodes together took the service down for a median ${f1(med(t10))} s (${t10.length} runs, T10).`],
+    ["Two clusters to run, not one.",
+      " Each node has its own Kubernetes API. Argo CD keeps the deployments identical (T09), but upgrades and configuration changes are done node by node."],
+  ];
+  for (const [head, body] of items) {
+    const li = el("li");
+    li.append(el("b", {}, head), document.createTextNode(body));
+    ul.append(li);
+  }
+}
+
+// Measured footprint: one stacked bar per measure (CPU, memory), layers in LAYERS order.
+function renderFootprint() {
+  const box = $("#why-foot");
+  box.replaceChildren();
+  const runs = whyRuns().filter((r) => r.resources?.node01);
+  if (!runs.length) {
+    box.append(el("div", { class: "empty" }, "No resource samples yet."));
+    $("#why-foot-note").textContent = "";
+    return;
+  }
+  const layerMed = (L, f) => med(runs.map((r) => {
+    const lay = r.resources.node01;
+    const keys = L.prefix ? Object.keys(lay).filter((k) => k.startsWith(L.prefix)) : L.parts;
+    const vals = keys.map((k) => lay[k]?.[f]).filter((v) => typeof v === "number");
+    return vals.length ? vals.reduce((a, b) => a + b, 0) : null;
+  }));
+  const nodeMed = (f) => med(runs.map((r) => r.resources.node01.node?.[f]));
+  const rowsDef = [
+    { f: "cpu", label: "CPU", unit: "millicores", fmt: (v) => `${Math.round(v)} m`, cap: 2000, capLabel: "2 cores" },
+    { f: "mem", label: "Memory", unit: "MB", fmt: (v) => `${Math.round(v)} MB` },
+  ];
+  $("#why-foot-note").textContent = `Median across ${span(runs)} of each run's average, sampled every 5 s during the tests. `
+    + `The whole node, test workloads included, averaged ${Math.round(nodeMed("cpu"))} millicores of CPU and ${Math.round(nodeMed("mem"))} MB of memory (working set). `
+    + (envRun()?.resources?.nodes?.node01?.ncpu
+      ? `The lab nodes are VMs with ${envRun().resources.nodes.node01.ncpu} vCPUs and ${
+        Math.round(envRun().resources.nodes.node01.mem_total_mb / 1024)} GB of RAM each.`
+      : "");
+
+  const legend = el("div", { class: "legend" });
+  for (const L of LAYERS) {
+    const it = el("span");
+    it.append(el("span", { class: "sw rect", style: `background:var(${L.color})` }), document.createTextNode(L.label));
+    legend.append(it);
+  }
+  box.append(legend);
+
+  const W = Math.max(box.clientWidth, 420);
+  const M = { t: 8, r: 16, b: 8, l: 80 };
+  const barH = 26;
+  const rowH = barH + 34;
+  const H = M.t + rowsDef.length * rowH + M.b;
+  const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Node 01 CPU and memory per layer, median of run averages" });
+  rowsDef.forEach((R, i) => {
+    const segs = LAYERS.map((L) => ({ L, v: layerMed(L, R.f) || 0 }));
+    const total = segs.reduce((a, s) => a + s.v, 0);
+    const max = niceMax(total);
+    const iw = W - M.l - M.r;
+    const x = (v) => M.l + (v / max) * iw;
+    const y0 = M.t + i * rowH;
+    svg.append(el("text", { x: M.l - 10, y: y0 + barH / 2 + 4, "text-anchor": "end" }, R.label));
+    for (const tv of [0, max / 2, max]) {
+      svg.append(el("line", { class: tv ? "grid" : "baseline", x1: x(tv), x2: x(tv), y1: y0 - 2, y2: y0 + barH + 2 }));
+      svg.append(el("text", { x: x(tv), y: y0 + barH + 18, "text-anchor": tv === max ? "end" : tv ? "middle" : "start", class: "axis-label" }, R.fmt(tv)));
+    }
+    let acc = 0;
+    segs.forEach((s, si) => {
+      if (s.v <= 0) return;
+      const x0 = x(acc) + (si ? 1 : 0);
+      const w = Math.max(1, x(acc + s.v) - x(acc) - 2);  // 2px surface gap between segments
+      const r = el("rect", { x: x0, y: y0, width: w, height: barH, rx: Math.min(4, w / 2), fill: `var(${s.L.color})`, tabindex: 0 });
+      const show = (evt) => showTip(evt, `Node 01 · ${R.label}`, [
+        { color: `var(${s.L.color})`, value: R.fmt(s.v), label: s.L.label },
+        { value: pct(s.v, total), label: "of the measured total" },
+      ]);
+      r.addEventListener("pointermove", show);
+      r.addEventListener("focus", (e) => { const b = e.target.getBoundingClientRect(); show({ clientX: b.left + b.width / 2, clientY: b.top }); });
+      r.addEventListener("pointerleave", hideTip);
+      r.addEventListener("blur", hideTip);
+      svg.append(r);
+      acc += s.v;
+    });
+  });
+  box.append(svg);
+}
+
+// --- animated failover: replay of one run's 100 ms samples
+
+const SCENE_EVENTS = {
+  failover: { what: "Planned stop: systemctl stop microshift on Node 01, as for an upgrade. keepalived's health check (every 2 s) fails, Node 01 sends a priority-0 advert and Node 02 takes the VIP at once." },
+  "opcua-nodeloss": { what: "Node loss: Node 01 drops off the network with no warning (no priority-0 advert reaches Node 02). Node 02 only takes the VIP after VRRP's master-down interval: 3 missed adverts plus skew, 3.61 s." },
+};
+
+function sceneData(run, ev) {
+  const rows = run?.timelines?.[ev]?.["route-http"];
+  if (!rows?.length) return null;
+  const [n1, n2] = run.environment?.nodes || ["node01", "node02"];
+  const after = rows.filter((s) => s[0] >= LEAD_S);
+  const firstFail = after.find((s) => !s[1])?.[0] ?? null;
+  const sw = after.find((s) => s[1] && s[2] === n2)?.[0] ?? null;
+  // Every unanswered request after the trigger: Node 02's first answer isn't always the end of the gap.
+  const lost = after.filter((s) => !s[1]).length;
+  return { rows, n1, n2, tr: LEAD_S, firstFail, sw, lost, dur: rows[rows.length - 1][0] + 0.1, planned: ev === "failover" };
+}
+
+// Scene geometry (viewBox units).
+const SC = { W: 800, H: 290, client: { x: 20, y: 105, w: 170, h: 80 }, vipX: 330, node: { x: 470, w: 300, h: 96 }, y1: 30, y2: 164 };
+const nodeMid = (i) => (i === 1 ? SC.y1 : SC.y2) + SC.node.h / 2;
+
+function buildScene() {
+  const box = $("#scene");
+  box.replaceChildren();
+  const d = SCENE.d;
+  if (!d) {
+    box.append(el("div", { class: "empty" }, "No sample timeline for this event in the latest passing run."));
+    return;
+  }
+  const svg = el("svg", { viewBox: `0 0 ${SC.W} ${SC.H}`, role: "img", "aria-label": "Animated failover replay; the caption below describes each step" });
+  const g = (cls) => { const n = el("g", { class: cls }); svg.append(n); return n; };
+  const links = g("links");
+  SCENE.linkA = el("line", { class: "scene-link", x1: SC.client.x + SC.client.w, y1: SC.client.y + SC.client.h / 2 });
+  SCENE.linkB = el("line", { class: "scene-link" });
+  links.append(SCENE.linkA, SCENE.linkB);
+  // Client
+  const c = g("client");
+  c.append(el("rect", { class: "scene-box", x: SC.client.x, y: SC.client.y, width: SC.client.w, height: SC.client.h, rx: 10 }));
+  c.append(el("text", { class: "scene-title", x: SC.client.x + 14, y: SC.client.y + 30 }, "Client"));
+  c.append(el("text", { class: "scene-sub", x: SC.client.x + 14, y: SC.client.y + 52 }, "HMI, app or PLC reader"));
+  c.append(el("text", { class: "scene-sub", x: SC.client.x + 14, y: SC.client.y + 68 }, "uses one address: the VIP"));
+  // Nodes
+  SCENE.nodes = {};
+  for (const [i, y] of [[1, SC.y1], [2, SC.y2]]) {
+    const ng = g(`node n${i}`);
+    const rect = el("rect", { class: "scene-box node-box", x: SC.node.x, y, width: SC.node.w, height: SC.node.h, rx: 10 });
+    const bar = el("rect", { x: SC.node.x, y, width: 6, height: SC.node.h, rx: 3, fill: `var(--series-${i})` });
+    ng.append(rect, bar);
+    ng.append(el("text", { class: "scene-title", x: SC.node.x + 20, y: y + 30 }, `Node 0${i}`));
+    ng.append(el("text", { class: "scene-sub", x: SC.node.x + 20, y: y + 50 }, "MicroShift + keepalived"));
+    const role = el("text", { class: "scene-role", x: SC.node.x + 20, y: y + 76 });
+    ng.append(role);
+    SCENE.nodes[i] = { g: ng, rect, role };
+  }
+  // VRRP heartbeat between the nodes
+  const hx = SC.node.x + SC.node.w - 40;
+  SCENE.hb = el("line", { class: "scene-hb", x1: hx, x2: hx, y1: SC.y1 + SC.node.h, y2: SC.y2 });
+  SCENE.hbDot = el("circle", { class: "scene-hb-dot", cx: hx, r: 4 });
+  SCENE.hbLabel = el("text", { class: "scene-sub", x: hx - 10, y: (SC.y1 + SC.node.h + SC.y2) / 2 + 4, "text-anchor": "end" }, "VRRP adverts, every 1 s");
+  g("hb").append(SCENE.hb, SCENE.hbDot, SCENE.hbLabel);
+  // Request dots (a fixed pool; positions are a pure function of time, so scrubbing works)
+  const dots = g("dots");
+  SCENE.dots = Array.from({ length: 8 }, () => { const n = el("circle", { r: 5, class: "scene-dot" }); dots.append(n); return n; });
+  // VIP badge
+  SCENE.vip = el("g", { class: "scene-vip" });
+  SCENE.vip.append(el("circle", { r: 24 }), el("text", { "text-anchor": "middle", y: 5 }, "VIP"));
+  svg.append(SCENE.vip);
+  box.append(svg);
+}
+
+function vipY(t) {
+  const d = SCENE.d;
+  if (d.sw === null || t < d.sw) return nodeMid(1);
+  const p = Math.min(1, (t - d.sw) / 0.4);
+  return nodeMid(1) + (nodeMid(2) - nodeMid(1)) * (1 - (1 - p) * (1 - p));
+}
+
+function drawScene() {
+  const d = SCENE.d;
+  if (!d || !SCENE.vip) return;
+  const t = SCENE.t;
+  const { tr, firstFail, sw, planned } = d;
+  const cx = SC.client.x + SC.client.w;
+  const cy = SC.client.y + SC.client.h / 2;
+  const vy = vipY(t);
+  const owner = sw !== null && t >= sw ? 2 : 1;
+  SCENE.vip.setAttribute("transform", `translate(${SC.vipX},${vy})`);
+  const gap = t >= (planned ? (firstFail ?? Infinity) : tr) && (sw === null || t < sw);
+  SCENE.vip.classList.toggle("moving", gap);
+  SCENE.linkA.setAttribute("x2", SC.vipX - 24);
+  SCENE.linkA.setAttribute("y2", vy);
+  SCENE.linkB.setAttribute("x1", SC.vipX + 24);
+  SCENE.linkB.setAttribute("y1", vy);
+  SCENE.linkB.setAttribute("x2", SC.node.x);
+  SCENE.linkB.setAttribute("y2", nodeMid(owner));
+  SCENE.linkB.classList.toggle("off", gap);
+
+  // Node roles
+  const n1Down = planned ? firstFail !== null && t >= firstFail : t >= tr;
+  let r1 = "MASTER · holds the VIP, answers";
+  if (planned && t >= tr && !n1Down) r1 = "MicroShift stopping · its pods still answer";
+  else if (planned && n1Down) r1 = "FAULT · health check failed, VIP released";
+  else if (!planned && n1Down) r1 = "Unreachable · no warning sent";
+  SCENE.nodes[1].role.textContent = r1;
+  SCENE.nodes[1].g.classList.toggle("down", n1Down);
+  SCENE.nodes[1].g.classList.toggle("lost", !planned && n1Down);
+  SCENE.nodes[2].role.textContent = owner === 2 ? "MASTER · took the VIP, answers" : gap ? "BACKUP · about to take over" : "BACKUP · standing by";
+  SCENE.nodes[2].g.classList.toggle("active", owner === 2);
+  SCENE.nodes[1].g.classList.toggle("active", owner === 1 && !n1Down);
+
+  // Heartbeat: an advert per second from the MASTER while Node 01 is up.
+  const hbOn = !n1Down || owner === 2;
+  const y1 = SC.y1 + SC.node.h;
+  const y2 = SC.y2;
+  const ph = t % 1;
+  const down = owner === 1;  // adverts flow from the MASTER to the BACKUP
+  SCENE.hbDot.setAttribute("cy", down ? y1 + (y2 - y1) * ph : y2 - (y2 - y1) * ph);
+  SCENE.hbDot.style.display = hbOn ? "" : "none";
+  SCENE.hb.classList.toggle("broken", !planned && n1Down && owner === 1);
+  SCENE.hbLabel.textContent = !planned && n1Down && owner === 1 ? "adverts stopped: waiting 3.61 s"
+    : planned && n1Down && owner === 1 ? "priority-0 advert: take over now" : "VRRP adverts, every 1 s";
+
+  // Request dots: each 100 ms sample travels client → VIP → node in 0.5 s; failed ones stop at the VIP.
+  const travel = 0.5;
+  const live = d.rows.filter((s) => s[0] <= t && s[0] > t - travel);
+  SCENE.dots.forEach((n, i) => {
+    const s = live[i];
+    if (!s) { n.style.display = "none"; return; }
+    n.style.display = "";
+    const p = (t - s[0]) / travel;
+    const target = s[2] === d.n2 ? 2 : 1;
+    const vyS = vipY(s[0]);
+    let x; let y;
+    if (p < 0.5 || !s[1]) {
+      // Failed requests stop short of the VIP badge (at its edge), then fade.
+      const q = Math.min(s[1] ? 1 : 0.82, p / 0.5);
+      x = cx + (SC.vipX - cx) * q;
+      y = cy + (vyS - cy) * q;
+    } else {
+      const q = (p - 0.5) / 0.5;
+      x = SC.vipX + (SC.node.x - SC.vipX) * q;
+      y = vyS + (nodeMid(target) - vyS) * q;
+    }
+    n.setAttribute("cx", x);
+    n.setAttribute("cy", y);
+    n.setAttribute("fill", s[1] ? `var(--series-${target})` : "var(--critical)");
+    n.style.opacity = s[1] ? 1 : String(Math.max(0, 1 - Math.max(0, p - 0.5) * 2));
+  });
+
+  // Caption (the player sets the clock and the slider)
+  let cap;
+  if (t < tr) cap = "Node 01 holds the VIP and answers every request.";
+  else if (owner === 2) {
+    cap = `Node 02 holds the VIP and answers. First answer ${f1(sw - tr)} s after the trigger. In all, ${d.lost} requests (${f1(d.lost * 0.1)} s) got no answer.`;
+  } else if (planned && !n1Down) {
+    cap = "MicroShift is stopping on Node 01. Its pods keep answering until keepalived's next health check fails (at most 2 s).";
+  } else if (planned) {
+    cap = "The check failed: Node 01 gives up the VIP with a priority-0 advert, so Node 02 takes over without waiting. Requests in flight get no answer.";
+  } else {
+    cap = "Node 01 is gone, but Node 02 can't tell a lost node from a slow one. It waits for 3 missed adverts before it takes the VIP.";
+  }
+  const capEl = $("#scene-caption");
+  if (capEl.textContent !== cap) capEl.textContent = cap;
+  drawStrip();
+}
+
+// Strip under the scene: one cell per 100 ms sample, revealed up to the current time.
+function drawStrip() {
+  const box = $("#scene-strip");
+  const d = SCENE.d;
+  if (!d) { box.replaceChildren(); return; }
+  if (!SCENE.strip || SCENE.strip.d !== d || SCENE.strip.w !== box.clientWidth) {
+    box.replaceChildren();
+    const legend = el("div", { class: "legend" });
+    for (const [label, color] of [["Node 01 answered", "--series-1"], ["Node 02 answered", "--series-2"], ["No answer", "--critical"]]) {
+      const it = el("span");
+      it.append(el("span", { class: "sw rect", style: `background:var(${color})` }), document.createTextNode(label));
+      legend.append(it);
+    }
+    const W = Math.max(box.clientWidth, 420);
+    const M = { l: 8, r: 8, t: 18, b: 22 };
+    const H = M.t + 22 + M.b;
+    const x = (t) => M.l + (t / d.dur) * (W - M.l - M.r);
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Request outcomes: first answer from Node 02 ${f1(d.sw - d.tr)} s after the trigger` });
+    const cells = d.rows.map((s) => {
+      const fill = !s[1] ? "var(--critical)" : s[2] === d.n2 ? "var(--series-2)" : "var(--series-1)";
+      const r = el("rect", { x: x(s[0]) + 0.5, y: M.t, width: Math.max(1, x(0.1) - x(0) - 1), height: 22, rx: 1.5, fill });
+      svg.append(r);
+      return { t: s[0], r };
+    });
+    svg.append(el("line", { class: "baseline", x1: x(d.tr), x2: x(d.tr), y1: M.t - 6, y2: M.t + 28 }));
+    svg.append(el("text", { x: x(d.tr), y: M.t - 8, "text-anchor": "middle", class: "axis-label" }, "trigger"));
+    const swMark = d.sw === null ? null : el("g");
+    if (swMark) {
+      swMark.append(el("line", { class: "ref", x1: x(d.sw), x2: x(d.sw), y1: M.t - 6, y2: M.t + 28 }));
+      swMark.append(el("text", { x: x(d.sw), y: H - 6, "text-anchor": "middle" }, `Node 02 answers, +${f1(d.sw - d.tr)} s`));
+      svg.append(swMark);
+    }
+    box.append(legend, svg);
+    SCENE.strip = { d, w: box.clientWidth, cells, swMark };
+  }
+  for (const c of SCENE.strip.cells) c.r.style.visibility = c.t <= SCENE.t ? "visible" : "hidden";
+  if (SCENE.strip.swMark) SCENE.strip.swMark.style.visibility = d.sw !== null && SCENE.t >= d.sw ? "visible" : "hidden";
+}
+
+function setSceneEvent(ev) {
+  SCENE.ev = ev;
+  for (const b of document.querySelectorAll("#scene-card .seg button")) b.setAttribute("aria-pressed", String(b.dataset.ev === ev));
+  SCENE.d = sceneData(SCENE_RUN, ev);
+  SCENE.strip = null;
+  $("#scene-what").textContent = SCENE_EVENTS[ev].what;
+  $("#scene-src").textContent = SCENE_RUN
+    ? `Replay of run #${SCENE_RUN.run_number || SCENE_RUN.run_id}, ${day(SCENE_RUN.started)}, ${runMode(SCENE_RUN)} mode, at real speed.`
+    : "";
+  buildScene();
+  VIP_PLAYER.load(SCENE.d ? SCENE.d.dur : 0);
+}
+
+// A time-driven player for one card: Play/Pause/Replay, a scrub slider and a clock.
+// draw(t) renders frame t (0..dur), so scrubbing and reduced motion (final frame) come free.
+const PLAYERS = [];
+function makePlayer(prefix, draw, clockText) {
+  const btn = $(`#${prefix}-play`);
+  const slider = $(`#${prefix}-t`);
+  const clock = $(`#${prefix}-clock`);
+  const p = { t: 0, dur: 0, playing: false, raf: 0, last: 0, started: false };
+  p.set = (t) => {
+    p.t = Math.max(0, Math.min(p.dur, t));
+    slider.value = p.t.toFixed(1);
+    clock.textContent = p.dur ? clockText(p.t) : "—";
+    draw(p.t);
+  };
+  p.pause = (label = "Play") => {
+    p.playing = false;
+    cancelAnimationFrame(p.raf);
+    btn.textContent = label;
+  };
+  p.load = (dur) => {
+    p.pause();
+    p.dur = dur || 0;
+    slider.max = p.dur.toFixed(1);
+    slider.disabled = !p.dur;
+    btn.disabled = !p.dur;
+    p.set(reducedMotion() ? p.dur : 0);
+  };
+  p.play = () => {
+    if (!p.dur) return;
+    if (p.t >= p.dur - 0.05) p.t = 0;
+    p.playing = true;
+    p.started = true;
+    p.last = performance.now();
+    btn.textContent = "Pause";
+    const step = (now) => {
+      if (!p.playing) return;
+      p.set(p.t + (now - p.last) / 1000);
+      p.last = now;
+      if (p.t >= p.dur) { p.pause("Replay"); return; }
+      p.raf = requestAnimationFrame(step);
+    };
+    p.raf = requestAnimationFrame(step);
+  };
+  btn.addEventListener("click", () => (p.playing ? p.pause() : p.play()));
+  slider.addEventListener("input", (e) => { p.pause(); p.set(Number(e.target.value)); });
+  PLAYERS.push(p);
+  return p;
+}
+const relClock = (rel) => `${rel >= 0 ? "+" : "−"}${Math.abs(rel).toFixed(1)} s ${rel >= 0 ? "after" : "before"} the trigger`;
+let VIP_PLAYER = null;
+
+// Segmented buttons (aria-pressed) with one handler.
+function setPressed(id, v) {
+  for (const b of document.querySelectorAll(`#${id} button`)) b.setAttribute("aria-pressed", String(b.dataset.v === v));
+}
+function segGroup(id, onPick) {
+  for (const b of document.querySelectorAll(`#${id} button`)) {
+    b.addEventListener("click", () => { setPressed(id, b.dataset.v); onPick(b.dataset.v); });
+  }
+}
+
+function initScene() {
+  VIP_PLAYER = makePlayer("scene", (t) => { SCENE.t = t; drawScene(); }, (t) => relClock(t - LEAD_S));
+  for (const b of document.querySelectorAll("#scene-card .seg button")) {
+    b.addEventListener("click", () => { setSceneEvent(b.dataset.ev); if (!reducedMotion()) VIP_PLAYER.play(); });
+  }
+  initDirect();
+  initRepl();
+  $("#scene-open").addEventListener("click", async (e) => {
+    e.preventDefault();
+    if (!SCENE_RUN) return;
+    await openRun(SCENE_RUN.run_id);
+    $("#event-select").value = SCENE.ev;
+    renderTimeline();
+    $("#timeline").scrollIntoView({ behavior: reducedMotion() ? "auto" : "smooth", block: "start" });
+  });
+  for (const a of document.querySelectorAll("#view-why [data-view]")) {
+    a.addEventListener("click", (e) => {
+      e.preventDefault();
+      const v = a.dataset.view;
+      if (v === "details" && RUN) history.replaceState(null, "", `#run=${RUN.run_id}`);
+      else history.replaceState(null, "", `#${v}`);
+      showView(v);
+      window.scrollTo(0, 0);
+    });
+  }
+}
+
+// Full run documents, fetched once.
+const RUN_CACHE = {};
+async function fullRun(id) {
+  if (RUN?.run_id === id) return RUN;
+  if (!RUN_CACHE[id]) RUN_CACHE[id] = await getJSON(`data/runs/${id}.json`);
+  return RUN_CACHE[id];
+}
+// Newest run (of the first `limit` matching the index filter) whose full document passes `test`.
+// Partial runs (a local KVM run of one test group, say) lack most data, hence the look-back.
+async function findRun(filter, test, limit = 20) {
+  for (const r of [...INDEX.runs].reverse().filter(filter).slice(0, limit)) {
+    try {
+      const full = await fullRun(r.run_id);
+      if (test(full)) return full;
+    } catch { /* not published in detail (offline copy): try the next one */ }
+  }
+  return null;
+}
+
+// The run the VIP replay uses: the latest passing run with both timelines.
+const loadSceneRun = () => findRun((r) => r.verdict === "pass",
+  (f) => f.timelines?.failover && f.timelines?.["opcua-nodeloss"]);
+
+const nodeName = (n) => (n === "node02" ? "Node 02" : n === "node01" ? "Node 01" : "—");
+const nodeIdx = (n) => (n === "node02" ? 2 : 1);
+const runRef = (run) => `run #${run.run_number || run.run_id}, ${day(run.started)}, ${runMode(run)} mode`;
+
+// --- direct OPC UA clients (T26): a schematic driven by the run's summary numbers
+
+const DIRECT_LEAD = 2;  // seconds shown before the trigger
+const DIRECT = { mode: "single-writer", phase: "T26a", runs: {}, d: null, strip: null, el: null };
+let DIRECT_PLAYER = null;
+const DC = { W: 800, H: 300, cx: 20, cw: 200, ch: 58, cy: { A: 20, B: 121, V: 222 }, vipX: 400,
+             nx: 510, nw: 270, nh: 100, ny: { 1: 25, 2: 175 } };
+const dcNodeMid = (i) => DC.ny[i] + DC.nh / 2;
+const dcClientMid = (k) => DC.cy[k] + DC.ch / 2;
+
+// Where a client wrote before and after the event, from its recorded switches ("node01->node02").
+function parseSwitches(m) {
+  const sw = (m?.switches || []).map((s) => String(s).split("->")).filter(([a, b]) => a && b && a !== "None");
+  const after = m?.last_target || (sw.length ? sw[sw.length - 1][1] : null);
+  return { before: sw.length ? sw[0][0] : after, after, n: sw.length };
+}
+
+function directData(run, phase) {
+  const dm = run?.direct;
+  if (!dm) return null;
+  const rows = ["A", "B"].map((k) => {
+    const m = dm[`${phase}_${k}`];
+    if (!m || typeof m.write_gap_s !== "number") return null;
+    const s = parseSwitches(m);
+    return { key: k, label: `Client ${k}`, sub: `island ${k}, sessions to both nodes`, gap: m.write_gap_s,
+             before: s.before, after: s.after, switches: s.n, fails: m.write_fails, acked: m.acked_by || {}, lost: m.lost };
+  }).filter(Boolean);
+  if (!rows.length) return null;
+  const vip = phase === "T26a" && typeof dm.vip?.rto_s === "number"
+    ? { key: "V", label: "VIP client", sub: "knows only the VIP", gap: dm.vip.rto_s, before: "node01", after: "node02", vip: true } : null;
+  const maxGap = Math.max(...rows.map((r) => r.gap), vip ? vip.gap : 0);
+  return { rows, vip, all: vip ? [...rows, vip] : rows, phase, mode: dm.mode || runMode(run), run,
+           dur: DIRECT_LEAD + maxGap + 3, maxGap, minGap: Math.min(...rows.map((r) => r.gap)) };
+}
+
+// Which node a write sent at relative time `te` goes to; null while the client is in its gap.
+const directTarget = (c, te) => (te < 0 ? c.before : te < c.gap ? null : c.after);
+
+function buildDirect() {
+  const box = $("#direct-scene");
+  box.replaceChildren();
+  DIRECT.el = null;
+  const d = DIRECT.d;
+  if (!d) {
+    box.append(el("div", { class: "empty" }, `No run on this site has measured direct clients in ${DIRECT.mode} mode yet.`));
+    return;
+  }
+  const svg = el("svg", { viewBox: `0 0 ${DC.W} ${DC.H}`, role: "img", "aria-label": "Schematic of direct OPC UA clients switching nodes; the caption below describes each step" });
+  const E = { clients: {}, nodes: {}, dots: [] };
+  const lines = el("g");
+  svg.append(lines);
+  for (const c of d.all) {
+    const y = DC.cy[c.key];
+    const g = el("g", { class: "client" });
+    g.append(el("rect", { class: "scene-box", x: DC.cx, y, width: DC.cw, height: DC.ch, rx: 10 }));
+    g.append(el("text", { class: "scene-title", x: DC.cx + 14, y: y + 25 }, c.label));
+    g.append(el("text", { class: "scene-sub", x: DC.cx + 14, y: y + 44 }, c.sub));
+    svg.append(g);
+    if (!c.vip) {  // the standing sessions to both nodes
+      for (const i of [1, 2]) {
+        lines.append(el("line", { class: "scene-session", x1: DC.cx + DC.cw, y1: y + DC.ch / 2, x2: DC.nx, y2: dcNodeMid(i) }));
+      }
+    }
+    const active = el("line", { class: "scene-write" });
+    const active2 = c.vip ? el("line", { class: "scene-write" }) : null;
+    lines.append(active);
+    if (active2) lines.append(active2);
+    E.clients[c.key] = { active, active2 };
+  }
+  for (const i of [1, 2]) {
+    const y = DC.ny[i];
+    const g = el("g", { class: "node" });
+    const rect = el("rect", { class: "scene-box node-box", x: DC.nx, y, width: DC.nw, height: DC.nh, rx: 10 });
+    g.append(rect, el("rect", { x: DC.nx, y, width: 6, height: DC.nh, rx: 3, fill: `var(--series-${i})` }));
+    g.append(el("text", { class: "scene-title", x: DC.nx + 20, y: y + 30 }, `Node 0${i}`));
+    g.append(el("text", { class: "scene-sub", x: DC.nx + 20, y: y + 50 }, "OPC UA PLC"));
+    const role = el("text", { class: "scene-role", x: DC.nx + 20, y: y + 76 });
+    g.append(role);
+    svg.append(g);
+    E.nodes[i] = { g, role };
+  }
+  const dots = el("g");
+  svg.append(dots);
+  E.dots = Array.from({ length: 24 }, () => { const n = el("circle", { r: 4.5, class: "scene-dot" }); dots.append(n); return n; });
+  if (d.vip) {
+    E.vip = el("g", { class: "scene-vip small" });
+    E.vip.append(el("circle", { r: 18 }), el("text", { "text-anchor": "middle", y: 4 }, "VIP"));
+    svg.append(E.vip);
+  }
+  box.append(svg);
+  DIRECT.el = E;
+}
+
+function drawDirect(t) {
+  const d = DIRECT.d;
+  const E = DIRECT.el;
+  if (!d || !E) { drawDirectStrip(t); return; }
+  const rel = t - DIRECT_LEAD;
+  const lossPhase = d.phase === "T26a";
+  const n1Up = lossPhase ? rel < 0 : rel >= 0;
+  const vipOwner = d.vip && rel >= d.vip.gap ? 2 : 1;
+  const vipY = d.vip ? dcNodeMid(vipOwner) : 0;
+  if (E.vip) {
+    E.vip.setAttribute("transform", `translate(${DC.vipX},${vipY})`);
+    E.vip.classList.toggle("moving", rel >= 0 && rel < d.vip.gap);
+  }
+  // Write paths: each client to its current target; none during its gap.
+  for (const c of d.all) {
+    const tgt = directTarget(c, rel);
+    const { active, active2 } = E.clients[c.key];
+    const y = dcClientMid(c.key);
+    if (!tgt) {
+      active.style.display = "none";
+      if (active2) active2.style.display = "none";
+      continue;
+    }
+    active.style.display = "";
+    const stroke = `var(--series-${nodeIdx(tgt)})`;
+    active.setAttribute("stroke", stroke);
+    if (c.vip) {
+      active.setAttribute("x1", DC.cx + DC.cw); active.setAttribute("y1", y);
+      active.setAttribute("x2", DC.vipX - 18); active.setAttribute("y2", vipY);
+      active2.style.display = "";
+      active2.setAttribute("stroke", stroke);
+      active2.setAttribute("x1", DC.vipX + 18); active2.setAttribute("y1", vipY);
+      active2.setAttribute("x2", DC.nx); active2.setAttribute("y2", dcNodeMid(nodeIdx(tgt)));
+    } else {
+      active.setAttribute("x1", DC.cx + DC.cw); active.setAttribute("y1", y);
+      active.setAttribute("x2", DC.nx); active.setAttribute("y2", dcNodeMid(nodeIdx(tgt)));
+    }
+  }
+  // Node roles
+  const sw = d.mode === "single-writer";
+  const allBack = rel >= d.maxGap;
+  const someMoved = rel >= d.minGap;
+  let r1;
+  let r2;
+  if (lossPhase) {
+    r1 = rel < 0 ? "ACTIVE · takes the writes" : "Lost · links cut, no warning";
+    r2 = rel < 0 ? (sw ? "STANDBY · rejects writes" : "ACTIVE · accepts writes too")
+      : someMoved ? "ACTIVE · takes the writes" : sw ? "STANDBY · not promoted yet" : "ACTIVE · accepts writes";
+  } else {
+    r1 = rel < 0 ? "Lost · links cut" : allBack ? "ACTIVE · takes the writes" : "Back · links restored";
+    r2 = rel < 0 || !allBack ? "ACTIVE · takes the writes" : sw ? "STANDBY · hands back" : "ACTIVE · accepts writes too";
+  }
+  E.nodes[1].role.textContent = r1;
+  E.nodes[2].role.textContent = r2;
+  E.nodes[1].g.classList.toggle("down", !n1Up);
+  E.nodes[1].g.classList.toggle("lost", !n1Up);
+  // Dots: every client sends one every 0.2 s (illustrative cadence); 0.5 s to travel.
+  const travel = 0.5;
+  const live = [];
+  for (const c of d.all) {
+    for (let te = Math.ceil((rel - travel) / 0.2) * 0.2; te <= rel; te += 0.2) live.push({ c, te });
+  }
+  E.dots.forEach((n, i) => {
+    const it = live[i];
+    if (!it) { n.style.display = "none"; return; }
+    const { c, te } = it;
+    const p = (rel - it.te) / travel;
+    const tgt = directTarget(c, te);
+    const y0 = dcClientMid(c.key);
+    const x0 = DC.cx + DC.cw;
+    const aim = tgt || c.before;  // a failed write was aimed at the old node
+    const yN = dcNodeMid(nodeIdx(aim));
+    let x; let y;
+    if (c.vip) {
+      const vy = dcNodeMid(te >= c.gap ? 2 : 1);
+      if (p < 0.5 || !tgt) {
+        const q = Math.min(tgt ? 1 : 0.8, p / 0.5);
+        x = x0 + (DC.vipX - 18 - x0) * q; y = y0 + (vy - y0) * q;
+      } else {
+        const q = (p - 0.5) / 0.5;
+        x = DC.vipX + 18 + (DC.nx - DC.vipX - 18) * q; y = vy + (yN - vy) * q;
+      }
+    } else {
+      const q = tgt ? p : Math.min(p, 0.55);
+      x = x0 + (DC.nx - x0) * q; y = y0 + (yN - y0) * q;
+    }
+    n.style.display = "";
+    n.setAttribute("cx", x);
+    n.setAttribute("cy", y);
+    n.setAttribute("fill", tgt ? `var(--series-${nodeIdx(tgt)})` : "var(--critical)");
+    n.style.opacity = tgt ? 1 : String(Math.max(0, 1 - Math.max(0, p - 0.55) * 2.2));
+  });
+  // Caption
+  const [A, B] = d.rows;
+  let cap;
+  if (lossPhase) {
+    if (rel < 0) {
+      cap = `Client A writes to ${nodeName(A.before)}${B ? `, client B to ${nodeName(B.before)}` : ""}, and each keeps a second session open to the other node. The VIP client only knows the VIP.`;
+    } else if (!allBack) {
+      cap = sw
+        ? "Node 01 is gone. The clients notice within their 0.3 s heartbeat timeout, but Node 02 is still a standby: it rejects writes until keepalived promotes it, so they keep retrying."
+        : "Node 01 is gone. The clients notice within their 0.3 s heartbeat timeout and send the next write to Node 02, which accepts it at once: in islands mode both nodes take writes.";
+    } else {
+      cap = `Client A wrote again ${f1(A.gap)} s after the loss${B ? `, client B after ${f1(B.gap)} s` : ""}${d.vip ? `, and the VIP client got data after ${f1(d.vip.gap)} s` : ""}. `
+        + `Writes lost: ${A.lost ?? "—"}${B ? ` (A) and ${B.lost ?? "—"} (B)` : ""}.`
+        + (A.fails ? ` ${A.fails} of client A's write attempts were rejected or timed out first.` : "");
+    }
+  } else if (rel < 0) {
+    cap = "Node 01 is cut off and the clients write to Node 02.";
+  } else if (!allBack) {
+    cap = "Node 01's links are back. The clients see it again through their standing sessions and move their writes home once it serves.";
+  } else {
+    cap = `Client A was back on ${nodeName(A.after)} after a ${f1(A.gap)} s write gap${B ? `, client B after ${f1(B.gap)} s` : ""}. Writes lost: ${A.lost ?? "—"}${B ? ` and ${B.lost ?? "—"}` : ""}. The VIP client isn't measured for the return.`;
+  }
+  const capEl = $("#direct-caption");
+  if (capEl.textContent !== cap) capEl.textContent = cap;
+  drawDirectStrip(t);
+}
+
+// Strip: one row per client, before (old node), gap, after (new node), revealed up to t.
+function drawDirectStrip(t) {
+  const box = $("#direct-strip");
+  const d = DIRECT.d;
+  if (!d) { box.replaceChildren(); DIRECT.strip = null; return; }
+  if (!DIRECT.strip || DIRECT.strip.d !== d || DIRECT.strip.w !== box.clientWidth) {
+    box.replaceChildren();
+    const legend = el("div", { class: "legend" });
+    for (const [label, color] of [["Writing to Node 01", "--series-1"], ["Writing to Node 02", "--series-2"], ["No write acknowledged", "--critical"]]) {
+      const it = el("span");
+      it.append(el("span", { class: "sw rect", style: `background:var(${color})` }), document.createTextNode(label));
+      legend.append(it);
+    }
+    const W = Math.max(box.clientWidth, 420);
+    const M = { l: 92, r: 70, t: 16, b: 6 };
+    const rowH = 16;
+    const gapY = 8;
+    const H = M.t + d.all.length * (rowH + gapY) + M.b;
+    const x = (tt) => M.l + (tt / d.dur) * (W - M.l - M.r);
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": `Write gaps: ${d.all.map((c) => `${c.label} ${f1(c.gap)} s`).join(", ")}` });
+    const segs = [];
+    d.all.forEach((c, i) => {
+      const y = M.t + i * (rowH + gapY);
+      svg.append(el("text", { x: M.l - 8, y: y + rowH - 4, "text-anchor": "end" }, c.label));
+      const parts = [[0, DIRECT_LEAD, `var(--series-${nodeIdx(c.before)})`],
+        [DIRECT_LEAD, DIRECT_LEAD + c.gap, "var(--critical)"],
+        [DIRECT_LEAD + c.gap, d.dur, `var(--series-${nodeIdx(c.after)})`]];
+      for (const [a, b, fill] of parts) {
+        const r = el("rect", { x: x(a) + 1, y, height: rowH, rx: 3, fill, width: 0 });
+        svg.append(r);
+        segs.push({ a, b, r, x });
+      }
+      const lab = el("text", { x: x(d.dur) + 6, y: y + rowH - 4 }, `${f1(c.gap)} s`);
+      svg.append(lab);
+      segs.push({ label: lab, at: DIRECT_LEAD + c.gap });
+    });
+    svg.append(el("line", { class: "baseline", x1: x(DIRECT_LEAD), x2: x(DIRECT_LEAD), y1: M.t - 6, y2: H - M.b }));
+    svg.append(el("text", { x: x(DIRECT_LEAD), y: M.t - 5, "text-anchor": "middle", class: "axis-label" }, "trigger"));
+    box.append(legend, svg);
+    DIRECT.strip = { d, w: box.clientWidth, segs };
+  }
+  for (const s of DIRECT.strip.segs) {
+    if (s.label) { s.label.style.visibility = t >= s.at ? "visible" : "hidden"; continue; }
+    const end = Math.min(s.b, t);
+    s.r.setAttribute("width", end > s.a ? Math.max(0, s.x(end) - s.x(s.a) - 2) : 0);
+  }
+}
+
+async function setDirect() {
+  setPressed("direct-mode", DIRECT.mode);
+  setPressed("direct-phase", DIRECT.phase);
+  const mode = DIRECT.mode;
+  if (!(mode in DIRECT.runs)) {
+    DIRECT.runs[mode] = await findRun((r) => r.direct && runMode(r) === mode, (f) => f.direct?.T26a_A, 10);
+  }
+  if (mode !== DIRECT.mode) return;  // the user switched again while loading
+  const run = DIRECT.runs[mode];
+  DIRECT.d = directData(run, DIRECT.phase);
+  DIRECT.strip = null;
+  const measured = INDEX.runs.filter((r) => r.direct && runMode(r) === mode);
+  const n = measured.length;
+  // Islands gates T26a (gap ≤ 1 s); single-writer only reports it (info).
+  const gated = measured.filter((r) => ["pass", "fail"].includes(r.tests?.T26a?.s));
+  const passed = gated.filter((r) => r.tests.T26a.s === "pass").length;
+  const tag = $("#direct-tag");
+  tag.textContent = `${n < 10 ? "unconfirmed: " : ""}${n} run${n === 1 ? "" : "s"} in ${mode} mode`
+    + (gated.length ? `, T26a passed ${passed} of ${gated.length}` : n ? ", reported only" : "");
+  tag.classList.toggle("warn", n < 10 || passed < gated.length);
+  $("#direct-src").textContent = run
+    ? `Durations from ${runRef(run)} (T26${DIRECT.phase === "T26a" ? "a" : "b"}). On this site, ${n} run${n === 1 ? "" : "s"} measured direct clients in ${mode} mode.`
+    : "";
+  buildDirect();
+  DIRECT_PLAYER.load(DIRECT.d ? DIRECT.d.dur : 0);
+}
+
+function initDirect() {
+  DIRECT_PLAYER = makePlayer("direct", drawDirect, (t) => relClock(t - DIRECT_LEAD));
+  segGroup("direct-mode", (v) => { DIRECT.mode = v; setDirect(); });
+  segGroup("direct-phase", (v) => { DIRECT.phase = v; setDirect(); });
+}
+
+// --- replication and recovery: the apps' own counters (2 s polls) and the writer's 100 ms samples
+
+const REPL = { scen: "store-failover", mode: "single-writer", runs: {}, d: null, strip: null, el: null };
+let REPL_PLAYER = null;
+const REPL_WHAT = {
+  "store-failover": "MicroShift stops on Node 01 while a client writes 20 records a second to the store through the VIP. The active store copies each write to its peer before it acknowledges it.",
+  "store-failback": "MicroShift starts again on Node 01. Its store comes back as a standby and catches up from Node 02 before the VIP, and the writes, return.",
+  "split-brain": "All traffic between the nodes is dropped for 30 s. Segment A's client writes to Node 01 directly and segment B's to Node 02. Then the link returns and Node 01 takes the VIP back.",
+};
+const RC = { W: 800, H: 300, wx: 20, ww: 190, wh: 64, nx: 470, nw: 310, nh: 112, ny: { 1: 18, 2: 170 }, logX: 20, logW: 270 };
+const rcNodeMid = (i) => RC.ny[i] + RC.nh / 2;
+
+// The poll in effect at relative time `rel` (values step at each poll: that is what was observed).
+function pollAt(pts, rel) {
+  let cur = null;
+  for (const p of pts) { if (p.t <= rel) cur = p; else break; }
+  return cur;
+}
+// Writes a node accepted from `from` to `rel`, integrating its polled writes per second.
+function writesBetween(pts, from, rel) {
+  let n = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const a = Math.max(pts[i].t, from);
+    const b = Math.min(i + 1 < pts.length ? pts[i + 1].t : pts[i].t + 2, rel);
+    if (b > a) n += (pts[i].w || 0) * (b - a);
+  }
+  return n;
+}
+
+function replData(run, scen) {
+  const ev = (run?.resources?.events || []).find((e) => e.name === scen);
+  const S = run?.app_metrics?.series;
+  const s1 = S?.["node01/store"];
+  const s2 = S?.["node02/store"];
+  if (!ev || !s1?.t || !s2?.t) return null;
+  const split = scen === "split-brain";
+  const sb = run.splitbrain || {};
+  const splitS = sb.split_s || 30;
+  const rows = run.timelines?.[scen]?.["store-write"] || null;
+  if (!split && !rows?.length) return null;
+  const lo = -4;
+  const hi = split ? splitS + 12 : rows[rows.length - 1][0] - LEAD_S + 0.5;
+  const pick = (ser) => ser.t.map((tt, i) => ({ t: tt - ev.t, active: ser.active?.[i], lag: ser.lag?.[i], w: ser.writes_per_s?.[i] }))
+    .filter((p) => p.t >= lo - 2 && p.t <= hi + 2);
+  let firstFail = null;
+  let sw = null;
+  if (rows) {
+    const after = rows.filter((s) => s[0] >= LEAD_S);
+    const from = rows[0][2];
+    firstFail = after.find((s) => !s[1])?.[0] ?? null;
+    sw = after.find((s) => s[1] && s[2] && s[2] !== from)?.[0] ?? null;
+    if (firstFail !== null) firstFail -= LEAD_S;
+    if (sw !== null) sw -= LEAD_S;
+  }
+  const p1 = pick(s1);
+  const p2 = pick(s2);
+  const bothActive = p2.find((p) => p.t >= 0 && p.active === 1 && pollAt(p1, p.t)?.active === 1)?.t ?? null;
+  const maxLag = Math.max(1, ...[...p1, ...p2].filter((p) => p.active === 1).map((p) => p.lag || 0));
+  return { scen, split, lo, hi, dur: hi - lo, p1, p2, rows, firstFail, sw, bothActive, maxLag,
+           store: run.store || {}, sb, splitS, mode: runMode(run), run,
+           bServing: typeof sb.segment_b_serving_after_s === "number" ? sb.segment_b_serving_after_s : bothActive };
+}
+
+function buildRepl() {
+  const box = $("#repl-scene");
+  box.replaceChildren();
+  REPL.el = null;
+  const d = REPL.d;
+  if (!d) {
+    box.append(el("div", { class: "empty" }, REPL.scen === "split-brain"
+      ? `No passing run on this site has the split-brain data in ${REPL.mode} mode.`
+      : "No passing run on this site has the data for this scenario."));
+    return;
+  }
+  const svg = el("svg", { viewBox: `0 0 ${RC.W} ${RC.H}`, role: "img", "aria-label": "Replication replay; the caption below describes each step" });
+  const E = { writers: [], nodes: {} };
+  const lines = el("g");
+  svg.append(lines);
+  const writers = d.split
+    ? [{ key: "A", label: "Segment A client", sub: "writes to Node 01 directly", y: 40, node: 1 },
+       { key: "B", label: "Segment B client", sub: "writes to Node 02 directly", y: 192, node: 2 }]
+    : [{ key: "W", label: "Writer", sub: "20 records/s through the VIP", y: 118, node: null }];
+  for (const w of writers) {
+    const g = el("g");
+    g.append(el("rect", { class: "scene-box", x: RC.wx, y: w.y, width: RC.ww, height: RC.wh, rx: 10 }));
+    g.append(el("text", { class: "scene-title", x: RC.wx + 14, y: w.y + 27 }, w.label));
+    g.append(el("text", { class: "scene-sub", x: RC.wx + 14, y: w.y + 47 }, w.sub));
+    svg.append(g);
+    const line = el("line", { class: "scene-write" });
+    lines.append(line);
+    E.writers.push({ ...w, line });
+  }
+  // Replication link between the nodes
+  const lx = RC.nx + RC.nw - 36;
+  E.link = el("line", { class: "scene-repl", x1: lx, x2: lx, y1: RC.ny[1] + RC.nh, y2: RC.ny[2] });
+  E.linkLabel = el("text", { class: "scene-sub", x: lx - 10, y: (RC.ny[1] + RC.nh + RC.ny[2]) / 2 + 4, "text-anchor": "end" }, "replication");
+  svg.append(E.link, E.linkLabel);
+  for (const i of [1, 2]) {
+    const y = RC.ny[i];
+    const g = el("g", { class: "node" });
+    g.append(el("rect", { class: "scene-box node-box", x: RC.nx, y, width: RC.nw, height: RC.nh, rx: 10 }));
+    g.append(el("rect", { x: RC.nx, y, width: 6, height: RC.nh, rx: 3, fill: `var(--series-${i})` }));
+    g.append(el("text", { class: "scene-title", x: RC.nx + 20, y: y + 26 }, `Node 0${i} · store`));
+    const role = el("text", { class: "scene-role", x: RC.nx + 20, y: y + 48 });
+    const sub = el("text", { class: "scene-sub", x: RC.nx + 20, y: y + 66 });
+    g.append(role, sub);
+    // The log: a base (history before the window), then the records added in the window.
+    const lx0 = RC.nx + RC.logX;
+    const ly = y + 80;
+    const log = el("g", { class: "log" });
+    log.append(el("rect", { class: "log-track", x: lx0, y: ly, width: RC.logW, height: 14, rx: 3 }));
+    const base = el("rect", { class: "log-base", x: lx0, y: ly, width: RC.logW * 0.3, height: 14, rx: 3 });
+    const own = el("rect", { y: ly, height: 14, rx: 2, fill: `var(--series-${i})`, width: 0 });
+    const other = el("rect", { y: ly, height: 14, rx: 2, fill: `var(--series-${3 - i})`, width: 0 });
+    const strike = el("line", { class: "log-strike", y1: ly + 7, y2: ly + 7 });
+    const count = el("text", { class: "scene-sub log-count", x: lx0, y: ly + 27 });
+    log.append(base, own, other, strike, count);
+    g.append(log);
+    svg.append(g);
+    E.nodes[i] = { g, role, sub, base, own, other, strike, count, lx0 };
+  }
+  const dots = el("g");
+  svg.append(dots);
+  E.dots = Array.from({ length: 16 }, () => { const n = el("circle", { r: 4.5, class: "scene-dot" }); dots.append(n); return n; });
+  box.append(svg);
+  REPL.el = E;
+}
+
+function drawRepl(t) {
+  const d = REPL.d;
+  const E = REPL.el;
+  if (!d || !E) { drawReplStrip(t); return; }
+  const rel = t + d.lo;
+  const q1 = pollAt(d.p1, rel);
+  const q2 = pollAt(d.p2, rel);
+  const healed = d.split && rel >= d.splitS;
+  const cut = d.split && rel >= 0 && !healed;
+  E.link.classList.toggle("broken", cut);
+  E.linkLabel.textContent = cut ? "link cut: no replication" : "replication";
+
+  // Roles and unconfirmed records (lag is only meaningful on an ACTIVE instance).
+  for (const [i, q] of [[1, q1], [2, q2]]) {
+    const N = E.nodes[i];
+    const act = q?.active;
+    N.role.textContent = act === 1 ? "ACTIVE · accepts writes" : act === 0 ? "STANDBY · follows the active" : "no answer to the poll";
+    N.g.classList.toggle("active", act === 1);
+    N.g.classList.toggle("down", act !== 1 && act !== 0);
+    N.sub.textContent = act === 1
+      ? (q.lag ? `${q.lag} records not yet confirmed by the peer` : "in sync with the peer")
+      : act === 0 ? "receives the active store's records" : "";
+  }
+
+  // Logs: records each node accepted in the window (from its polled writes per second).
+  const from = d.split ? 0 : d.lo;
+  const until = d.split ? Math.min(rel, d.splitS) : rel;
+  const w1 = writesBetween(d.p1, from, until);
+  const w2 = writesBetween(d.p2, from, until);
+  const totalMax = d.split
+    ? writesBetween(d.p1, 0, d.splitS) + writesBetween(d.p2, 0, d.splitS)
+    : Math.max(writesBetween(d.p1, d.lo, d.hi) + writesBetween(d.p2, d.lo, d.hi), 1);
+  const scale = (RC.logW * 0.68) / Math.max(totalMax, 1);
+  const baseW = RC.logW * 0.3;
+  const place = (N, ownN, otherN, discarded) => {
+    const x0 = N.lx0 + baseW + 1;
+    const ow = ownN * scale;
+    const xw = otherN * scale;
+    N.own.setAttribute("x", x0); N.own.setAttribute("width", Math.max(0, ow - 1));
+    N.other.setAttribute("x", x0 + ow + (ow ? 1 : 0)); N.other.setAttribute("width", Math.max(0, xw - 1));
+    N.own.classList.toggle("discarded", !!discarded);
+    N.strike.style.display = discarded && ow > 2 ? "" : "none";
+    N.strike.setAttribute("x1", x0); N.strike.setAttribute("x2", x0 + ow);
+  };
+  const sb = d.sb;
+  if (!d.split) {
+    // Synchronous replication: both logs hold every acknowledged record, whoever accepted it.
+    place(E.nodes[1], w1, w2, false);
+    place(E.nodes[2], w2, w1, false);
+    E.nodes[1].count.textContent = `+${Math.round(w1 + w2)} records (≈, from 2 s polls)`;
+    E.nodes[2].count.textContent = "";
+  } else if (!healed) {
+    place(E.nodes[1], w1, 0, false);
+    place(E.nodes[2], w2, 0, false);
+    E.nodes[1].count.textContent = rel >= 0 ? `+${Math.round(w1)} during the split (≈)` : "";
+    E.nodes[2].count.textContent = rel >= 0 ? `+${Math.round(w2)} during the split (≈)` : "";
+  } else if (d.mode === "islands") {
+    place(E.nodes[1], w1, w2, false);
+    place(E.nodes[2], w2, w1, false);
+    E.nodes[1].count.textContent = `merged: ${sb.store_lost ?? "—"} store writes lost`;
+    E.nodes[2].count.textContent = "merged: holds both sides' records";
+  } else {
+    place(E.nodes[1], w1, 0, false);
+    place(E.nodes[2], w2, w1, true);
+    E.nodes[1].count.textContent = `kept: Node 01 lost ${sb.node01_writes_lost ?? "—"} writes`;
+    E.nodes[2].count.textContent = `${sb.store_discarded ?? "—"} discarded and reported`;
+  }
+
+  // Writer paths and dots
+  const travel = 0.5;
+  const targetOf = (w, te) => {
+    if (d.split) {
+      if (te < 0 || te >= d.splitS) return { ok: false, skip: true };
+      if (w.key === "B" && te < (d.bServing ?? 0)) return { ok: false, node: 2 };
+      return { ok: true, node: w.node };
+    }
+    // the writer's own 100 ms samples
+    const row = d.rows.find((s) => Math.abs(s[0] - LEAD_S - te) < 0.051);
+    if (!row) return { ok: false, skip: true };
+    return row[1] ? { ok: true, node: nodeIdx(row[2]) } : { ok: false, node: null };
+  };
+  for (const w of E.writers) {
+    const cur = targetOf(w, rel);
+    const yW = w.y + RC.wh / 2;
+    if (cur.skip || !cur.ok || !cur.node) { w.line.style.display = "none"; continue; }
+    w.line.style.display = "";
+    w.line.setAttribute("stroke", `var(--series-${cur.node})`);
+    w.line.setAttribute("x1", RC.wx + RC.ww); w.line.setAttribute("y1", yW);
+    w.line.setAttribute("x2", RC.nx); w.line.setAttribute("y2", rcNodeMid(cur.node));
+  }
+  const live = [];
+  for (const w of E.writers) {
+    for (let te = Math.ceil((rel - travel) / 0.2) * 0.2; te <= rel; te += 0.2) {
+      const tg = targetOf(w, te);
+      if (!tg.skip) live.push({ w, te, tg });
+    }
+  }
+  E.dots.forEach((n, i) => {
+    const it = live[i];
+    if (!it) { n.style.display = "none"; return; }
+    const p = (rel - it.te) / travel;
+    const yW = it.w.y + RC.wh / 2;
+    const aimNode = it.tg.node || (q1?.active === 1 ? 1 : 2);
+    const yN = rcNodeMid(aimNode);
+    const q = it.tg.ok ? p : Math.min(p, 0.55);
+    n.style.display = "";
+    n.setAttribute("cx", RC.wx + RC.ww + (RC.nx - RC.wx - RC.ww) * q);
+    n.setAttribute("cy", yW + (yN - yW) * q);
+    n.setAttribute("fill", it.tg.ok ? `var(--series-${it.tg.node})` : "var(--critical)");
+    n.style.opacity = it.tg.ok ? 1 : String(Math.max(0, 1 - Math.max(0, p - 0.55) * 2.2));
+  });
+
+  // Caption
+  const st = d.store;
+  let cap;
+  if (d.scen === "store-failover") {
+    if (rel < 0) cap = "Node 01's store is ACTIVE. Every write is copied to Node 02 before the writer gets its acknowledgement.";
+    else if (d.firstFail !== null && rel < d.firstFail) cap = "MicroShift is stopping on Node 01; its store still answers until keepalived moves the VIP.";
+    else if (d.sw === null || rel < d.sw) cap = "No answer: the VIP is moving, and Node 02's store promotes itself and catches up from its peer before it accepts writes. The writer retries.";
+    else cap = `Node 02's store is ACTIVE and acknowledges the writes. Across the whole failover and failback test, ${st.lost ?? "—"} of ${st.acked ?? "—"} acknowledged writes were lost (T14).`;
+  } else if (d.scen === "store-failback") {
+    if (d.sw === null || rel < d.sw) cap = "Node 02's store is ACTIVE. MicroShift starts again on Node 01; its store comes back as a standby and catches up from Node 02.";
+    else cap = `Node 01 caught up from Node 02 in ${f2(st.catchup_s)} s (T15) and takes the writes again; writes were unavailable for ${f1(st.failback_unavailable_s)} s. Writes lost: ${st.lost ?? "—"}.`;
+  } else if (rel < 0) {
+    cap = "Node 01's store is ACTIVE and copies every write to Node 02.";
+  } else if (!healed) {
+    const both = q1?.active === 1 && q2?.active === 1;
+    cap = both
+      ? "Both stores are ACTIVE: segment A's writes land on Node 01, segment B's on Node 02. Neither side can copy to the other, so the unconfirmed records grow on both."
+      : "The nodes can't reach each other. Node 02 stops hearing Node 01 and promotes itself; until then segment B's writes get no answer.";
+  } else if (d.mode === "islands") {
+    cap = `The link is back. Both sides merge their records, which are numbered per origin: ${sb.store_lost ?? "—"} store and ${sb.plc_writes_lost ?? "—"} PLC writes lost; ${sb.setpoint_conflicts ?? 0} setpoint conflicts settled by last write wins.`;
+  } else {
+    cap = `The link is back and Node 01's history wins: ${sb.store_discarded ?? "—"} store writes and ${sb.plc_discarded ?? "—"} PLC writes that Node 02 accepted during the split are discarded and reported (${sb.store_lost ?? "—"} store and ${sb.plc_writes_lost ?? "—"} PLC acknowledged writes lost). Node 01 lost ${sb.node01_writes_lost ?? "—"}.`;
+  }
+  const capEl = $("#repl-caption");
+  if (capEl.textContent !== cap) capEl.textContent = cap;
+  drawReplStrip(t);
+}
+
+// Strip: each store's role per poll (and the writer's samples), revealed up to t.
+function drawReplStrip(t) {
+  const box = $("#repl-strip");
+  const d = REPL.d;
+  if (!d) { box.replaceChildren(); REPL.strip = null; return; }
+  if (!REPL.strip || REPL.strip.d !== d || REPL.strip.w !== box.clientWidth) {
+    box.replaceChildren();
+    const legend = el("div", { class: "legend" });
+    const items = [["Node 01 ACTIVE", "--series-1"], ["Node 02 ACTIVE", "--series-2"], ["STANDBY", "--neutral"]];
+    if (!d.split) items.push(["No answer to the writer", "--critical"]);
+    for (const [label, color] of items) {
+      const it = el("span");
+      it.append(el("span", { class: "sw rect", style: `background:var(${color})` }), document.createTextNode(label));
+      legend.append(it);
+    }
+    const W = Math.max(box.clientWidth, 420);
+    const M = { l: 112, r: 10, t: 16, b: 20 };
+    const rowH = 14;
+    const gap = 8;
+    const rowsDef = [["Node 01 store", d.p1, 1], ["Node 02 store", d.p2, 2]];
+    const nRows = rowsDef.length + (d.rows ? 1 : 0);
+    const H = M.t + nRows * (rowH + gap) + M.b;
+    const x = (rel) => M.l + ((rel - d.lo) / d.dur) * (W - M.l - M.r);
+    const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "Each store's role over the event, polled every 2 s" });
+    const cells = [];
+    rowsDef.forEach(([label, pts, i], ri) => {
+      const y = M.t + ri * (rowH + gap);
+      svg.append(el("text", { x: M.l - 8, y: y + rowH - 3, "text-anchor": "end" }, label));
+      pts.forEach((p, k) => {
+        const a = Math.max(p.t, d.lo);
+        const b = Math.min(k + 1 < pts.length ? pts[k + 1].t : p.t + 2, d.hi);
+        if (b <= a) return;
+        const fill = p.active === 1 ? `var(--series-${i})` : p.active === 0 ? "var(--neutral)" : "var(--critical)";
+        const r = el("rect", { x: x(a) + 1, y, width: Math.max(1, x(b) - x(a) - 2), height: rowH, rx: 2, fill });
+        svg.append(r);
+        cells.push({ t: a, r });
+      });
+    });
+    if (d.rows) {
+      const y = M.t + 2 * (rowH + gap);
+      svg.append(el("text", { x: M.l - 8, y: y + rowH - 3, "text-anchor": "end" }, "Writer"));
+      for (const s of d.rows) {
+        const rel = s[0] - LEAD_S;
+        if (rel < d.lo || rel > d.hi) continue;
+        const fill = !s[1] ? "var(--critical)" : `var(--series-${nodeIdx(s[2])})`;
+        const r = el("rect", { x: x(rel) + 0.5, y, width: Math.max(1, x(rel + 0.1) - x(rel) - 1), height: rowH, rx: 1, fill });
+        svg.append(r);
+        cells.push({ t: rel, r });
+      }
+    }
+    const mark = (rel, label) => {
+      svg.append(el("line", { class: "baseline", x1: x(rel), x2: x(rel), y1: M.t - 6, y2: H - M.b + 2 }));
+      svg.append(el("text", { x: x(rel), y: M.t - 5, "text-anchor": "middle", class: "axis-label" }, label));
+    };
+    mark(0, d.split ? "link cut" : "trigger");
+    if (d.split) mark(d.splitS, "link back");
+    svg.append(el("text", { x: M.l, y: H - 4, class: "axis-label" }, "roles polled every 2 s"));
+    box.append(legend, svg);
+    REPL.strip = { d, w: box.clientWidth, cells };
+  }
+  const rel = t + d.lo;
+  for (const c of REPL.strip.cells) c.r.style.visibility = c.t <= rel ? "visible" : "hidden";
+}
+
+async function setRepl() {
+  setPressed("repl-scen", REPL.scen);
+  setPressed("repl-mode", REPL.mode);
+  const split = REPL.scen === "split-brain";
+  $("#repl-mode").hidden = !split;
+  $("#repl-what").textContent = REPL_WHAT[REPL.scen];
+  const key = split ? `split:${REPL.mode}` : "store";
+  if (!(key in REPL.runs)) {
+    REPL.runs[key] = split
+      ? await findRun((r) => r.verdict === "pass" && runMode(r) === REPL.mode && r.splitbrain,
+        (f) => (f.resources?.events || []).some((e) => e.name === "split-brain") && f.app_metrics?.series?.["node02/store"])
+      : await findRun((r) => r.verdict === "pass",
+        (f) => f.timelines?.["store-failover"]?.["store-write"] && (f.resources?.events || []).some((e) => e.name === "store-failover")
+          && f.app_metrics?.series?.["node02/store"]);
+  }
+  const wantKey = REPL.scen === "split-brain" ? `split:${REPL.mode}` : "store";
+  if (wantKey !== key) return;  // the user switched again while loading
+  const run = REPL.runs[key];
+  REPL.d = replData(run, REPL.scen);
+  REPL.strip = null;
+  $("#repl-src").textContent = run ? `Replay of ${runRef(run)}, at real speed.` : "";
+  buildRepl();
+  REPL_PLAYER.load(REPL.d ? REPL.d.dur : 0);
+}
+
+function initRepl() {
+  REPL_PLAYER = makePlayer("repl", drawRepl, (t) => relClock(t + (REPL.d?.lo ?? 0)).replace("the trigger", REPL.scen === "split-brain" ? "the cut" : "the trigger"));
+  segGroup("repl-scen", (v) => { REPL.scen = v; setRepl(); });
+  segGroup("repl-mode", (v) => { REPL.mode = v; setRepl(); });
+}
+
+function renderWhy() {
+  renderWhyTiles();
+  renderPersonas();
+  renderTradeoffs();
+  if (!$("#view-why").hidden) renderFootprint();
+}
+
+// Called when the tab becomes visible or resizes: size-dependent parts, and autoplay the first card once.
+function showWhy() {
+  renderFootprint();
+  SCENE.strip = null;
+  DIRECT.strip = null;
+  REPL.strip = null;
+  for (const p of PLAYERS) p.set(p.t);
+  if (VIP_PLAYER && !VIP_PLAYER.started && SCENE.d && !reducedMotion()) VIP_PLAYER.play();
+}
+
 // ------------------------------------------------------------- wiring
 
 async function getJSON(path) {
@@ -1124,12 +2347,15 @@ async function getJSON(path) {
 }
 
 function showView(view) {
-  for (const v of ["overview", "details"]) {
+  for (const v of ["why", "overview", "details"]) {
     $(`#view-${v}`).hidden = v !== view;
     $(`#tab-${v}`).setAttribute("aria-selected", String(v === view));
   }
-  if (view === "details") { renderTimeline(); renderApp(); renderResources(); }  // needs a visible box to size the chart
-  else renderTrend();
+  if (view !== "why") for (const p of PLAYERS) p.pause();
+  // Charts need a visible box to size themselves.
+  if (view === "details") { renderTimeline(); renderApp(); renderResources(); }
+  else if (view === "overview") renderTrend();
+  else showWhy();
 }
 
 async function selectRun(id) {
@@ -1159,6 +2385,7 @@ function renderDetails() {
 }
 
 function renderAll() {
+  renderWhy();
   renderOverview();
   renderDetails();
 }
@@ -1174,6 +2401,7 @@ async function init() {
     localStorage.setItem("theme", document.documentElement.dataset.theme);
     renderAll();
   });
+  $("#tab-why").addEventListener("click", () => { history.replaceState(null, "", "#why"); showView("why"); });
   $("#tab-overview").addEventListener("click", () => { history.replaceState(null, "", "#overview"); showView("overview"); });
   $("#tab-details").addEventListener("click", () => {
     if (RUN) history.replaceState(null, "", `#run=${RUN.run_id}`);
@@ -1187,14 +2415,21 @@ async function init() {
   $("#app-metric").addEventListener("change", renderApp);
   $("#event-select").addEventListener("change", renderTimeline);
   $("#run-select").addEventListener("change", (e) => openRun(e.target.value));
-  window.addEventListener("resize", () => { renderTrend(); renderTimeline(); renderApp(); renderResources(); });
+  window.addEventListener("resize", () => {
+    renderTrend(); renderTimeline(); renderApp(); renderResources();
+    if (!$("#view-why").hidden) showWhy();
+  });
+  initScene();
 
   try {
     INDEX = await getJSON("data/index.json");
   } catch {
     INDEX = { runs: [] };
   }
-  getJSON("data/findings.json").then((f) => renderFindings(f.findings)).catch(() => {});
+  const findings = getJSON("data/findings.json").then((f) => {
+    FINDINGS = f.findings || [];
+    renderFindings(FINDINGS);
+  }).catch(() => {});
   // Default to the current test definitions, so medians don't mix old and new measurements.
   const versions = [...new Set(INDEX.runs.map((r) => r.tests_version).filter((v) => typeof v === "number"))].sort((a, b) => b - a);
   VER = versions.length ? versions[0] : null;
@@ -1213,10 +2448,18 @@ async function init() {
   renderOverview();
   if (INDEX.runs.some((r) => r.run_id === wanted)) {
     await openRun(wanted);
-  } else {
-    if (latest) await selectRun(latest.run_id);
-    showView("overview");
+  } else if (latest) {
+    await selectRun(latest.run_id);
   }
+  SCENE_RUN = await loadSceneRun();
+  await findings;
+  renderWhy();
+  setSceneEvent(SCENE.ev);
+  // #why (or nothing) opens the product view; #overview the CI results; #run=<id> a run.
+  if (!INDEX.runs.some((r) => r.run_id === wanted)) showView(hash === "overview" ? "overview" : "why");
+  // The other two scenes may fetch more runs; they fill in when ready.
+  setDirect();
+  setRepl();
 }
 
 init();
