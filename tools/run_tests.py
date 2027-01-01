@@ -1305,6 +1305,17 @@ class RemoteDual:
         return self.data
 
 
+def plc_in_step(a, b):
+    """Both PLCs hold the same journal and setpoint. Islands mode compares
+    version vectors; single-writer has none (its status has no "vv"), so it
+    compares journal lengths, as T24 does (FAILURES.md #41)."""
+    if not (a and b) or a.get("setpoint") != b.get("setpoint"):
+        return False
+    if "vv" in a or "vv" in b:
+        return a.get("vv") == b.get("vv")
+    return a.get("last_seq") is not None and a.get("last_seq") == b.get("last_seq")
+
+
 def direct_tests(ctx, prober):
     ids = list(DIRECT_TITLES)
     hosts = {"A": env("CLIENT_A_HOST"), "B": env("CLIENT_B_HOST")}
@@ -1360,10 +1371,8 @@ def direct_tests(ctx, prober):
         t_pause = time.time()
         for c in cl.values():
             c.pause()
-        time.sleep(1.0)  # let in-flight writes land before comparing version vectors
-        ok = wait_until(lambda: (lambda a, b: a.get("vv") == b.get("vv") and a.get("setpoint") == b.get("setpoint")
-                                 and a.get("vv") is not None)(plc_status(ctx, ctx.node0) or {},
-                                                              plc_status(ctx, ctx.node1) or {}), 90, 0.5)
+        time.sleep(1.0)  # let in-flight writes land before comparing the journals
+        ok = wait_until(lambda: plc_in_step(plc_status(ctx, ctx.node0), plc_status(ctx, ctx.node1)), 90, 0.5)
         for c in cl.values():
             c.resume()
         pauses.append((t_pause, time.time()))
