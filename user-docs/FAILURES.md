@@ -47,6 +47,7 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 37 | Lab | A local KVM deploy and test overlapped CI runs #36–#37 on the same nodes: old PLC code came back, MicroShift stopped mid-T26, run #37 published a failure | fixed (lab.sh refuses while a CI job runs) |
 | 38 | Lab / T26 | First clean T26 runs: write gaps of 1.1–2.0 s and wrong conflict counts, from four causes (frozen VM's clock, carrier loss, islands promotion stop, runner windows) | fixed |
 | 39 | Test runner / T27 | T27c expected a MASTER/MASTER split of the shadow VRRP instance; the double-LAN cut put it into FAULT on both nodes instead | fixed (expectation) |
+| 40 | Unit tests / T26 | `test_replication_cut_only_keeps_one_writer` failed on a GitHub-hosted lint runner (1 setpoint conflict, expected 0): start-up writes to the home node raced the peer cut | fixed |
 
 ## Replication and application behaviour
 
@@ -385,6 +386,16 @@ T20 also reported "node02 MASTER 16.65 s after the cut", which is impossible wit
 **Fix:** T27c is a control. It passes when `VI_PRP` changes state on both nodes and node 01 is master again after the heal. It reports the outcome (`prp_outcome`): split, or FAULT on both. Re-run of the `prp` group on the same lab: T27a–c pass.
 
 **Guard:** `test_prp.py::test_prp_outcome` classifies the states seen in this run as "FAULT on both".
+
+### 40. T26 unit test flaked on the GitHub-hosted runner (fixed)
+
+**Symptom:** the lint job of the merge run for PR #3 (1 Jan 2027) failed `test_direct_local.py::test_replication_cut_only_keeps_one_writer`: 1 setpoint conflict where the test expected 0. Both clients did write only to node01 during the cut, as asserted. The same test passed locally and in the PR's own lint run.
+
+**Root cause:** the test, not the PLC or the client. `wait_ready()` returns once both sessions are up and any write was acked. Client B's session to node02 (its own island, direct) can come up before its session to node01 (through the cross-link proxy). B then writes to node02 while A writes to node01, and those writes are concurrent. The test cut the peer link right after start-up. When a start-up write hadn't been replicated yet, the merge on heal logged it as a conflict. The test asserted an absolute count of 0, which held only while start-up happened to be fast. The slower GitHub runner widened the window. The lab's T26c wasn't affected: it gates on the change in conflicts during the phase.
+
+**Fix:** `Islands.settled()` waits until both clients ack on node01, lets the journals converge, and records each node's conflict count. The test now asserts that the cut adds no conflict.
+
+**Guard:** same as T26c on the lab: a phase is judged by its delta, not by state left over from start-up.
 
 ## Behaviour by design, reported as findings
 
