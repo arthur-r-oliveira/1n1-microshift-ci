@@ -2,36 +2,20 @@
 # The VIP NIC carries no address of its own: keepalived adds the VIPs there.
 # This has to run before MicroShift, which builds br-ex on the interface that
 # holds the default route (a DHCP lease on this NIC would add a second one).
-- name: Configure VIP interfaces without an address
-  community.general.nmcli:
-    conn_name: "vip-{{ item }}"
-    ifname: "{{ item }}"
-    type: ethernet
-    method4: disabled
-    method6: disabled
-    autoconnect: true
-    state: present
-  loop: "{{ keepalived_vips | map(attribute='interface') | unique }}"
-  register: vip_nic_conn
+# Declared as nmstate state (role nmstate): the NIC is up with IPv4 and IPv6
+# off, and nmstate replaces whatever profile was active on it (e.g. the DHCP
+# 'Wired connection 1').
+- name: Describe the VIP interfaces (no address)
+  ansible.builtin.set_fact:
+    vip_nic_state: "{{ lookup('ansible.builtin.template', 'nmstate.yml.j2') | from_yaml }}"
 
-- name: List connections bound to the VIP interfaces
-  ansible.builtin.command: nmcli -t -f NAME,DEVICE connection show
-  register: vip_nic_connections
-  changed_when: false
-
-- name: Remove other connections on the VIP interfaces (e.g. the DHCP 'Wired connection 1')
-  ansible.builtin.command: nmcli connection delete "{{ item.split(':')[0] }}"
-  loop: "{{ vip_nic_connections.stdout_lines }}"
-  when:
-    - item.split(':')[1] in (keepalived_vips | map(attribute='interface') | unique)
-    - not item.startswith('vip-')
-  changed_when: true
-
-- name: Activate the VIP interface connections
-  ansible.builtin.command: nmcli connection up "vip-{{ item.item }}"
-  loop: "{{ vip_nic_conn.results }}"
-  when: item is changed  # noqa: no-handler -- must be up before MicroShift starts
-  changed_when: true
+- name: Apply the VIP interface state
+  ansible.builtin.include_role:
+    name: nmstate
+    tasks_from: apply
+  vars:
+    nmstate_name: 10-vip
+    nmstate_state: "{{ vip_nic_state }}"
 
 - name: ARP and reverse-path settings for two NICs on one subnet
   ansible.posix.sysctl:

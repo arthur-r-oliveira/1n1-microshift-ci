@@ -1,0 +1,16 @@
+{# Inputs: vol_name, vol_gb, vol_format, optional vol_backing (a volume in the
+   same pool, qcow2): a copy-on-write overlay of it. #}
+<volume>
+  <name>{{ vol_name }}</name>
+  <allocation>0</allocation>
+  <capacity unit='GiB'>{{ vol_gb }}</capacity>
+  <target>
+    <format type='{{ vol_format }}'/>
+  </target>
+{% if vol_backing | default('') %}
+  <backingStore>
+    <path>{{ lab_pool_path }}/{{ vol_backing }}</path>
+    <format type='qcow2'/>
+  </backingStore>
+{% endif %}
+</volume>

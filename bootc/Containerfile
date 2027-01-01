@@ -5,7 +5,7 @@
 # ansible/site.yml, which skips its package steps on image-mode hosts.
 #
 # Pattern from github.com/arthur-r-oliveira/bootc-embedded-containers
-# (Containerfile.base, embed_image.sh). Build with bootc/build.sh on an
+# (Containerfile.base, embed_image.sh). Build with bootc/bootc.yml on an
 # entitled RHEL host (the bastion VM), or with an activation key anywhere;
 # see user-docs/IMAGE-MODE.md.
 ARG RHEL_BOOTC=registry.redhat.io/rhel9/rhel-bootc:9.8
@@ -32,7 +32,7 @@ RUN --mount=type=secret,id=rhsm,required=false \
       for r in $repos; do dnf config-manager --set-enabled "$r"; done; \
     fi; \
     dnf install -y "microshift-${MICROSHIFT_VERSION}*" microshift-gitops openshift-clients \
-      keepalived tcpdump chrony cloud-init podman jq lvm2; \
+      keepalived tcpdump chrony cloud-init podman jq lvm2 nmstate; \
     dnf clean all; \
     ln -s ../cloud-init.target /usr/lib/systemd/system/default.target.wants/cloud-init.target
 # MicroShift stays disabled: site.yml writes lvmd.yaml, config.yaml and the
@@ -52,6 +52,12 @@ RUN --mount=type=secret,id=pullsecret,dst=/run/secrets/pull-secret.json,required
       done; \
       sed -i '/^additionalimagestores.*/a\   "/usr/lib/containers/storage",' /etc/containers/storage.conf; \
     fi
+
+# Console user 'redhat' (created by bootc-image-builder from bootc/config.toml.j2,
+# password hashed in from BOOTC_USER_PASS by bootc/bootc.yml): sudo without a
+# password. No secret here; sudoers doesn't need the user to exist yet.
+RUN printf 'redhat ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/redhat && \
+    chmod 0440 /etc/sudoers.d/redhat && visudo -cf /etc/sudoers.d/redhat
 
 # Homes already live in /var/home on image mode; storage.yml skips its /home move.
 RUN bootc container lint

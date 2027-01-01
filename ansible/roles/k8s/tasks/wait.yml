@@ -1,0 +1,34 @@
+---
+# Wait until a Deployment, StatefulSet or DaemonSet has rolled out (what
+# 'oc rollout status' checks): the controller saw the latest spec, and every
+# replica (or every scheduled pod) is updated and ready.
+# Inputs: k8s_wait_kind, k8s_wait_name, k8s_wait_namespace.
+- name: Wait for the rollout of {{ k8s_wait_namespace ~ '/' ~ k8s_wait_name }}
+  kubernetes.core.k8s_info:
+    kubeconfig: "{{ k8s_kubeconfig }}"
+    kind: "{{ k8s_wait_kind }}"
+    name: "{{ k8s_wait_name }}"
+    namespace: "{{ k8s_wait_namespace }}"
+  delegate_to: localhost
+  become: false
+  register: k8s_wait_obj
+  retries: "{{ k8s_wait_retries }}"
+  delay: "{{ k8s_wait_delay }}"
+  until: >-
+    k8s_wait_obj.resources | default([]) | length == 1
+    and (k8s_wait_obj.resources[0].status | default({})).observedGeneration | default(0)
+        >= k8s_wait_obj.resources[0].metadata.generation
+    and (
+      (k8s_wait_kind == 'DaemonSet'
+       and (k8s_wait_obj.resources[0].status.desiredNumberScheduled | default(0)) > 0
+       and (k8s_wait_obj.resources[0].status.numberReady | default(0))
+           == k8s_wait_obj.resources[0].status.desiredNumberScheduled
+       and (k8s_wait_obj.resources[0].status.updatedNumberScheduled | default(0))
+           == k8s_wait_obj.resources[0].status.desiredNumberScheduled)
+      or
+      (k8s_wait_kind != 'DaemonSet'
+       and (k8s_wait_obj.resources[0].status.readyReplicas | default(0))
+           == (k8s_wait_obj.resources[0].spec.replicas | default(1))
+       and (k8s_wait_obj.resources[0].status.updatedReplicas | default(0))
+           == (k8s_wait_obj.resources[0].spec.replicas | default(1)))
+    )

@@ -8,24 +8,29 @@ Companion to the [HLD](HLD.md). Paths are relative to the repository root.
 
 | Playbook | Purpose |
 |---|---|
-| `ansible/site.yml` | Full deployment. Roles run in this order: `timesync` → `vip_nic` → `microshift` → `keepalived` → `gitops` → `app` |
+| `ansible/site.yml` | Full deployment. Roles run in this order: `timesync` → `nmstate` → `vip_nic` → `lab_nets` → `prp` → `microshift` → `keepalived` → `gitops` → `app` |
 | `ansible/storage.yml` | One-time host preparation for LVMS: copies `/home` to `/var/home`, removes the `rhel/home` LV, makes `/home` a symlink, points users at `/var/home`. Idempotent. |
 | `ansible/teardown.yml` | Removes the MicroShift stack after each CI run (see 1.4) |
+| `ansible/rings.yml` | Read-only dump of each ring's live config on both nodes (HLD §4.7), raw output for operators, not published |
+| `lab/kvm/lab.yml` | The local KVM lab, one tag per step (section 9, OPERATIONS.md §7) |
+| `bootc/bootc.yml` | The image-mode node: bootc image, then qcow2 ([IMAGE-MODE.md](IMAGE-MODE.md)) |
 
-The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, with `ansible_host` taken from `NODE0_HOST` / `NODE1_HOST`, so no lab names are committed.
+The inventory (`ansible/inventory/hosts.yml`) defines `node01` and `node02`, with `ansible_host` taken from `NODE0_HOST` / `NODE1_HOST`, so no lab names are committed. With `LAB_SSH_CONFIG` set (the KVM lab's env file sets it), SSH uses that file (`-F`), which resolves the lab's `ushift-*` aliases.
 
 ### 1.2 Roles
 
 | Role | What it does | Notes |
 |---|---|---|
 | `timesync` | Adds `server <x> iburst` for each `NTP_SERVERS` entry to `/etc/chrony.conf`, restarts chronyd, steps the clock, requires `Leap status: Normal` | Skipped when `NTP_SERVERS` is empty |
-| `vip_nic` | Gives the VIP NIC an address-less NetworkManager connection (removes its DHCP profile); sets `arp_ignore=1`, `arp_announce=2`, `rp_filter=2` | Must run before MicroShift (no second default route) |
-| `lab_nets` | Static addresses on the extra lab networks (`lab-repl`, `lab-isla`, `lab-islb` NetworkManager connections): `<prefix>.11` on Node 01, `.12` on Node 02, no gateway (`never-default`), IPv6 off; removes other profiles on those NICs. `ignore-carrier=yes` for those NICs (`/etc/NetworkManager/conf.d/90-lab-nets.conf`): a link loss keeps the address, otherwise MicroShift reprograms the NodePort path and stalls sessions on the node's other NICs for 1–2 s (FAILURES.md #38) | Skipped for a network whose variables are unset. Runs before MicroShift, so `br-ex` stays on the management NIC |
-| `prp` | Unless `PRP_ENABLED=false` (and when `PRP_IF_A`, `PRP_IF_B`, `PRP_NET` are set): loads `hsr` (if `modinfo` doesn't find it, installs `kernel-modules-extra` for the running kernel in package mode; persisted in `/etc/modules-load.d`), address-less `prp-port-<nic>` profiles on the two PRP NICs, and `prp0` (`nmcli` type `hsr`, `hsr.prp yes`) with `<PRP_NET>.11` / `.12`, no gateway, IPv6 off; `ignore-carrier=yes` for the ports and `prp0` (`/etc/NetworkManager/conf.d/91-prp.conf`); checks `ip -d link` reports `proto 1` (PRP). With PRP off, removes `prp0` | Needs NetworkManager ≥ 1.46 (`hsr` type). Runs before MicroShift and keepalived |
-| `microshift` | IPv6 via sysctl (removes the `ipv6.disable=1` kernel argument, reboots only if it was set); enables the rhocp/fast-datapath repos; installs `microshift` and `openshift-clients`; pull secret (`no_log`); `/etc/microshift/config.yaml`; `lvmd.yaml` with a free-space check; waits for the API, router and DNS | `MICROSHIFT_STORAGE_DRIVER=none` disables LVMS |
+| `nmstate` | Installs `nmstate` (package mode), sets `keep_state_file_after_apply = true` in `/etc/nmstate/nmstate.conf`, enables `nmstate.service`. `tasks_from: apply` writes one state file to `/etc/nmstate/<name>.yml`, restarts `nmstate.service` when it differs from its `.applied` copy, then requires a matching `.applied` copy: `nmstatectl service` exits 0 even when a file fails (nmstate 2.2.64, RHEL 9.8) | The management NIC and `br-ex` are never declared, so nmstate leaves them alone |
+| `vip_nic` | State file `10-vip`: the VIP NIC up, IPv4 and IPv6 off (this replaces its DHCP profile); sets `arp_ignore=1`, `arp_announce=2`, `rp_filter=2` | Must run before MicroShift (no second default route) |
+| `lab_nets` | State file `20-lab-nets`: static addresses on the extra lab networks (replication, island A, island B), `<prefix>.11` on Node 01, `.12` on Node 02, no gateway, IPv6 off. `ignore-carrier=yes` for those NICs (`/etc/NetworkManager/conf.d/90-lab-nets.conf`): a link loss keeps the address, otherwise MicroShift reprograms the NodePort path and stalls sessions on the node's other NICs for 1–2 s (FAILURES.md #38) | Skipped for a network whose variables are unset. Runs before MicroShift, so `br-ex` stays on the management NIC |
+| `prp` | Unless `PRP_ENABLED=false` (and when `PRP_IF_A`, `PRP_IF_B`, `PRP_NET` are set): loads `hsr` (if that fails, installs `kernel-modules-extra` for the running kernel in package mode and tries again; persisted in `/etc/modules-load.d`); `ignore-carrier=yes` for the ports and `prp0` (`/etc/NetworkManager/conf.d/91-prp.conf`); state file `30-prp`: the two PRP NICs up without addresses, and `prp0` as type `hsr` with `protocol: prp`, `multicast-spec: 0`, `<PRP_NET>.11` / `.12`, no gateway, IPv6 off. With PRP off, declares `prp0` absent, only where an earlier run wrote `30-prp` | Needs nmstate ≥ 2.2.59 (`hsr` with `protocol: prp`). Runs before MicroShift and keepalived |
+| `microshift` | IPv6 via sysctl (removes the `ipv6.disable=1` kernel argument, reboots only if it was set); enables the rhocp/fast-datapath repos; installs `microshift` and `openshift-clients`; pull secret (`no_log`); `/etc/microshift/config.yaml` (the node's own address in `subjectAltNames`); `lvmd.yaml` with a free-space check; waits for the API; copies the node's kubeconfig to the controller (role `k8s`); waits for the router and DNS | `MICROSHIFT_STORAGE_DRIVER=none` disables LVMS |
 | `keepalived` | Refreshes network facts; installs `keepalived` and `tcpdump`; the check script plus the app hooks in `/usr/libexec/keepalived/` (SELinux type `keepalived_unconfined_script_exec_t`); renders `keepalived.conf`; the handler **reloads** keepalived (with retries) | See section 2 |
 | `gitops` | Enables `gitops-1.21` and installs `microshift-gitops` (a MicroShift restart when newly installed); waits for the Argo CD application controller | |
-| `app` | Applies the per-node ConfigMaps (`store-peer`: `PEER_URL`, `REPLICATION_MODE`; `plc-peer`: `PEER_OPCUA`, `REPLICATION_MODE`, `OPCUA_ENDPOINT` = `opc.tcp://<VIP1>:30484/`). The peer address is the peer's replication-network address when `REPL_IF`/`REPL_NET` are set, else its management address; the Argo CD repository secret from the deploy key (`no_log`); the AppProject `failover-ci` and the Applications (failover-probe, replicated-store, opcua-plc); waits for all three rollouts | `APP_DEPLOY_METHOD=direct` applies `apps/*` with `oc apply -k` instead |
+| `k8s` | Helper task files, no tasks of its own. `kubeconfig.yml` copies the kubeconfig MicroShift writes for the node's address (`/var/lib/microshift/resources/kubeadmin/<ip>/kubeconfig`) to `~/.cache/1n1-ci/kube/<host>.kubeconfig` on the controller, mode 0600. `wait.yml` polls a Deployment, StatefulSet or DaemonSet with `k8s_info` until it has rolled out (default 60 × 10 s) | The `kubernetes.core` modules run on the controller, delegated, so the nodes need no Python `kubernetes` client. The controller must reach port 6443 on each node |
+| `app` | Applies the per-node ConfigMaps (`store-peer`: `PEER_URL`, `REPLICATION_MODE`; `plc-peer`: `PEER_OPCUA`, `REPLICATION_MODE`, `OPCUA_ENDPOINT` = `opc.tcp://<VIP1>:30484/`). The peer address is the peer's replication-network address when `REPL_IF`/`REPL_NET` are set, else its management address; the Argo CD repository secret from the deploy key (`no_log`); the AppProject `failover-ci` and the Applications (failover-probe, replicated-store, opcua-plc); waits for all three rollouts. All through `kubernetes.core.k8s` on the controller | `APP_DEPLOY_METHOD=direct` applies `apps/*` instead, built by the `kubernetes.core.kustomize` lookup (needs `kubectl` or `kustomize` on the controller's PATH) |
 
 ### 1.3 Inputs
 
@@ -74,14 +79,14 @@ On image-mode hosts (`/run/ostree-booted`), `site.yml` skips the subscription-ma
 - packages are removed: `microshift*`, `openshift-clients`, `keepalived`;
 - these files are deleted: `/etc/microshift`, `/var/lib/microshift`, the pull secret, `keepalived.conf` and the hook scripts, the Argo CD repository secret file, `/var/lib/kubelet`, `/root/.kube/config`.
 
-**Kept:** the enabled repos, the VIP NIC profile, sysctls and kernel arguments, chrony configuration, the `/home` move, and (by default) the image cache.
+**Kept:** the enabled repos, the nmstate state files (VIP NIC, lab networks, `prp0`), sysctls and kernel arguments, chrony configuration, the `/home` move, and (by default) the image cache.
 
 ## 2. keepalived
 
 Rendered from `ansible/roles/keepalived/templates/keepalived.conf.j2`, per node. keepalived speaks VRRPv2 by default [RFC3768]; the new master announces the VIP with gratuitous ARPs [RFC5227], [RFC5798].
 
 - **`global_defs`:** `enable_script_security`, `script_user root`.
-- **`vrrp_script MicroShift_keepalived_check`:** `interval 2`, `timeout 1`, `fall 1`, `rise 1`. The script (`microshift_check.sh`) requires `systemctl is-active microshift`, and the router to answer on the node IP at port 80 (`curl` with a 0.3 s connect and 0.5 s total budget).
+- **`vrrp_script MicroShift_keepalived_check`:** `interval 2`, `timeout 1`, `fall 1`, `rise 1`. The script (`microshift_check.py`, Python stdlib) requires `systemctl is-active microshift`, and the router to answer on the node IP at port 80 (0.3 s connect and 0.5 s total budget, as the earlier `curl` check).
 - **`vrrp_script app_role_sync`:** `interval 2`, `timeout 2`. It re-sends the last VRRP state to the store (30500) and the PLC (30485). It always exits 0 and is tracked with `weight 0`, so it never affects VRRP.
 - **One `vrrp_instance` per active VIP:**
   - state MASTER or BACKUP, priority 100 or 99, `advert_int 1`;
@@ -89,7 +94,7 @@ Rendered from `ansible/roles/keepalived/templates/keepalived.conf.j2`, per node.
   - `track_interface` on the VIP NIC;
   - `virtual_ipaddress <vip>/32 dev <vip-nic>`;
   - `virtual_rules` / `virtual_routes` (table 224/225): replies sourced from the VIP leave through the VIP NIC;
-  - `notify_master|backup|fault` → `app_role.sh <STATE>`, which writes `/run/keepalived-app-role` and PUTs the state to the store and the PLC.
+  - `notify_master|backup|fault` → `app_role.py <STATE>`, which writes `/run/keepalived-app-role` and PUTs the state to the store and the PLC.
 - **Optional `virtual_server`** block (only when `keepalived_virtual_server` is true).
 
 ## 3. Workloads (`apps/`, synced by Argo CD)
@@ -253,6 +258,10 @@ Every disruption goes through `disruption()` and `record_event()`, which collect
 | `test_edge_collapse.py` | `config.yaml.j2` with partitioning on and off, all four eviction signals, log rotation bounds, `lvmd.yaml.j2` for the three layouts, `CPUAffinity`-only drop-ins, the buggy app's limits against its LimitRange and quota, T25's pod and availability helpers, the `https-status` probe |
 | `test_split_local.py` | Two real store and PLC processes on localhost with a TCP proxy that cuts the link (`split_proxy.py`): a split with both sides active, then a heal, in both modes |
 | `test_prp.py` | `VI_PRP` rendered only with PRP, on `prp0`, with the VIP instance byte-identical with and without it (and still first for T03); replication peer unaffected; PRP on by default, VRRP on management; cuts leave `prp0` alone; `journal()` hides `VI_PRP` lines unless asked; ping summary parsing; `--skip prp`; the index summary's PRP fields |
+| `test_keepalived_hooks.py` | The three keepalived hooks rendered and run against local HTTP servers: check exit codes (MicroShift inactive, router closed or silent), the notify hook records the state and PUTs it to the PLC first, then the store; a silent peer costs at most the 0.5 s budget; the sync hook re-sends the recorded state or nothing, and exits 0 |
+| `test_ci.py` | `tools/ci.py`: the Lisbon gate per UTC offset, run-number parity, masking (only `::add-mask::` lines), keeping and restoring results (pruned after 7 days), the early-stop stage, the dashboard copy; every workflow step's subcommand exists |
+| `test_libvirt_upload.py` | `lab/kvm/library/libvirt_upload.py` against a fake libvirt connection: volume XML, all bytes streamed, idempotent by name, check mode, the volume removed after a failed upload |
+| `test_policy.py` | The repository rules (section 10): no shell scripts, no shell/raw/script tasks or nmcli, a reason on every `command` task, single-command workflow steps; and that each check catches a violation |
 | `test_direct_local.py` | Client-side failover: two real PLCs and two `DualWatcher` island clients; peer and cross links through `split_proxy.py --blackhole` (silent cut), node loss as `SIGSTOP`. Redundancy nodes and ServiceLevel per mode, STANDBY writes only in islands, node loss and return, replication-only cut, island split. Timing gate 1.5 s here (the lab gates at 1 s) |
 
 Each test loads its own copy of the app module with its own data directory (`conftest.py`), so no state leaks between tests.
@@ -309,7 +318,7 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 | Job | Condition | What it does |
 |---|---|---|
 | `gate` | always; GitHub-hosted runner, RHEL 9 UBI container | Scheduled runs: passes only the cron entry that is 16:30 Europe/Lisbon that day (`30 15 * * 1` in summer time, `30 16 * * 1` in winter time); other events pass |
-| `lint` | gate passed; GitHub-hosted runner, steps in a RHEL 9 UBI container (`ubi9/python-312`) | Secret scan, toolchain, yamllint, ansible-lint, Python syntax, **unit tests** (`pytest tests`) |
+| `lint` | gate passed; GitHub-hosted runner, steps in a RHEL 9 UBI container (`ubi9/python-312`) | Secret scan, toolchain (`tools/ci_setup.py`), yamllint, ansible-lint (the node playbooks, then `lab/kvm/lab.yml` and `bootc/bootc.yml`), Python syntax, **unit tests** (`pytest tests`) |
 | `deploy` | after lint; not a PR; `main` only | Masks identifiers; sets `REPLICATION_MODE`; optional `teardown_before`; `site.yml` with per-task timing |
 | `test` | after deploy | Sets `REPLICATION_MODE`; `run_tests.py` (`--extras` on scheduled runs or on request); uploads results and JUnit |
 | `publish` | `main`, not a PR, not cancelled, gate passed; also when lint, deploy or test failed | Adds the run to `gh-pages` (re-published as a single commit), copies the site to the lab dashboard directory. Writes `run_logs_since` to the index so the dashboard hides Actions links of runs whose logs were deleted. A run without results gets a stub (`publish.py --stub <stage>`: verdict `error`, the stage that failed), which `publish.py` only counts in `index.early_stops.by_stage` (no per-run entry); it also folds early stops published before Dec 2026 into those counts. Full-history checkout, so `publish.py` can tell each run's test-definition version (`tools/test_versions.json`) from git ancestry |
@@ -341,7 +350,7 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 | 30485 | Node IP (local hooks) | PLC role endpoint |
 | 8008 | Bastion | Lab dashboard (httpd) |
 
-## 9. Lab networks (KVM lab, `lab/kvm/lab.sh nets`)
+## 9. Lab networks (KVM lab, `lab/kvm/lab.yml`)
 
 | Network | Kind | NICs | Addresses | Carries |
 |---|---|---|---|---|
@@ -349,6 +358,33 @@ Unredacted copies stay on the runner in `RAW_EVIDENCE_DIR/<run_id>/`.
 | `ushift-repl` | isolated (no host address) | both nodes | `.11`, `.12` | PLC and store replication |
 | `ushift-isla` | isolated | both nodes, client A | `.11`, `.12`, client `.21` | island A's client |
 | `ushift-islb` | isolated | both nodes, client B | `.11`, `.12`, client `.22` | island B's client |
-| `ushift-prpa`, `ushift-prpb` | isolated | both nodes | none on the ports; `prp0` gets `.11`, `.12` in `LAB_PRP_NET` | PRP LAN A and B: `prp0` with T27's shadow VRRP instance and ping stream |
+| `ushift-prpa`, `ushift-prpb` | isolated | both nodes | none on the ports; `prp0` gets `.11`, `.12` in `PRP_NET` | PRP LAN A and B: `prp0` with T27's shadow VRRP instance and ping stream |
 
-The nodes' NICs are hot-plugged (`virsh attach-interface --persistent`), so existing VMs need no rebuild; the RHEL guest image names them `eth2`–`eth6` in attach order, and `lab.sh` checks both nodes got the same names. Prefixes default to four /24s (`LAB_REPL_NET`, `LAB_ISLA_NET`, `LAB_ISLB_NET`, `LAB_PRP_NET` override them) and live in the lab env file and repo secrets, not in results.
+`lab.yml -t up` defines every node NIC when it creates the VM: management and VIP on `ushift`, then one per isolated network in `lab_extra_nets` order (`lab/kvm/vars.yml`). The RHEL guest image names them `eth0`–`eth6` in that order (checked on VMs rebuilt with `lab.yml` on 1 Jan 2027, the same names the hot-plugged VMs from `lab.sh` had). The env step finds each name by MAC (`ip -j -d link`, permanent address for the PRP ports) and checks it is the same on both nodes, since the roles take one name per network. VMs built before by `lab.sh` had these NICs hot-plugged and are reused as they are. The prefixes are four /24s in `lab_extra_nets` (`prpa` and `prpb` share one); they live in the lab env file and repo secrets, not in results.
+
+## 10. Automation rules and `command` exceptions
+
+No shell scripts: automation is Ansible with native modules, and helpers are Python (the keepalived hooks, `tools/ci.py`, `tools/ci_setup.py`, the pre-commit hook). No `shell`, `raw` or `script` tasks. Host networking is nmstate state files (role `nmstate`), never `nmcli`. Every workflow `run:` is a single command. `tests/test_policy.py` enforces all of this, in the lint job and locally.
+
+A `command` task is allowed only where no module fits, with `# noqa: command-instead-of-module -- <reason>` on the line. The exceptions (`grep -rn "noqa: command-instead-of-module" ansible lab bootc`):
+
+| Where | Command | Why no module |
+|---|---|---|
+| `roles/microshift/tasks/ipv6.yml` | `grubby --info=DEFAULT`, `grubby --remove-args=ipv6.disable=1` | No module reads or edits kernel arguments |
+| `roles/microshift/tasks/main.yml` | `crictl images`, `journalctl -u microshift` (diagnostics when the router or DNS don't come up) | No module reads CRI-O's image list or the journal |
+| `roles/timesync/tasks/main.yml` | `chronyc waitsync`, `chronyc -a makestep`, `chronyc tracking` | No chrony module |
+| `storage.yml` | `wipefs --no-act` | No module detects disk signatures without writing |
+| `storage.yml` | `semanage fcontext -a -e /home /var/home` | `sefcontext` has no equivalence (`-e`) rules |
+| `storage.yml` | `rsync -aAXH /home/ /var/home/` | A copy on the node; `synchronize` copies from the controller |
+| `storage.yml` | `restorecon -R /var/home` | No module restores file contexts |
+| `teardown.yml` | `microshift-cleanup-data --all` | Vendor cleanup tool |
+| `teardown.yml` | `umount -l` | `mount` has no lazy unmount |
+| `rings.yml` | `taskset -cp`, `oc get`, and the ring queries (`nproc`, `lscpu`, `vgs`, `lvs`, `df`, `du`, `oc`) | Read-only; their raw output is what the playbook shows |
+| `lab/kvm/lab.yml` | `ip -j -d link show` | Read-only; no fact has a NIC's permanent MAC |
+| `lab/kvm/lab.yml` | `git rev-parse`, `git status --porcelain` | Read-only; the `git` module only clones and checks out |
+| `lab/kvm/lab.yml` | `ansible-playbook storage.yml site.yml`, `tools/run_tests.py`, `tools/publish.py` | The child playbook run with the lab's environment, the test harness, the site generator |
+| `lab/kvm/tasks/runner.yml` | `./config.sh` | The GitHub runner's own configuration tool |
+| `lab/kvm/tasks/runner.yml` | `loginctl enable-linger` | No module sets systemd-logind linger |
+| `bootc/bootc.yml` | `subscription-manager repos --list` | Read-only; `rhsm_repository` can't list what is available |
+
+One module is local: `lab/kvm/library/libvirt_upload.py` streams a file into a libvirt volume, which `community.libvirt.virt_volume` can't (it replaced `virsh vol-upload`).

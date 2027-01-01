@@ -1,0 +1,16 @@
+# Managed by lab/kvm/lab.yml (tag runner).
+[Unit]
+Description=GitHub Actions runner for the 1+1 MicroShift KVM lab
+After=network-online.target
+
+[Service]
+WorkingDirectory={{ runner_dir }}
+# The workflow's ssh and Ansible reach the nodes through the lab's ssh_config.
+Environment=LAB_SSH_CONFIG={{ lab_state }}/ssh_config
+Environment=PATH={{ lookup('ansible.builtin.env', 'HOME') }}/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart={{ runner_dir }}/run.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target

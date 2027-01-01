@@ -7,8 +7,9 @@ CI that deploys the 1+1 MicroShift + keepalived pattern of [KCS 7127121](https:/
 ```bash
 python -m pytest -q tests          # unit tests, no lab; test_split_local.py starts real store/PLC processes (~20 s)
 python tools/secret_scan.py        # also the pre-commit hook: git config core.hooksPath .githooks
-yamllint -s ansible apps .github
-(cd ansible && ansible-lint site.yml teardown.yml storage.yml)
+yamllint -s ansible apps .github lab bootc
+(cd ansible && ansible-lint site.yml teardown.yml storage.yml rings.yml)
+ansible-lint lab/kvm/lab.yml bootc/bootc.yml
 ```
 
 The lab itself only runs from GitHub Actions on `main` (self-hosted runner `ushift-lab`). Locally there is no lab and no `.env`.
@@ -25,6 +26,7 @@ The lab itself only runs from GitHub Actions on `main` (self-hosted runner `ushi
 - **Check which side lost, not only how many.** Equal write counts on both sides hid a real data-loss race (FAILURES.md #25). Split-brain tests verify per writer.
 - **No fixed sleeps in tests.** Wait on the real condition with a timeout (`wait_for` in `tests/test_split_local.py`); lint runs on slower GitHub-hosted runners.
 - **Every diagnosed failure gets a FAILURES.md entry** (symptom, root cause, fix, guard), and its summary row.
+- **No shell scripts.** Automation is Ansible with native modules; networking is nmstate state files (role `nmstate`), never nmcli; helpers are Python. A `command` task only where no module fits (no shell syntax), with `# noqa: command-instead-of-module -- <reason>`; LLD lists the exceptions. `tests/test_policy.py` enforces it.
 - **No lab identifiers anywhere public**: hostnames, IPs, MACs and the domain stay in `.env`/secrets. `run_tests.py` redacts; `publish.py` refuses leaks. Don't echo identifiers in logs or errors.
 - **Pull requests never reach the lab runner.** Only `lint` runs for PRs (GitHub-hosted). Keep it that way when editing `.github/workflows/validate.yml`.
 - **Red Hat content**: workloads use Red Hat Hardened Images (`registry.access.redhat.com/hi/`) and keepalived from RHEL AppStream; prefer Red Hat images when adding anything.

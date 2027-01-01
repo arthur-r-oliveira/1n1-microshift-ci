@@ -1,0 +1,174 @@
+---
+# Build the image-mode node (user-docs/IMAGE-MODE.md): the bootc container
+# image, then a qcow2 disk with bootc-image-builder. The podman steps run as
+# root (become: pass -K when sudo asks for a password).
+#
+#   ansible-playbook bootc/bootc.yml -t build -K -e pull_secret_file=~/pull-secret.json
+#       on an entitled RHEL 9 host (the bastion VM): image, then disk
+#   ... -e microshift_version=5.0      if that repository exists
+#   ... -e embed_images=false          faster; the node pulls images at runtime
+#   ansible-playbook bootc/bootc.yml -t disk -K [-e bootc_image=localhost/ushift-bootc:4.22]
+#       a disk from an image built rootless (podman build, no sudo), e.g. on a
+#       Fedora workstation: the image is copied to root's storage first
+#
+# Output: _build/qcow2/disk.qcow2, owned by you. Boot it with
+# lab/kvm/lab.yml -t up -e node_image=<path>.
+- name: Build the bootc image and its qcow2 disk
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    bootc_repo: "{{ playbook_dir | dirname }}"
+    bootc_build_dir: "{{ bootc_repo }}/_build"
+    microshift_version: "{{ lookup('ansible.builtin.env', 'MICROSHIFT_VERSION') or '4.22' }}"
+    embed_images: true
+    bootc_image: localhost/ushift-bootc:{{ microshift_version }}
+    bootc_builder_image: registry.redhat.io/rhel9/bootc-image-builder:latest
+    bootc_user: "{{ lookup('ansible.builtin.env', 'USER') }}"
+    bootc_home: "{{ lookup('ansible.builtin.env', 'HOME') }}"
+    # Registry login for bootc-image-builder's pull, if you keep one there.
+    bootc_authfile: "{{ bootc_home }}/.config/ushift-lab/auth.json"
+    # Public key of the 'redhat' user: the lab key if present, else yours.
+    bootc_user_key: >-
+      {{ lookup('ansible.builtin.first_found', [bootc_home ~ '/.config/ushift-lab/id_ed25519.pub',
+                bootc_home ~ '/.ssh/id_ed25519.pub', bootc_home ~ '/.ssh/id_rsa.pub']) }}
+    bootc_user_pass: >-
+      {{ lookup('ansible.builtin.env', 'BOOTC_USER_PASS')
+         or (lookup('ansible.builtin.file', bootc_repo ~ '/.env', errors='ignore') | default('', true)
+             | regex_search('(?m)^BOOTC_USER_PASS=(.*)$', '\1') | default([''], true) | first | regex_replace('^([\x27"])(.*)\1$', '\2')) }}
+  tasks:
+    - name: Show the usage
+      when: ansible_run_tags | list == ['all']  # a tuple in ansible-core 2.19+
+      tags: [always]
+      ansible.builtin.fail:
+        msg: Pick a tag, build or disk. See the header of bootc/bootc.yml.
+
+    - name: Build the container image
+      tags: [build]
+      block:
+        - name: List the repositories this subscription offers
+          become: true
+          ansible.builtin.command:  # noqa: command-instead-of-module -- read-only; rhsm_repository can't list what is available
+            argv: [subscription-manager, repos, --list]
+          register: bootc_repos
+          changed_when: false
+
+        - name: Require the MicroShift repository
+          vars:
+            bootc_repo_id: rhocp-{{ microshift_version }}-for-rhel-9-x86_64-rpms
+          ansible.builtin.assert:
+            that: bootc_repos.stdout is search('Repo ID:\s*' ~ bootc_repo_id ~ '$', multiline=true)
+            fail_msg: >-
+              Repository {{ bootc_repo_id }} is not available to this subscription:
+              MicroShift {{ microshift_version }} can't be built on RHEL 9.
+            quiet: true
+
+        - name: Require the pull secret
+          ansible.builtin.stat:
+            path: "{{ pull_secret_file | default('') }}"
+          register: bootc_pull_secret
+          failed_when: not bootc_pull_secret.stat.exists
+
+        # Embedding images runs podman inside the build: it needs these privileges.
+        - name: Build {{ bootc_image }}
+          become: true
+          containers.podman.podman_image:
+            name: "{{ bootc_image }}"
+            path: "{{ bootc_repo }}"
+            force: true
+            build:
+              file: "{{ bootc_repo }}/bootc/Containerfile"
+              extra_args: >-
+                --build-arg MICROSHIFT_VERSION={{ microshift_version }}
+                --build-arg EMBED_IMAGES={{ embed_images | bool | lower }}
+                --secret id=pullsecret,src={{ bootc_pull_secret.stat.path }}
+                --cap-add=all --security-opt label=type:container_runtime_t --device /dev/fuse
+
+    - name: Copy the image from your storage to root's
+      tags: [disk]
+      block:
+        - name: Create the build directory
+          ansible.builtin.file:
+            path: "{{ bootc_build_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Save the image from your storage
+          containers.podman.podman_save:
+            image: "{{ bootc_image }}"
+            dest: "{{ bootc_build_dir }}/image.oci.tar"
+            format: oci-archive
+            force: true
+
+        - name: Load it into root's storage
+          become: true
+          containers.podman.podman_load:
+            input: "{{ bootc_build_dir }}/image.oci.tar"
+
+      always:
+        - name: Remove the image archive
+          ansible.builtin.file:
+            path: "{{ bootc_build_dir }}/image.oci.tar"
+            state: absent
+
+    - name: Build the qcow2 disk
+      tags: [build, disk]
+      block:
+        - name: Create the build directory
+          ansible.builtin.file:
+            path: "{{ bootc_build_dir }}"
+            state: directory
+            mode: "0755"
+
+        - name: Look for a registry login
+          ansible.builtin.stat:
+            path: "{{ bootc_authfile }}"
+          register: bootc_auth
+
+        - name: Render the bootc-image-builder configuration
+          ansible.builtin.template:
+            src: config.toml.j2
+            dest: "{{ bootc_build_dir }}/config.toml"
+            mode: "0600"
+          diff: false
+
+        - name: Report the 'redhat' password
+          ansible.builtin.debug:
+            msg: >-
+              {{ "User 'redhat' gets a password from BOOTC_USER_PASS (hashed)" if bootc_user_pass | length > 0
+                 else "BOOTC_USER_PASS not set: user 'redhat' gets no password (SSH key only)" }}
+
+        - name: Run bootc-image-builder
+          become: true
+          containers.podman.podman_container:
+            name: ushift-bootc-image-builder
+            image: "{{ bootc_builder_image }}"
+            state: started
+            detach: false
+            rm: true
+            privileged: true
+            pull: newer
+            authfile: "{{ bootc_authfile if bootc_auth.stat.exists else omit }}"
+            security_opt: [label=type:unconfined_t]
+            volume:
+              - "{{ bootc_build_dir }}/config.toml:/config.toml:ro"
+              - "{{ bootc_build_dir }}:/output"
+              - /var/lib/containers/storage:/var/lib/containers/storage
+            command: [--type, qcow2, --rootfs, xfs, "{{ bootc_image }}"]
+
+        - name: Give the output back to you
+          become: true
+          ansible.builtin.file:
+            path: "{{ bootc_build_dir }}"
+            owner: "{{ bootc_user }}"
+            recurse: true
+
+        - name: Report the disk
+          ansible.builtin.debug:
+            msg: "qcow2: {{ bootc_build_dir }}/qcow2/disk.qcow2 (lab/kvm/lab.yml -t up -e node_image=<path>)"
+
+      always:
+        - name: Remove the rendered configuration
+          ansible.builtin.file:
+            path: "{{ bootc_build_dir }}/config.toml"
+            state: absent

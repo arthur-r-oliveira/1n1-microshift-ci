@@ -19,6 +19,7 @@ RULES = [
     ("private key", re.compile(r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----")),
     ("JWT-like token", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("Red Hat offline/OCM token", re.compile(r"\b(ocm_access_[0-9a-f]{16,}|uhc-pool-[0-9a-f-]{20,})")),
+    ("password hash (crypt)", re.compile(r"\$(?:[156]|y|2[aby])\$[^\s$]{1,22}\$[./A-Za-z0-9]{20,}")),
 ]
 SKIP_SUFFIXES = (".png", ".jpg", ".svg", ".ico", ".woff", ".woff2")
 

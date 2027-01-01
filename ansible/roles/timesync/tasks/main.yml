@@ -22,12 +22,20 @@
         state: restarted
       when: timesync_conf is changed  # noqa: no-handler -- the step below needs the new sources now
 
-    - name: Wait for a usable time source, then step the clock
-      ansible.builtin.shell: |
-        set -o pipefail
-        chronyc waitsync 30 0 0 1 >/dev/null 2>&1 || true
-        chronyc -a makestep >/dev/null
-        chronyc tracking | awk -F': ' '/Leap status/{print $2}'
+    # No chrony module: chronyc in argv form (no shell), output parsed below.
+    - name: Wait up to 30 s for a usable time source
+      ansible.builtin.command: chronyc waitsync 30 0 0 1  # noqa: command-instead-of-module -- no chrony module
+      changed_when: false
+      failed_when: false
+
+    - name: Step the clock to the source
+      ansible.builtin.command: chronyc -a makestep  # noqa: command-instead-of-module -- no chrony module
+      changed_when: false
+
+    - name: Require a synchronised clock (leap status Normal)
+      ansible.builtin.command: chronyc tracking  # noqa: command-instead-of-module -- no chrony module
       register: timesync_state
       changed_when: false
-      failed_when: "'Normal' not in timesync_state.stdout"
+      failed_when: >-
+        timesync_state.rc != 0
+        or 'Normal' not in (timesync_state.stdout_lines | select('match', 'Leap status') | first | default(''))

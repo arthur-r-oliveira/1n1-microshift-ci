@@ -1,0 +1,26 @@
+---
+# Inventory of the local KVM lab (lab.yml). The VMs are reached by their
+# ushift-* aliases through the ssh_config lab.yml writes in the state
+# directory; the user's ~/.ssh/config is left alone.
+all:
+  vars:
+    ansible_user: root
+    ansible_ssh_common_args: "-F {{ lab_state }}/ssh_config"
+  hosts:
+    localhost:
+      ansible_connection: local
+      # The libvirt modules need python3-libvirt, python3-lxml and
+      # python3-pycdlib (dnf); they aren't on PyPI wheels for every Python.
+      ansible_python_interpreter: /usr/bin/python3
+  children:
+    lab_nodes:
+      hosts:
+        node01: {ansible_host: ushift-node01}
+        node02: {ansible_host: ushift-node02}
+    lab_clients:
+      hosts:
+        client-a: {ansible_host: ushift-client-a}
+        client-b: {ansible_host: ushift-client-b}
+    lab_bastion:
+      hosts:
+        bastion: {ansible_host: ushift-bastion}

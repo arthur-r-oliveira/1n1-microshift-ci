@@ -203,7 +203,7 @@ The runaway workload is [DotNetBuggyApp](https://github.com/arthur-r-oliveira/Do
 | `local-20261119183445` | `9c7d9e1`, after a host reboot | pass | pass | pass | pass | OOMKilled 7.0 s; 596 throttled periods; evicted 33.8 s |
 | `local-20261119235348` | `99219d6`, full suite (T01–T25 with extras) | pass | pass | pass | pass | OOMKilled 5.8 s; 476 throttled periods; evicted 45.1 s. Whole suite: 21 pass, 0 fail (T11, T24 warn; T09 skipped: direct deploy) |
 
-The control-plane view held in all five runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab.sh test` now marks such runs `+dirty` in their ref.
+The control-plane view held in all five runs: API `/readyz` was 100% available on both nodes (polled every 200 ms), the PLC's longest gap was 0.2 s, there was no VRRP state change, and MicroShift and etcd never restarted. Runs 2 and 3 used uncommitted fixes; `lab/kvm/lab.yml -t test` now marks such runs `+dirty` in their ref.
 
 ### 4.8 Client-side failover next to the VIP (T26)
 
@@ -232,7 +232,7 @@ Both paths run against the same PLC pods at the same time, and T26 measures them
 
 **Near-zero RPO.** A write is replicated synchronously to the peer within 0.1 s when a peer session is open; otherwise it is acknowledged locally (availability first) and anti-entropy sends it later. Writes acknowledged by a node that is then lost stay on that node until it returns, and are merged then: T26 checks that none is lost after the merge.
 
-**Lab topology.** Separate networks make the cuts real (KVM lab, `lab/kvm/lab.sh nets` and `clients`; details in [LLD §9](LLD.md#9-lab-networks-kvm-lab-labkvmlabsh-nets)):
+**Lab topology.** Separate networks make the cuts real (KVM lab, `lab/kvm/lab.yml` tags `up` and `clients`; details in [LLD §9](LLD.md#9-lab-networks-kvm-lab-labkvmlabyml)):
 
 | Network | Members | Carries |
 |---|---|---|
@@ -276,7 +276,7 @@ sequenceDiagram
 
 The article puts VRRP on the management NIC. One switch or cable between the two nodes is then a single point of failure for VRRP: losing it is the split brain of T24. PRP (Parallel Redundancy Protocol, IEC 62439-3) is the plant-network answer. Each node joins two independent LANs, sends every frame on both, and the receiver keeps the first copy. Losing one LAN costs no frame and no time.
 
-Role `prp` builds `prp0` on each node on every run, unless `PRP_ENABLED=false` or the lab lacks the two NICs. It is a kernel `hsr` device in PRP mode over two NICs on the lab networks `prpa` and `prpb`, with no gateway, so MicroShift keeps `br-ex` on the management NIC. This is the side-network layout that passed on Single Node OpenShift in [PRP-OCP]. Putting `prp0` under `br-ex` is blocked there and not tried here.
+Role `prp` builds `prp0` on each node on every run, unless `PRP_ENABLED=false` or the lab lacks the two NICs. It is a kernel `hsr` device in PRP mode over two NICs on the lab networks `prpa` and `prpb`, declared in the nmstate state file `/etc/nmstate/30-prp.yml` (type `hsr`, `protocol: prp`) and applied by `nmstate.service`, with no gateway, so MicroShift keeps `br-ex` on the management NIC. This is the side-network layout that passed on Single Node OpenShift in [PRP-OCP]. Putting `prp0` under `br-ex` is blocked there and not tried here.
 
 **The article's paths stay as they are.** If the VIP instances and replication moved onto `prp0`, every other result (T05/T06, T18–T26) would describe a layout the article doesn't have. Instead, `prp0` carries T27's own traffic:
 
@@ -296,11 +296,11 @@ Role `prp` builds `prp0` on each node on every run, unless `PRP_ENABLED=false` o
 
 **Scope.** PRP protects the path, not the nodes. T27 shows what PRP would give the article's VRRP, not a measurement of the VIP instances themselves. Leave T27 out with the `prp` group (`run_tests.py --skip prp`, or the repo variable `SKIP_TEST_GROUPS=prp`). Leave `prp0` out entirely with `PRP_ENABLED=false`.
 
-On RHEL 9.8 (kernel 5.14.0-687.5.3.el9_8) `hsr.ko` ships in `kernel-modules-core`, a base package, so image-mode builds need nothing extra. NetworkManager 1.54.3 has the `hsr` connection type (checked on the KVM lab, 1 Jan 2027). If `modinfo hsr` finds nothing on another build, role `prp` installs `kernel-modules-extra` (package mode). Each run records the providing package in `environment.hsr_module`. No runs yet, so no finding until there are.
+On RHEL 9.8 (kernel 5.14.0-687.5.3.el9_8) `hsr.ko` ships in `kernel-modules-core`, a base package, so image-mode builds need nothing extra. NetworkManager 1.54.3 has the `hsr` connection type (checked on the KVM lab, 1 Jan 2027); nmstate declares `hsr` with `protocol: prp` from 2.2.59, and RHEL 9.8 ships 2.2.64. If `hsr` doesn't load on another build, role `prp` installs `kernel-modules-extra` (package mode). Each run records the providing package in `environment.hsr_module`. No runs yet, so no finding until there are.
 
 ## 5. Non-functional design
 
-- **Repeatability:** a fresh install per run, a pinned controller toolchain (`tools/ci-setup.sh`), pinned collections, and pinned image tags for the workloads.
+- **Repeatability:** a fresh install per run, a pinned controller toolchain (`tools/ci_setup.py`), pinned collections, and pinned image tags for the workloads.
 - **Measurement accuracy** (RTO and RPO as defined in [NIST-800-34], measured from the client):
   - clients sample every 100 ms, timestamped at send time;
   - node clocks are synchronized through the `timesync` role (unsynchronized clocks had drifted 2 s apart) [DS4 §Coordination], [RFC5905];
@@ -320,9 +320,9 @@ On RHEL 9.8 (kernel 5.14.0-687.5.3.el9_8) `hsr.ko` ships in `kernel-modules-core
 
 ## 6. Environment and constraints
 
-- **Since 19 Nov 2026 (the KVM lab):** two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk for VG `apps`) on the maintainer's Fedora workstation (`lab/kvm/lab.sh`). Each has a management NIC and a VIP NIC (`eth1`) on one private NAT subnet. Since Dec 2026 also three isolated networks (replication, island A, island B) and two small island client VMs (1 vCPU, 1.5 GiB) for T26 (section 4.8), and two more isolated networks, PRP LAN A and B, for T27 (section 4.9). The GitHub runner (`kvm-ushift-lab`, label `ushift-lab`) runs on the same workstation as a user service and starts at boot. CI runs only while the workstation is powered on.
+- **Since 19 Nov 2026 (the KVM lab):** two RHEL 9.8 VMs (4 vCPU, 16 GiB, 120 GiB root, a blank 40 GiB second disk for VG `apps`) on the maintainer's Fedora workstation (`lab/kvm/lab.yml`). Each has a management NIC and a VIP NIC (`eth1`) on one private NAT subnet. Since Dec 2026 also three isolated networks (replication, island A, island B) and two small island client VMs (1 vCPU, 1.5 GiB) for T26 (section 4.8), and two more isolated networks, PRP LAN A and B, for T27 (section 4.9). The GitHub runner (`kvm-ushift-lab`, label `ushift-lab`) runs on the same workstation as a user service and starts at boot. CI runs only while the workstation is powered on.
 - **Before (runs up to early Nov 2026):** two RHEL 9.8 VMs (4 vCPU, 16 GB) with a management NIC and a VIP NIC (`ens224`), plus a bastion VM for the runner. The bastion runner went offline. Compare results across the two labs by date and commit, not as one series.
-- The repository is public since Dec 2026, and the dashboard is on [GitHub Pages](https://arthur-r-oliveira.github.io/1n1-microshift-ci/), served from the `gh-pages` branch. `lab/kvm/lab.sh dashboard` serves local KVM runs on the workstation.
+- The repository is public since Dec 2026, and the dashboard is on [GitHub Pages](https://arthur-r-oliveira.github.io/1n1-microshift-ci/), served from the `gh-pages` branch. Local KVM runs go to `site-kvm/` on the workstation, served on `127.0.0.1` only.
 - The lab blocks the public NTP pool, so an internal NTP server is configured.
 - Nodes need access to the Red Hat CDN and registries, quay.io, GitHub (Argo CD) and PyPI (the PLC dependency).
 

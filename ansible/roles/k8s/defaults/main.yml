@@ -1,0 +1,10 @@
+---
+# The kubernetes.core modules run on the controller (no Python kubernetes
+# client on the edge nodes) against each node's API server. MicroShift writes
+# one kubeconfig per apiServer.subjectAltNames entry; config.yaml.j2 lists the
+# node's own address there, and that kubeconfig is copied to the controller
+# (k8s_kubeconfig, in group_vars: roles app and gitops use it too).
+k8s_api_address: "{{ ansible_default_ipv4.address }}"
+# wait.yml: a rollout is polled every k8s_wait_delay seconds, k8s_wait_retries times.
+k8s_wait_retries: 60
+k8s_wait_delay: 10

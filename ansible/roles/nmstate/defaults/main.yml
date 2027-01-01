@@ -1,0 +1,3 @@
+---
+# Folder nmstate.service applies state files from (nmstate.service(8)).
+nmstate_dir: /etc/nmstate

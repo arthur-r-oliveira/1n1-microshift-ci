@@ -5,6 +5,7 @@ systemd unit; collect() stops it, fetches the samples and returns the series
 and per-layer summaries that results.json and the dashboard use.
 """
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -12,10 +13,12 @@ from pathlib import Path
 SAMPLER = Path(__file__).resolve().parent / "node_sampler.py"
 REMOTE = "/run/ci-sampler"
 METRICS = ("cpu_m", "mem_mb", "io_r", "io_w")
+# The KVM lab's hosts are ssh_config aliases: LAB_SSH_CONFIG names that file.
+SSH_CONFIG = ["-F", os.environ["LAB_SSH_CONFIG"]] if os.environ.get("LAB_SSH_CONFIG") else []
 
 
 def _ssh(host, cmd, stdin=None, timeout=60):
-    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+    return subprocess.run(["ssh", *SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
                            f"root@{host}", cmd], input=stdin, capture_output=True, text=True, timeout=timeout)
 
 

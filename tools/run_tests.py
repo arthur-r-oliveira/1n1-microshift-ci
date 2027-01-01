@@ -80,7 +80,7 @@ class Ctx:
         self.timelines = {}
         self.logs = {}  # event -> keepalived journals + probe transitions
         self.node_ip = {}  # host -> management IP (direct NodePort access)
-        # Extra lab networks (lab/kvm/lab.sh nets): host -> address on each.
+        # Extra lab networks (lab/kvm/lab.yml -t up): host -> address on each.
         # Replication runs on "repl" when it exists; "isla"/"islb" carry T26's island clients.
         # "prp": prp0 (role prp), which carries only T27's own traffic.
         self.net_ip = {"repl": {}, "isla": {}, "islb": {}, "prp": {}}
@@ -99,9 +99,13 @@ class Ctx:
 
 # ---------------------------------------------------------------- helpers
 
+# The KVM lab's hosts are ssh_config aliases: LAB_SSH_CONFIG names that file.
+SSH_CONFIG = ["-F", os.environ["LAB_SSH_CONFIG"]] if os.environ.get("LAB_SSH_CONFIG") else []
+
+
 def ssh(host, cmd, timeout=120):
     r = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
+        ["ssh", *SSH_CONFIG, "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=no",
          f"root@{host}", cmd],
         capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout.strip(), r.stderr.strip()
@@ -1215,8 +1219,8 @@ def splitbrain_tests(ctx, prober):
 
 
 # ------------------------------------------------- client-side failover (T26)
-# Alongside the VIP: one OPC-UA client per island (a small VM, lab/kvm/lab.sh
-# clients) knows both nodes' island addresses and switches on its own (OPC UA
+# Alongside the VIP: one OPC-UA client per island (a small VM, lab/kvm/lab.yml
+# -t clients) knows both nodes' island addresses and switches on its own (OPC UA
 # non-transparent redundancy, tools/opcua_client.py DualWatcher). Faults are
 # real link cuts on the client and replication paths (virsh domif-setlink on
 # the runner host). Node loss cuts those links of node 01 and isolates its
@@ -1269,7 +1273,7 @@ class RemoteDual:
         self.data = None
 
     def start(self):
-        r = subprocess.run(["scp", "-q", "-o", "BatchMode=yes", str(REPO / "tools/opcua_client.py"),
+        r = subprocess.run(["scp", *SSH_CONFIG, "-q", "-o", "BatchMode=yes", str(REPO / "tools/opcua_client.py"),
                             f"root@{self.host}:{CLIENT_DIR}/opcua_client.py"], capture_output=True, text=True, timeout=60)
         if r.returncode:
             raise RuntimeError(f"client {self.tag}: copy failed: {r.stderr.strip()}")
@@ -1324,7 +1328,7 @@ def direct_tests(ctx, prober):
              if h not in ctx.net_ip[n]]
     if opcua_client is None or missing or no_ip:
         why = ("asyncua not installed on the runner" if opcua_client is None else
-               f"needs the island clients and lab networks (lab/kvm/lab.sh nets, clients): unset {', '.join(missing)}"
+               f"needs the island clients and lab networks (lab/kvm/lab.yml -t up,clients): unset {', '.join(missing)}"
                if missing else f"no address on {', '.join(no_ip)} (role lab_nets)")
         return [result(i, DIRECT_TITLES[i], DIRECT_CLAIM, "-", "skip", why) for i in ids]
     loss_s, cut_s = int(env("DIRECT_LOSS_S", "20")), int(env("DIRECT_CUT_S", "30"))
@@ -1630,7 +1634,7 @@ def prp_tests(ctx, prober):
     ids = list(PRP_TITLES)
     missing = [v for v in ("PRP_IF_A", "PRP_IF_B") if not env(v)]
     if not prp_on(ctx) or missing:
-        why = ("prp0 not deployed (lab/kvm/lab.sh nets, role prp; PRP_ENABLED=false turns it off)"
+        why = ("prp0 not deployed (lab/kvm/lab.yml -t up, role prp; PRP_ENABLED=false turns it off)"
                if not prp_on(ctx) else f"unset {', '.join(missing)}")
         return [result(i, PRP_TITLES[i], PRP_CLAIM, "-", "skip", why) for i in ids]
     seconds = int(env("PRP_CUT_S", "20"))

@@ -49,6 +49,9 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 39 | Test runner / T27 | T27c expected a MASTER/MASTER split of the shadow VRRP instance; the double-LAN cut put it into FAULT on both nodes instead | fixed (expectation) |
 | 40 | Unit tests / T26 | `test_replication_cut_only_keeps_one_writer` failed on a GitHub-hosted lint runner (1 setpoint conflict, expected 0): start-up writes to the home node raced the peer cut | fixed |
 | 41 | Test runner / T26 | Single-writer runs always reported "converged False" for T26b–d: the check needed a version vector, which only islands mode reports | fixed |
+| 42 | Lab tooling | Local deploy from the new `lab.yml` wrote a 1-byte pull secret on both nodes: the `.env` parser stopped at the JSON's first double quote | fixed |
+| 43 | Networking | `nmstatectl service` exits 0 when a state file fails to apply, so restarting `nmstate.service` reported success for a bad file | fixed (checksum of the `.applied` copy) |
+| 44 | Lab tooling | The rewritten env file lost `PRP_IF_A`, `PRP_IF_B` and `PRP_NET`: PRP gives its second port the first port's MAC, so a lookup by current MAC missed it | fixed |
 
 ## Replication and application behaviour
 
@@ -407,6 +410,36 @@ T20 also reported "node02 MASTER 16.65 s after the cut", which is impossible wit
 **Fix:** `plc_in_step()` compares setpoints, plus version vectors when the status has them (islands) or journal lengths when it doesn't (single-writer), the same comparison T24 uses.
 
 **Guard:** `test_direct_local.py::test_plc_in_step_covers_both_modes`.
+
+### 42. A truncated pull secret reached both nodes (fixed)
+
+**Symptom:** on 1 Jan 2027, a local `lab.yml -t deploy` of the no-shell refactor reported "Install the pull secret: changed" on a node that already had it. `/etc/crio/openshift-pull-secret` was then 1 byte on both nodes, and MicroShift restarted with it. Running pods kept running (their images were cached); any new pull would have failed. It lasted about 20 minutes, on the local lab only, with CI paused.
+
+**Root cause:** `lab.yml` read `PULL_SECRET` from the repo's `.env` with a regex that excluded quote characters, to strip the shell quoting. The value is JSON in single quotes, so the match stopped at the JSON's first double quote and kept only `{`. `site.yml` checked only that the value wasn't empty.
+
+**Fix:** the regex takes the rest of the line and then strips one pair of matching outer quotes (the same fix for `BOOTC_USER_PASS` and the RHSM values). The parsed value's SHA-256 matched a shell-style parse of the same line, and a re-deploy restored a valid pull secret (4 registries) on both nodes.
+
+**Guard:** `site.yml` "Check required inputs" now also requires the value to start with `{`, end with `}` and contain `"auths"`, so a truncated or mangled secret stops the deploy before it reaches a node.
+
+### 43. `nmstatectl service` reports success when a state file fails (fixed)
+
+**Symptom:** during the move from nmcli to nmstate, a state file with an invalid interface was written to `/etc/nmstate/` on node01 and `nmstate.service` restarted. Ansible reported the restart as OK; the interface wasn't configured.
+
+**Root cause:** `nmstatectl service` (nmstate 2.2.64, RHEL 9.8) logs the failed file and still exits 0, so the unit ends successfully. It writes the `.applied` copy of a file only when the apply succeeds.
+
+**Fix:** role `nmstate` (`tasks/apply.yml`) restarts the service when a state file changes or its `.applied` copy is missing or differs, then requires the `.applied` copy to exist with the state file's checksum. Otherwise it fails with a pointer to `journalctl -u nmstate`.
+
+**Guard:** that check runs after every apply; it caught the invalid file on node01 (one deliberate test).
+
+### 44. PRP's second port hid from the NIC lookup (fixed)
+
+**Symptom:** the first env file written by `lab.yml -t env` had every variable of the old `lab.sh` one except `PRP_IF_A`, `PRP_IF_B` and `PRP_NET`. With it, T27 would have been skipped, and role `prp` would have removed prp0.
+
+**Root cause:** NIC names are found by MAC. Ansible's facts report the current MAC, and an HSR/PRP device gives both ports and prp0 the first port's MAC (eth5, eth6 and prp0 all showed prpa's). prpb's own MAC wasn't visible, so the set was incomplete and the PRP lines were dropped. `lab.sh` had matched the MAC anywhere in `ip -o link`, which also shows `permaddr`.
+
+**Fix:** the nodes' MAC-to-name map comes from `ip -j -d link` (read-only, listed as a `command` exception), keyed by `permaddr` when present, for physical NICs only (those with a `parentbus`). The regenerated env file matched the old one line for line, plus `LAB_SSH_CONFIG`.
+
+**Guard:** `lab/kvm/tasks/env.yml` requires the VIP NIC and either all or none of the lab-network NICs; a partial set fails instead of writing an env file without it.
 
 ## Behaviour by design, reported as findings
 

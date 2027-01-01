@@ -1,0 +1,16 @@
+# Managed by bootc/bootc.yml: rendered into _build/ for bootc-image-builder and
+# removed after the build. Root SSH for Ansible comes from cloud-init
+# (lab/kvm/lab.yml writes the seed); this user is for consoles. Its password
+# is a hash of BOOTC_USER_PASS; without it, SSH key only. The image gives
+# 'redhat' sudo without a password either way.
+[[customizations.user]]
+name = "redhat"
+key = "{{ lookup('ansible.builtin.file', bootc_user_key) | trim }}"
+groups = ["wheel"]
+{% if bootc_user_pass | length > 0 %}
+password = "{{ bootc_user_pass | password_hash('sha512') }}"
+{% endif %}
+
+[[customizations.filesystem]]
+mountpoint = "/"
+minsize = "60 GiB"

@@ -1,0 +1,52 @@
+---
+# Write one state file and apply it now (not in a handler: the network roles
+# run before MicroShift, which builds br-ex from what it finds at start).
+# Inputs: nmstate_name (file name without suffix), nmstate_state (a dict in the
+# nmstate schema).
+- name: Write nmstate state file {{ nmstate_name }}
+  ansible.builtin.copy:
+    dest: "{{ nmstate_dir }}/{{ nmstate_name }}.yml"
+    mode: "0600"
+    content: "# Managed by Ansible (1n1-microshift-ci).\n{{ nmstate_state | to_nice_yaml(indent=2) }}"
+  register: nmstate_file
+
+# Apply when the file changed, or when an earlier apply never succeeded (no
+# matching .applied copy), so a failed run is retried on the next one.
+- name: Read the applied copy of {{ nmstate_name }}
+  ansible.builtin.stat:
+    path: "{{ nmstate_dir }}/{{ nmstate_name }}.applied"
+    checksum_algorithm: sha1
+  register: nmstate_applied
+
+# nmstate.service runs 'nmstatectl service', which applies every file that
+# differs from its .applied copy.
+- name: Restart nmstate.service to apply {{ nmstate_name }}
+  ansible.builtin.systemd_service:
+    name: nmstate
+    state: restarted
+  when: >-
+    nmstate_file is changed
+    or not nmstate_applied.stat.exists
+    or nmstate_applied.stat.checksum != nmstate_file.checksum
+  register: nmstate_restart
+
+# 'nmstatectl service' logs a failed file and still exits 0 (nmstate 2.2.64,
+# checked on RHEL 9.8), so the restart alone proves nothing. It writes the
+# .applied copy only on success: check for it.
+- name: Check the applied state of {{ nmstate_name }}
+  when: nmstate_restart is changed  # noqa: no-handler -- the check belongs to this apply, not the end of the play
+  block:
+    - name: Read the applied copy again
+      ansible.builtin.stat:
+        path: "{{ nmstate_dir }}/{{ nmstate_name }}.applied"
+        checksum_algorithm: sha1
+      register: nmstate_applied_after
+
+    - name: Require the applied copy to match the state file
+      ansible.builtin.assert:
+        that:
+          - nmstate_applied_after.stat.exists
+          - nmstate_applied_after.stat.checksum == nmstate_file.checksum
+        fail_msg: >-
+          nmstate did not apply {{ nmstate_dir }}/{{ nmstate_name }}.yml
+          (no matching .applied copy). See 'journalctl -u nmstate' on {{ inventory_hostname }}.

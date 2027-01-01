@@ -4,3 +4,5 @@ ansible-lint
 yamllint
 asyncua==2.1.0
 pytest>=8,<9
+# kubernetes.core modules (delegated to the controller).
+kubernetes>=24.2.0,<36

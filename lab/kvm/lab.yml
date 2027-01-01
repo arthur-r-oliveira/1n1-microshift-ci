@@ -1,0 +1,422 @@
+---
+# The local 1+1 MicroShift lab on this KVM workstation (Fedora), also the CI
+# lab when the runner is installed. Runs as you (libvirt group, no sudo).
+# Pick what to do with tags (user-docs/OPERATIONS.md "Local KVM lab"):
+#
+#   ansible-playbook -i lab/kvm/inventory.yml lab/kvm/lab.yml -t up
+#       networks, pool, the two RHEL 9.8 node VMs (package mode) with all NICs
+#   ... -t up -e node_image=/path/disk.qcow2   the nodes from a bootc qcow2 (image mode)
+#   ... -t clients    one small OPC-UA client VM per island (T26)
+#   ... -t bastion    RHEL 9.8 build host for bootc images (user-docs/IMAGE-MODE.md)
+#   ... -t env        rewrite the env file only (e.g. -e lab_prp_enabled=false)
+#   ... -t deploy     storage.yml + site.yml from this checkout (log: <state>/deploy.log)
+#   ... -t test       tools/run_tests.py --extras, then publish to site-kvm/
+#   ... -t cockpit    Cockpit + PCP on both nodes (local lab only)
+#   ... -t runner     make this host the CI lab: GitHub runner (label ushift-lab)
+#   ... -t down       remove the node and client VMs (-e down_all=true: bastion and networks too)
+#
+# Inputs (never committed):
+#   rhel_image        RHEL 9.8 KVM guest image (default ~/Downloads/rhel-9.8-x86_64-kvm.qcow2)
+#   <state>/rhsm.env  RHSM_ORG=... RHSM_ACTIVATION_KEY=...
+#   PULL_SECRET, BOOTC_USER_PASS   environment, or those lines of the repo's .env
+# The state directory is ~/.config/ushift-lab (USHIFT_LAB_STATE overrides it):
+# SSH key and config, env file, logs. Workstation packages: python3-libvirt,
+# python3-lxml, python3-pycdlib, python3-psutil.
+
+- name: Prepare the lab host and create the VMs
+  hosts: localhost
+  gather_facts: false
+  vars_files: [vars.yml]
+  vars:
+    lab_pubkey: "{{ lookup('ansible.builtin.file', lab_state ~ '/id_ed25519.pub') }}"
+    lab_node_base: >-
+      {{ rhel_base_volume if not image_mode | bool
+         else 'ushift-bootc-' ~ ('%Y%m%d%H%M' | strftime(lab_node_image_stat.stat.mtime)) ~ '.qcow2' }}
+    # cloud-init user-data shared by every VM; vm.yml adds RHSM and packages.
+    lab_user_data:
+      disable_root: false
+      ssh_pwauth: false
+      users:
+        - name: root
+          ssh_authorized_keys: ["{{ lab_pubkey }}"]
+        - "{{ lab_redhat_user }}"
+      growpart: {mode: auto, devices: ["/"]}
+    # Console and SSH-key login with passwordless sudo, for package- and
+    # image-mode VMs alike. The salt is stable per VM (vm_name).
+    lab_redhat_user: >-
+      {{ {'name': 'redhat', 'groups': ['wheel'], 'shell': '/bin/bash',
+          'sudo': 'ALL=(ALL) NOPASSWD:ALL', 'ssh_authorized_keys': [lab_pubkey]}
+         | combine({'lock_passwd': false,
+                    'passwd': lab_user_pass | password_hash('sha512', (('ushift-lab-' ~ vm_name) | hash('sha256'))[:16])}
+                   if lab_user_pass | length > 0 else {'lock_passwd': true}) }}
+  tasks:
+    - name: Show the usage
+      when: ansible_run_tags | list == ['all']  # a tuple in ansible-core 2.19+
+      tags: [always]
+      ansible.builtin.fail:
+        msg: >-
+          Pick one or more tags: up, clients, bastion, env, deploy, test, cockpit, runner, down.
+          See the header of lab/kvm/lab.yml.
+
+    # The lab has one set of nodes. A CI job on this host's runner and a local
+    # deploy, test or down must not overlap: each undoes the other's state
+    # (FAILURES.md #37). -e lab_force=true skips the check.
+    - name: Look for a CI job on this host's runner
+      tags: [deploy, test, down]
+      community.general.pids:
+        pattern: Runner\.Worker
+      register: lab_ci_job
+
+    - name: Refuse while a CI job runs
+      tags: [deploy, test, down]
+      ansible.builtin.assert:
+        that: lab_ci_job.pids | length == 0 or lab_force | default(false) | bool
+        fail_msg: A GitHub Actions job is running on this host's runner; wait for it (or cancel the run) and retry.
+        quiet: true
+
+    - name: Prepare the host
+      tags: [up, clients, bastion]
+      ansible.builtin.import_tasks: tasks/host.yml
+
+    - name: Require the node image
+      tags: [up]
+      ansible.builtin.stat:
+        path: "{{ node_image }}"
+      register: lab_node_image_stat
+      failed_when: not lab_node_image_stat.stat.exists
+
+    - name: Require the RHEL guest image
+      tags: [clients, bastion]
+      ansible.builtin.stat:
+        path: "{{ rhel_image }}"
+      register: lab_rhel_image_stat
+      failed_when: not lab_rhel_image_stat.stat.exists
+
+    - name: Require the RHSM activation key
+      tags: [up, clients, bastion]
+      ansible.builtin.assert:
+        that: lab_rhsm.org | length > 0 and lab_rhsm['activation-key'] | length > 0
+        fail_msg: RHSM_ORG and RHSM_ACTIVATION_KEY must be set in {{ lab_state }}/rhsm.env.
+        quiet: true
+      when: not image_mode | bool or ansible_run_tags | intersect(['clients', 'bastion']) | length > 0
+
+    - name: Upload the node image
+      tags: [up]
+      libvirt_upload:
+        uri: "{{ libvirt_uri }}"
+        pool: "{{ lab_pool }}"
+        name: "{{ lab_node_base }}"
+        src: "{{ node_image }}"
+        format: qcow2
+
+    - name: Upload the RHEL guest image
+      tags: [clients, bastion]
+      libvirt_upload:
+        uri: "{{ libvirt_uri }}"
+        pool: "{{ lab_pool }}"
+        name: "{{ rhel_base_volume }}"
+        src: "{{ rhel_image }}"
+        format: qcow2
+
+    - name: Create the node VMs
+      tags: [up]
+      ansible.builtin.include_tasks:
+        file: tasks/vm.yml
+        apply:
+          tags: [up]  # an include's tags don't reach the included tasks
+      vars:
+        vm_vcpus: "{{ lab_vcpus }}"
+        vm_memory_mb: "{{ lab_memory_mb }}"
+        vm_volumes:
+          - {vol_name: "ushift-{{ vm_name }}.qcow2", vol_gb: "{{ lab_root_gb }}", vol_format: qcow2, vol_backing: "{{ lab_node_base }}"}
+          # Blank second disk: storage.yml turns it into the 'apps' VG (Ring 2).
+          - {vol_name: "ushift-{{ vm_name }}-apps.raw", vol_gb: "{{ lab_apps_gb }}", vol_format: raw}
+        vm_nics:
+          - {network: "{{ lab_net }}", mac: "{{ lab_vms[vm_name].mac }}"}
+          - {network: "{{ lab_net }}", mac: "{{ lab_vip_mac[vm_name] }}"}
+        vm_on_extra_nets: true
+        vm_register: "{{ not image_mode | bool }}"
+        vm_packages: []
+      loop: "{{ lab_nodes }}"
+      loop_control:
+        loop_var: vm_name
+
+    - name: Create the island client VMs
+      tags: [clients]
+      ansible.builtin.include_tasks:
+        file: tasks/vm.yml
+        apply:
+          tags: [clients]  # an include's tags don't reach the included tasks
+      vars:
+        vm_vcpus: 1
+        vm_memory_mb: "{{ lab_client_memory_mb }}"
+        vm_volumes:
+          - {vol_name: "ushift-{{ vm_name }}.qcow2", vol_gb: 20, vol_format: qcow2, vol_backing: "{{ rhel_base_volume }}"}
+        vm_nics:
+          - {network: "{{ lab_net }}", mac: "{{ lab_vms[vm_name].mac }}"}
+          - {network: "{{ lab_net }}-{{ lab_client_island[vm_name].net }}", mac: "{{ lab_client_island[vm_name].mac }}"}
+        vm_register: true
+        vm_packages: [python3.12, python3.12-pip, nmstate]
+      loop: "{{ lab_clients }}"
+      loop_control:
+        loop_var: vm_name
+
+    - name: Create the bastion VM
+      tags: [bastion]
+      ansible.builtin.include_tasks:
+        file: tasks/vm.yml
+        apply:
+          tags: [bastion]  # an include's tags don't reach the included tasks
+      vars:
+        vm_name: bastion
+        vm_vcpus: 4
+        vm_memory_mb: 8192
+        vm_volumes:
+          - {vol_name: ushift-bastion.qcow2, vol_gb: 100, vol_format: qcow2, vol_backing: "{{ rhel_base_volume }}"}
+        vm_nics:
+          - {network: "{{ lab_net }}", mac: "{{ lab_vms.bastion.mac }}"}
+        vm_register: true
+        vm_packages: [podman, git, jq, ansible-core]
+
+- name: Wait for the VMs and read their NICs
+  hosts: lab_nodes:lab_clients:lab_bastion
+  gather_facts: false
+  vars_files: [vars.yml]
+  tasks:
+    - name: Skip VMs this run doesn't concern
+      tags: [always]
+      ansible.builtin.meta: end_host
+      vars:
+        # Nodes: their NIC names go into the env file (tags up, env, clients).
+        lab_wanted: >-
+          {{ (inventory_hostname in groups.lab_nodes and ansible_run_tags | intersect(['up', 'env', 'clients']) | length > 0)
+             or (inventory_hostname in groups.lab_clients and 'clients' in ansible_run_tags)
+             or (inventory_hostname in groups.lab_bastion and 'bastion' in ansible_run_tags) }}
+      when: not lab_wanted | bool
+
+    - name: Wait for SSH
+      tags: [up, env, clients, bastion]
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+
+    - name: Wait for cloud-init to finish
+      tags: [up, env, clients, bastion]
+      ansible.builtin.wait_for:
+        path: /var/lib/cloud/instance/boot-finished
+        timeout: 600
+
+    - name: Look for the RHSM consumer certificate
+      tags: [up, clients, bastion]
+      ansible.builtin.stat:
+        path: /etc/pki/consumer/cert.pem
+      register: lab_rhsm_cert
+      when: not (image_mode | bool and inventory_hostname in groups.lab_nodes)
+
+    - name: Require RHSM registration
+      tags: [up, clients, bastion]
+      ansible.builtin.assert:
+        that: lab_rhsm_cert.stat.exists
+        fail_msg: "{{ ansible_host }} is not registered (check rhsm.env, then the VM's cloud-init log)."
+        quiet: true
+      when: lab_rhsm_cert is not skipped
+
+    # Facts report each NIC's current MAC, and PRP gives its second port the
+    # first port's MAC; iproute2 also reports the permanent one (permaddr).
+    # Physical NICs are the ones with a parent bus (not prp0, br-ex, veths).
+    - name: Read the NICs and their permanent MAC addresses
+      tags: [up, env, clients]
+      ansible.builtin.command:  # noqa: command-instead-of-module -- read-only; no fact has the permanent MAC
+        argv: [ip, -j, -d, link, show]
+      register: lab_links
+      changed_when: false
+
+    - name: Map MAC addresses to NIC names
+      tags: [up, env, clients]
+      ansible.builtin.set_fact:
+        lab_mac_dev: >-
+          {{ lab_nics | selectattr('permaddr', 'undefined') | items2dict(key_name='address', value_name='ifname')
+             | combine(lab_nics | selectattr('permaddr', 'defined') | items2dict(key_name='permaddr', value_name='ifname')) }}
+      vars:
+        lab_nics: "{{ lab_links.stdout | from_json | selectattr('parentbus', 'defined') | list }}"
+
+- name: Set up the island clients
+  hosts: lab_clients
+  gather_facts: false
+  vars_files: [vars.yml]
+  tags: [clients]
+  tasks:
+    - name: Install nmstate's service configuration
+      ansible.builtin.include_role:  # noqa: role-name[path] -- the shared role lives in ansible/roles
+        name: "{{ lab_repo }}/ansible/roles/nmstate"
+        apply:
+          tags: [clients]
+
+    # Island NIC: static, no gateway (the management NIC keeps the default route).
+    - name: Address the island NIC
+      ansible.builtin.include_role:  # noqa: role-name[path] -- the shared role lives in ansible/roles
+        name: "{{ lab_repo }}/ansible/roles/nmstate"
+        apply:
+          tags: [clients]
+        tasks_from: apply
+      vars:
+        nmstate_name: 20-island
+        nmstate_state:
+          interfaces:
+            - name: "{{ lab_mac_dev[lab_client_island[inventory_hostname].mac] }}"
+              type: ethernet
+              state: up
+              ipv4:
+                enabled: true
+                dhcp: false
+                address:
+                  - ip: >-
+                      {{ (lab_extra_nets | selectattr('name', 'equalto', lab_client_island[inventory_hostname].net) | first).prefix
+                      }}.{{ lab_client_island[inventory_hostname].octet }}
+                    prefix-length: 24
+              ipv6: {enabled: false}
+
+    - name: Install the OPC UA client library the tests pin
+      ansible.builtin.pip:
+        name: asyncua=={{ lab_asyncua_version }}
+        virtualenv: "{{ lab_client_venv }}"
+        virtualenv_command: python3.12 -m venv
+
+    - name: Start the client VM at boot
+      delegate_to: localhost
+      community.libvirt.virt:
+        uri: "{{ libvirt_uri }}"
+        name: "{{ ansible_host }}"
+        autostart: true
+
+- name: Write the env file, deploy, test, run the CI runner, tear down
+  hosts: localhost
+  gather_facts: false
+  vars_files: [vars.yml]
+  vars:
+    # The env file as a dict, for the child processes (lookup('env') in the
+    # node playbooks reads the process environment).
+    lab_env: >-
+      {{ lookup('ansible.builtin.file', lab_state ~ '/env').splitlines()
+         | select('match', '^[A-Z][A-Z0-9_]*=') | map('split', '=', 1) | community.general.dict }}
+    lab_pull_secret: >-
+      {{ lookup('ansible.builtin.env', 'PULL_SECRET')
+         or (lookup('ansible.builtin.file', lab_repo ~ '/.env', errors='ignore') | default('', true)
+             | regex_search('(?m)^PULL_SECRET=(.*)$', '\1') | default([''], true) | first | regex_replace('^([\x27"])(.*)\1$', '\2')) }}
+  tasks:
+    - name: Write the env file
+      tags: [up, env, clients]
+      ansible.builtin.import_tasks: tasks/env.yml
+
+    - name: Deploy the node playbooks
+      tags: [deploy]
+      block:
+        - name: Require the pull secret
+          ansible.builtin.assert:
+            that: lab_pull_secret | length > 0
+            fail_msg: PULL_SECRET not set (environment or the repo's .env).
+            quiet: true
+
+        # A child ansible-playbook: the node playbooks take their inputs from
+        # the process environment. Progress: tail -f <state>/deploy.log.
+        - name: Run storage.yml and site.yml (log in the state directory)
+          ansible.builtin.command:  # noqa: command-instead-of-module -- child playbook run with the lab's environment
+            argv: ["{{ ansible_playbook_python | dirname }}/ansible-playbook", storage.yml, site.yml]
+            chdir: "{{ lab_repo }}/ansible"
+          environment: "{{ lab_env | combine({'PULL_SECRET': lab_pull_secret, 'ANSIBLE_LOG_PATH': lab_state ~ '/deploy.log'}) }}"
+          changed_when: true
+
+    - name: Run the tests and publish locally
+      tags: [test]
+      block:
+        # A run from a modified tree is marked in its ref: the sha alone would
+        # claim code that wasn't what ran.
+        - name: Read the checkout's commit
+          ansible.builtin.command:  # noqa: command-instead-of-module -- read-only git query; the git module only clones and checks out
+            argv: [git, -C, "{{ lab_repo }}", rev-parse, HEAD, --abbrev-ref, HEAD]
+          register: lab_git_head
+          changed_when: false
+
+        - name: Look for local changes to the tested code
+          ansible.builtin.command:  # noqa: command-instead-of-module -- read-only git query
+            argv: [git, -C, "{{ lab_repo }}", status, --porcelain, --, ansible, apps, tools]
+          register: lab_git_dirty
+          changed_when: false
+
+        - name: Run tools/run_tests.py (log in the state directory)
+          ansible.builtin.command:  # noqa: command-instead-of-module -- the test harness
+            argv: >-
+              {{ [ansible_playbook_python, 'tools/run_tests.py', '--results-dir', 'results/kvm']
+                 + (lab_test_args | default(['--extras'])) }}
+            chdir: "{{ lab_repo }}"
+          environment: >-
+            {{ lab_env | combine({
+                 'GITHUB_SHA': lab_git_head.stdout_lines[0],
+                 'GITHUB_REF_NAME': lab_git_head.stdout_lines[1] ~ ('+dirty' if lab_git_dirty.stdout | length > 0 else ''),
+                 'GITHUB_EVENT_NAME': 'kvm-lab'}) }}
+          register: lab_test
+          changed_when: true
+          failed_when: false
+
+        - name: Keep the test output
+          ansible.builtin.copy:
+            dest: "{{ lab_state }}/test.log"
+            content: "{{ lab_test.stdout }}\n{{ lab_test.stderr }}\n"
+            mode: "0600"
+
+        - name: Publish to site-kvm/
+          ansible.builtin.command:  # noqa: command-instead-of-module -- the site generator
+            argv: ["{{ ansible_playbook_python }}", tools/publish.py, results/kvm/results.json, site-kvm]
+            chdir: "{{ lab_repo }}"
+          changed_when: true
+
+        - name: Report the tests
+          ansible.builtin.assert:
+            that: lab_test.rc == 0
+            fail_msg: run_tests.py exited {{ lab_test.rc }}; see {{ lab_state }}/test.log and site-kvm/.
+            success_msg: Tests passed; site-kvm/ updated (python3 -m http.server --directory site-kvm 8088).
+
+    - name: Install the CI runner
+      tags: [runner]
+      ansible.builtin.import_tasks: tasks/runner.yml
+
+    - name: Tear down the lab
+      tags: [down, never]
+      ansible.builtin.import_tasks: tasks/down.yml
+
+# Local lab only: not part of site.yml, so CI measurements don't carry its
+# overhead. RHEL refuses root logins in Cockpit, so a 'demo' admin user gets a
+# generated password, kept in <state>/cockpit.pass.
+- name: Cockpit and PCP on the nodes
+  hosts: lab_nodes
+  gather_facts: false
+  vars_files: [vars.yml]
+  tags: [cockpit, never]
+  tasks:
+    - name: Install Cockpit and PCP
+      ansible.builtin.dnf:
+        name: [cockpit, cockpit-pcp, pcp-zeroconf]
+        state: present
+
+    - name: Start Cockpit and PCP
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [cockpit.socket, pmcd, pmlogger]
+
+    - name: Create the Cockpit admin user
+      ansible.builtin.user:
+        name: demo
+        groups: [wheel]
+        append: true
+        password: >-
+          {{ lookup('ansible.builtin.password', lab_state ~ '/cockpit.pass', length=16, chars=['ascii_letters', 'digits'])
+             | password_hash('sha512', (('cockpit-' ~ inventory_hostname) | hash('sha256'))[:16]) }}
+
+    - name: Report the Cockpit URLs
+      when: inventory_hostname == ansible_play_hosts[0]
+      ansible.builtin.debug:
+        msg: >-
+          Cockpit: {{ groups.lab_nodes | map('extract', lab_vms) | map(attribute='octet')
+          | map('regex_replace', '^', 'https://' ~ lab_subnet ~ '.') | map('regex_replace', '$', ':9090') | join(' and ') }}
+          user demo, password in {{ lab_state }}/cockpit.pass

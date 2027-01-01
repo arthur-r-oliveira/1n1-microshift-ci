@@ -8,6 +8,9 @@ apiServer:
 {% for vip in keepalived_vips | selectattr('address') %}
     - {{ vip.address }}
 {% endfor %}
+    # The node's own address: MicroShift then writes a kubeconfig for it,
+    # which role k8s copies to the controller for the kubernetes.core modules.
+    - {{ ansible_default_ipv4.address }}
 # Passed through to the kubelet (KubeletConfiguration). Layered defense, see
 # user-docs/HLD.md "Layered defense".
 kubelet:

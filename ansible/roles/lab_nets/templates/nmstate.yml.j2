@@ -1,0 +1,14 @@
+interfaces:
+{% for net in lab_nets_active %}
+  - name: {{ net.interface }}
+    type: ethernet
+    state: up
+    ipv4:
+      enabled: true
+      dhcp: false
+      address:
+        - ip: {{ net.prefix }}.{{ lab_net_octet[inventory_hostname] }}
+          prefix-length: 24
+    ipv6:
+      enabled: false
+{% endfor %}

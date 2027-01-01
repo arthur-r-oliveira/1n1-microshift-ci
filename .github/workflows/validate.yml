@@ -3,9 +3,27 @@ name: Validate 1+1 MicroShift failover
 on:
   push:
     branches: [main]
-    paths: ["ansible/**", "apps/**", "tools/**", "tests/**", "dashboard/**", ".github/workflows/validate.yml"]
+    paths:
+      - "ansible/**"
+      - "apps/**"
+      - "tools/**"
+      - "tests/**"
+      - "dashboard/**"
+      - "lab/**"
+      - "bootc/**"
+      - ".githooks/**"
+      - ".github/workflows/validate.yml"
   pull_request:
-    paths: ["ansible/**", "apps/**", "tools/**", "tests/**", "dashboard/**", ".github/workflows/validate.yml"]
+    paths:
+      - "ansible/**"
+      - "apps/**"
+      - "tools/**"
+      - "tests/**"
+      - "dashboard/**"
+      - "lab/**"
+      - "bootc/**"
+      - ".githooks/**"
+      - ".github/workflows/validate.yml"
   schedule:
     # Weekly, Mondays 16:30 Europe/Lisbon, with the disruptive extras. Cron is
     # UTC, so there is one entry per Lisbon offset (summer UTC+1, winter UTC+0)
@@ -58,7 +76,7 @@ env:
   VIP2_ENABLED: ${{ vars.VIP2_ENABLED || 'false' }}
   VIP_INTERFACE: ${{ vars.VIP_INTERFACE || 'ens224' }}
   NTP_SERVERS: ${{ secrets.NTP_SERVERS }}
-  # Client-side failover (T26, KVM lab: lab/kvm/lab.sh nets, clients): the island
+  # Client-side failover (T26, KVM lab: lab/kvm/lab.yml -t up,clients): the island
   # client VMs (SSH aliases) and the extra networks. Unset: T26 is skipped and
   # replication stays on the management network.
   CLIENT_A_HOST: ${{ secrets.CLIENT_A_HOST }}
@@ -69,7 +87,7 @@ env:
   REPL_IF: ${{ vars.REPL_IF }}
   ISLAND_A_IF: ${{ vars.ISLAND_A_IF }}
   ISLAND_B_IF: ${{ vars.ISLAND_B_IF }}
-  # PRP (T27): prp0 over two LANs (lab/kvm/lab.sh nets, role prp), carrying
+  # PRP (T27): prp0 over two LANs (lab/kvm/lab.yml -t up, role prp), carrying
   # only T27's shadow VRRP instance and ping stream; VRRP and replication stay
   # on the article's paths. Deployed when the NICs and prefix are set;
   # PRP_ENABLED=false skips it. Unset NICs: T27 is skipped.
@@ -106,18 +124,12 @@ jobs:
     outputs:
       run: ${{ steps.check.outputs.run }}
     steps:
+      - uses: actions/checkout@v4
       - id: check
         env:
           EVENT: ${{ github.event_name }}
           SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          run=true
-          if [ "$EVENT" = schedule ]; then
-            if [ "$(TZ=Europe/Lisbon date +%z)" = +0100 ]; then want="30 15 * * 1"; else want="30 16 * * 1"; fi
-            [ "$SCHEDULE" = "$want" ] || run=false
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "event=$EVENT schedule='$SCHEDULE' run=$run"
+        run: python3 tools/ci.py gate
 
   lint:
     # GitHub-hosted: needs no lab, so pull requests (forks included) never
@@ -138,12 +150,14 @@ jobs:
       - name: Secret scan
         run: python3 tools/secret_scan.py
       - name: Toolchain
-        run: tools/ci-setup.sh
+        run: python3 tools/ci_setup.py
       - name: yamllint
-        run: yamllint -s ansible apps .github
+        run: yamllint -s ansible apps .github lab bootc
       - name: ansible-lint
         working-directory: ansible
-        run: ansible-lint site.yml teardown.yml storage.yml
+        run: ansible-lint site.yml teardown.yml storage.yml rings.yml
+      - name: ansible-lint (lab and bootc playbooks)
+        run: ansible-lint lab/kvm/lab.yml bootc/bootc.yml
       - name: Python syntax
         run: python -m py_compile tools/*.py apps/*/src/*.py
       - name: Unit tests
@@ -161,30 +175,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: tools/ci-setup.sh
+        run: python3 tools/ci_setup.py
       - name: Mask lab identifiers in logs
-        run: |
-          for h in "$NODE0_HOST" "$NODE1_HOST" "$CLIENT_A_HOST" "$CLIENT_B_HOST"; do
-            [ -n "$h" ] || continue
-            echo "::add-mask::${h%%.*}"
-            echo "::add-mask::${h#*.}"
-            # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
-            ips=$( { getent ahostsv4 "$h" | awk '{print $1}'; ssh -G "$h" 2>/dev/null | awk '$1 == "hostname" {print $2}'; } )
-            for ip in $(echo "$ips" | sort -u); do
-              echo "::add-mask::$ip"
-            done
-          done
+        # Host names, domains and addresses (DNS, or ssh -G for the KVM lab's aliases).
+        run: python tools/ci.py mask
       - name: Replication mode
         # Odd run numbers test single-writer, even ones islands (unless chosen).
         env:
           MODE_INPUT: ${{ inputs.replication_mode || 'auto' }}
-        run: |
-          mode="$MODE_INPUT"
-          if [ "$mode" = auto ]; then
-            if [ $(( ${{ github.run_number }} % 2 )) -eq 1 ]; then mode=single-writer; else mode=islands; fi
-          fi
-          echo "REPLICATION_MODE=$mode" >> "$GITHUB_ENV"
-          echo "replication mode: $mode"
+        run: python tools/ci.py mode
       - name: Teardown before deploy
         if: inputs.teardown_before
         working-directory: ansible
@@ -204,30 +203,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: tools/ci-setup.sh
+        run: python3 tools/ci_setup.py
       - name: Mask lab identifiers in logs
-        run: |
-          for h in "$NODE0_HOST" "$NODE1_HOST" "$CLIENT_A_HOST" "$CLIENT_B_HOST"; do
-            [ -n "$h" ] || continue
-            echo "::add-mask::${h%%.*}"
-            echo "::add-mask::${h#*.}"
-            # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
-            ips=$( { getent ahostsv4 "$h" | awk '{print $1}'; ssh -G "$h" 2>/dev/null | awk '$1 == "hostname" {print $2}'; } )
-            for ip in $(echo "$ips" | sort -u); do
-              echo "::add-mask::$ip"
-            done
-          done
+        # Host names, domains and addresses (DNS, or ssh -G for the KVM lab's aliases).
+        run: python tools/ci.py mask
       - name: Replication mode
         # Odd run numbers test single-writer, even ones islands (unless chosen).
         env:
           MODE_INPUT: ${{ inputs.replication_mode || 'auto' }}
-        run: |
-          mode="$MODE_INPUT"
-          if [ "$mode" = auto ]; then
-            if [ $(( ${{ github.run_number }} % 2 )) -eq 1 ]; then mode=single-writer; else mode=islands; fi
-          fi
-          echo "REPLICATION_MODE=$mode" >> "$GITHUB_ENV"
-          echo "replication mode: $mode"
+        run: python tools/ci.py mode
       - name: Run doc validation tests
         run: >-
           python -u tools/run_tests.py --results-dir results
@@ -236,12 +220,7 @@ jobs:
         # Publish runs on this same runner: it falls back to this copy when the
         # artifact can't be stored (storage quota, FAILURES.md #35).
         if: always()
-        run: |
-          d=~/1n1-ci-results/${{ github.run_id }}
-          if [ -f results/results.json ]; then
-            mkdir -p "$d" && cp results/results.json "$d/"
-          fi
-          find ~/1n1-ci-results -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} + 2>/dev/null || true
+        run: python tools/ci.py keep-results
       - name: Upload evidence
         if: always()
         continue-on-error: true  # the runner keeps a copy (step above)
@@ -282,7 +261,7 @@ jobs:
         with:
           fetch-depth: 0  # publish.py tells each run's test-definition version from git ancestry
       - name: Toolchain
-        run: tools/ci-setup.sh
+        run: python3 tools/ci_setup.py
       - uses: actions/download-artifact@v4
         if: needs.test.result == 'success' || needs.test.result == 'failure'
         continue-on-error: true  # the test job may have failed before writing results
@@ -290,65 +269,30 @@ jobs:
           name: results-${{ github.run_id }}
           path: results
       - name: Results kept on the runner (artifact unavailable)
-        run: |
-          d=~/1n1-ci-results/${{ github.run_id }}
-          if [ ! -f results/results.json ] && [ -f "$d/results.json" ]; then
-            mkdir -p results && cp "$d/results.json" results/ && echo "using the runner's copy of the results"
-          fi
+        run: python tools/ci.py restore-results
       - name: Results of a run that stopped before the tests
         env:
           LINT: ${{ needs.lint.result }}
           DEPLOY: ${{ needs.deploy.result }}
           MODE_INPUT: ${{ inputs.replication_mode || 'auto' }}
-        run: |
-          if [ ! -f results/results.json ]; then
-            # Same rule as the deploy job: odd run numbers single-writer, even islands.
-            REPLICATION_MODE="$MODE_INPUT"
-            if [ "$REPLICATION_MODE" = auto ]; then
-              if [ $(( ${{ github.run_number }} % 2 )) -eq 1 ]; then REPLICATION_MODE=single-writer; else REPLICATION_MODE=islands; fi
-            fi
-            export REPLICATION_MODE
-            if [ "$LINT" != success ]; then stage=lint; elif [ "$DEPLOY" != success ]; then stage=deploy; else stage=test; fi
-            python tools/publish.py --stub "$stage" results/results.json
-          fi
+        # Same replication-mode rule as the deploy job.
+        run: python tools/ci.py stub
       - name: Check out gh-pages
-        run: |
-          if git ls-remote --exit-code --heads origin gh-pages >/dev/null; then
-            git fetch -q origin gh-pages
-            git worktree add site origin/gh-pages
-            git -C site checkout -q -B gh-pages
-          else
-            git worktree add --detach site
-            git -C site checkout -q --orphan gh-pages
-            git -C site rm -rqf .
-          fi
+        run: python tools/ci.py pages-checkout
       - name: Add this run to the dashboard
         run: python tools/publish.py results/results.json site
       - name: Update the lab dashboard on the runner host
         # Optional local copy (e.g. httpd on the bastion) for when Pages is unavailable.
         env:
           LAB_DASHBOARD_DIR: ${{ vars.LAB_DASHBOARD_DIR || '/var/www/1n1-dashboard' }}
-        run: |
-          if [ -d "$LAB_DASHBOARD_DIR" ] && [ -w "$LAB_DASHBOARD_DIR" ]; then
-            tar -C site --exclude=.git -cf - . | tar -C "$LAB_DASHBOARD_DIR" -xf -
-            echo "lab dashboard updated"
-          else
-            echo "no writable $LAB_DASHBOARD_DIR on this runner, skipping"
-          fi
+        run: python tools/ci.py lab-dashboard
       - name: Push gh-pages
         # The run history lives in data/ files, so the branch is kept as a
         # single commit instead of growing by one commit per run.
-        working-directory: site
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q --orphan gh-pages-next
-          git add -A
-          git commit -qm "Dashboard after run ${{ github.run_number }} (${{ github.sha }})"
-          git push -qf origin HEAD:gh-pages
+        run: python tools/ci.py pages-push
       - name: Clean up worktree
         if: always()
-        run: git worktree remove --force site || true
+        run: python tools/ci.py pages-cleanup
 
   teardown:
     # Always leave the lab clean so the next run installs MicroShift from
@@ -362,19 +306,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: tools/ci-setup.sh
+        run: python3 tools/ci_setup.py
       - name: Mask lab identifiers in logs
-        run: |
-          for h in "$NODE0_HOST" "$NODE1_HOST" "$CLIENT_A_HOST" "$CLIENT_B_HOST"; do
-            [ -n "$h" ] || continue
-            echo "::add-mask::${h%%.*}"
-            echo "::add-mask::${h#*.}"
-            # DNS names resolve through getent; SSH-config aliases (the KVM lab) through ssh -G.
-            ips=$( { getent ahostsv4 "$h" | awk '{print $1}'; ssh -G "$h" 2>/dev/null | awk '$1 == "hostname" {print $2}'; } )
-            for ip in $(echo "$ips" | sort -u); do
-              echo "::add-mask::$ip"
-            done
-          done
+        # Host names, domains and addresses (DNS, or ssh -G for the KVM lab's aliases).
+        run: python tools/ci.py mask
       - name: Remove the MicroShift stack
         working-directory: ansible
         run: ansible-playbook teardown.yml
@@ -393,11 +328,8 @@ jobs:
     permissions:
       actions: write
     steps:
+      - uses: actions/checkout@v4
       - name: Queue the next run
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >-
-          curl -fsS -X POST
-          -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json"
-          "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/validate.yml/dispatches"
-          -d '{"ref":"main"}' && echo "next run queued"
+        run: python3 tools/ci.py queue-next

@@ -1,0 +1,47 @@
+#!/usr/bin/python3 -sS
+# Managed by Ansible (1n1-microshift-ci).
+# keepalived notify hook (MASTER, BACKUP or FAULT): record the VRRP state for
+# app_role_sync.py and push it to the local replicated store and OPC-UA PLC.
+# Best effort: always exits 0. Timeouts as the earlier curl calls
+# (--connect-timeout 0.3 -m 0.5).
+import http.client
+import sys
+import time
+
+HOST = "{{ ansible_default_ipv4.address }}"
+PORTS = ({{ plc_role_nodeport }}, {{ store_nodeport }})  # PLC first: its role lease needs timely renewals
+STATE_FILE = "{{ keepalived_role_state_file | default('/run/keepalived-app-role') }}"
+CONNECT_S, TOTAL_S = 0.3, 0.5
+
+
+def put_role(port, state, source):
+    deadline = time.monotonic() + TOTAL_S
+    conn = http.client.HTTPConnection(HOST, port, timeout=CONNECT_S)
+    try:
+        conn.connect()
+        conn.sock.settimeout(max(0.01, deadline - time.monotonic()))
+        conn.request("PUT", f"/role?source={source}", body=state.encode(),
+                     headers={"Content-Type": "application/x-www-form-urlencoded"})
+        conn.getresponse().read()
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+
+
+def main():
+    state = sys.argv[1] if len(sys.argv) > 1 else ""
+    try:
+        with open(STATE_FILE, "w") as f:
+            f.write(state + "\n")
+    except OSError:
+        pass
+    for port in PORTS:
+        put_role(port, state, "notify")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    finally:
+        sys.exit(0)

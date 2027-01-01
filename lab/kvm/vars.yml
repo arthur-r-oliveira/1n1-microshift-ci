@@ -1,0 +1,67 @@
+---
+# The local KVM lab's layout (lab/kvm/lab.yml). Override any value with -e,
+# e.g. -e lab_vcpus=8 or -e node_image=/path/disk.qcow2 (image mode).
+# Addresses are on NAT/isolated bridges private to this workstation.
+
+lab_state: "{{ lookup('ansible.builtin.env', 'USHIFT_LAB_STATE') or (lookup('ansible.builtin.env', 'HOME') ~ '/.config/ushift-lab') }}"
+lab_repo: "{{ playbook_dir | dirname | dirname }}"
+libvirt_uri: qemu:///system
+
+lab_net: ushift
+lab_pool: ushift
+lab_pool_path: /var/lib/libvirt/images/{{ lab_pool }}
+lab_subnet: 192.168.150            # /24 on the NAT bridge
+lab_vip: "{{ lab_subnet }}.10"
+
+rhel_image: "{{ lookup('ansible.builtin.env', 'HOME') }}/Downloads/rhel-9.8-x86_64-kvm.qcow2"
+rhel_base_volume: rhel-9.8-base.qcow2
+node_image: "{{ rhel_image }}"      # a bootc qcow2 here means image mode
+image_mode: "{{ node_image != rhel_image }}"
+
+lab_vcpus: 4
+lab_memory_mb: 16384
+lab_root_gb: 120
+lab_apps_gb: 40                     # blank second disk: storage.yml makes it the 'apps' VG
+lab_client_memory_mb: 1536
+lab_prp_enabled: true               # false writes PRP_ENABLED=false (no prp0)
+
+lab_nodes: [node01, node02]
+lab_clients: [client-a, client-b]
+
+# Management NIC (DHCP reservation on the NAT network) of every VM.
+lab_vms:
+  node01: {octet: 11, mac: "52:54:00:15:00:11"}
+  node02: {octet: 12, mac: "52:54:00:15:00:12"}
+  bastion: {octet: 5, mac: "52:54:00:15:00:05"}
+  client-a: {octet: 31, mac: "52:54:00:15:00:31"}
+  client-b: {octet: 32, mac: "52:54:00:15:00:32"}
+
+# The nodes' second NIC on the NAT network carries the VIP (role vip_nic).
+lab_vip_mac: {node01: "52:54:00:15:00:21", node02: "52:54:00:15:00:22"}
+
+# Isolated L2 networks (no host address, no NAT). repl: replication between
+# the nodes; isla/islb: one client network per island (both nodes sit on
+# both, so a split is a real link cut: virsh domif-setlink); prpa/prpb: the
+# two independent LANs of a PRP pair (IEC 62439-3, role prp). mac: each
+# node's NIC on that network. Node NICs are defined in this order, after the
+# two NAT NICs.
+lab_extra_nets:
+  - {name: repl, bridge: virbr-usrepl, prefix: 192.168.151, mac: {node01: "52:54:00:15:01:11", node02: "52:54:00:15:01:12"}}
+  - {name: isla, bridge: virbr-usisla, prefix: 192.168.152, mac: {node01: "52:54:00:15:02:11", node02: "52:54:00:15:02:12"}}
+  - {name: islb, bridge: virbr-usislb, prefix: 192.168.153, mac: {node01: "52:54:00:15:03:11", node02: "52:54:00:15:03:12"}}
+  - {name: prpa, bridge: virbr-usprpa, prefix: 192.168.154, mac: {node01: "52:54:00:15:04:11", node02: "52:54:00:15:04:12"}}
+  - {name: prpb, bridge: virbr-usprpb, prefix: 192.168.154, mac: {node01: "52:54:00:15:05:11", node02: "52:54:00:15:05:12"}}
+
+# Island clients: one NIC on their island network, static, no gateway.
+lab_client_island:
+  client-a: {net: isla, octet: 21, mac: "52:54:00:15:02:21"}
+  client-b: {net: islb, octet: 22, mac: "52:54:00:15:03:22"}
+
+lab_asyncua_version: "2.1.0"        # what the tests pin (requirements-ci.txt)
+lab_client_venv: /opt/opcua-client
+
+# GitHub runner that makes this workstation the CI lab (tag runner).
+runner_repo: arthur-r-oliveira/1n1-microshift-ci
+runner_dir: "{{ lookup('ansible.builtin.env', 'HOME') }}/.local/share/ushift-lab-runner"
+runner_name: kvm-ushift-lab
+runner_label: ushift-lab

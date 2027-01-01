@@ -3,3 +3,14 @@ collections:
     version: 2.2.1
   - name: community.general
     version: 12.6.0
+  # Kubernetes API from the controller (roles microshift, gitops, app)
+  - name: kubernetes.core
+    version: 7.0.0
+  # KVM lab (lab/kvm/lab.yml): networks, pool, domains; SSH key
+  - name: community.libvirt
+    version: 2.4.0
+  - name: community.crypto
+    version: 3.7.0
+  # bootc image and disk (bootc/bootc.yml)
+  - name: containers.podman
+    version: 1.21.2

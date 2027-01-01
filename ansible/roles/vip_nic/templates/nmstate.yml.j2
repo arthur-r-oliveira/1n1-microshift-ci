@@ -1,0 +1,10 @@
+interfaces:
+{% for nic in keepalived_vips | map(attribute='interface') | unique %}
+  - name: {{ nic }}
+    type: ethernet
+    state: up
+    ipv4:
+      enabled: false
+    ipv6:
+      enabled: false
+{% endfor %}

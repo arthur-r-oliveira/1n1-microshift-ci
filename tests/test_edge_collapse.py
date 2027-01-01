@@ -25,7 +25,8 @@ def render(name, **overrides):
     env.filters["bool"] = lambda v: str(v).lower() in ("true", "1", "yes")
     vars_ = {k: v for k, v in GROUP_VARS.items() if not (isinstance(v, str) and "{{" in v)}
     vars_.update(microshift_storage_driver="lvms", microshift_workload_partitioning=True,
-                 keepalived_vips=[{"address": "192.0.2.10"}, {"address": ""}])
+                 keepalived_vips=[{"address": "192.0.2.10"}, {"address": ""}],
+                 ansible_default_ipv4={"address": "192.0.2.11"})
     vars_.update(overrides)
     return env.get_template(name).render(**vars_)
 
@@ -49,7 +50,7 @@ def test_config_partitioning_on():
     k = cfg["kubelet"]
     assert k["reservedSystemCPUs"] == GROUP_VARS["microshift_reserved_cpus"]
     assert k["cpuManagerPolicy"] == "static"
-    assert cfg["apiServer"]["subjectAltNames"] == ["192.0.2.10"]
+    assert cfg["apiServer"]["subjectAltNames"] == ["192.0.2.10", "192.0.2.11"]  # VIP, node IP
 
 
 def test_config_partitioning_off_keeps_ring2():
@@ -65,6 +66,12 @@ def test_eviction_lists_every_signal():
     assert set(ev) == {"memory.available", "nodefs.available", "nodefs.inodesFree", "imagefs.available"}
     assert quantity(ev["memory.available"]) >= 100 * 2**20  # never below the kubelet default
     assert int(ev["nodefs.available"].rstrip("%")) >= 10
+
+
+def test_node_ip_is_an_api_san():
+    # The controller's kubernetes.core tasks use the kubeconfig MicroShift
+    # writes for this SAN (roles/k8s).
+    assert "192.0.2.11" in yaml.safe_load(render("config.yaml.j2"))["apiServer"]["subjectAltNames"]
 
 
 def test_log_rotation_bounded():

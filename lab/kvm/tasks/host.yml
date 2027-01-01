@@ -1,0 +1,125 @@
+---
+# Host side shared by tags up, clients and bastion: state directory, SSH key
+# and config, libvirt networks and pool, the base image, the seed inputs.
+- name: Create the lab state directory
+  ansible.builtin.file:
+    path: "{{ lab_state }}"
+    state: directory
+    mode: "0700"
+
+- name: Create the lab SSH key
+  community.crypto.openssh_keypair:
+    path: "{{ lab_state }}/id_ed25519"
+    type: ed25519
+    comment: ushift-lab
+  register: lab_key
+
+- name: Write the lab SSH config
+  ansible.builtin.template:
+    src: ssh_config.j2
+    dest: "{{ lab_state }}/ssh_config"
+    mode: "0600"
+
+- name: Define the management network
+  community.libvirt.virt_net:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_net }}"
+    state: present
+    xml: "{{ lookup('ansible.builtin.template', 'net-nat.xml.j2') }}"
+
+# A network defined before a VM existed in lab_vms lacks its reservation.
+- name: Add the DHCP reservations
+  community.libvirt.virt_net:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_net }}"
+    command: modify
+    xml: "<host mac='{{ item.value.mac }}' name='ushift-{{ item.key }}' ip='{{ lab_subnet }}.{{ item.value.octet }}'/>"
+  loop: "{{ lab_vms | dict2items }}"
+  loop_control:
+    label: ushift-{{ item.key }}
+
+- name: Define the isolated networks
+  community.libvirt.virt_net:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_net }}-{{ net.name }}"
+    state: present
+    xml: "{{ lookup('ansible.builtin.template', 'net-isolated.xml.j2') }}"
+  loop: "{{ lab_extra_nets }}"
+  loop_control:
+    loop_var: net
+    label: "{{ lab_net }}-{{ net.name }}"
+
+- name: Start the networks
+  community.libvirt.virt_net:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ item }}"
+    state: active
+  loop: "{{ [lab_net] + lab_extra_nets | map(attribute='name') | map('regex_replace', '^', lab_net ~ '-') | list }}"
+
+- name: Start the networks at boot
+  community.libvirt.virt_net:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ item }}"
+    autostart: true
+  loop: "{{ [lab_net] + lab_extra_nets | map(attribute='name') | map('regex_replace', '^', lab_net ~ '-') | list }}"
+
+- name: Define the storage pool
+  community.libvirt.virt_pool:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_pool }}"
+    state: present
+    xml: "{{ lookup('ansible.builtin.template', 'pool.xml.j2') }}"
+  register: lab_pool_defined
+
+- name: Create the pool directory  # noqa: no-handler -- the pool must exist before the next task
+  community.libvirt.virt_pool:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_pool }}"
+    command: build
+  when: lab_pool_defined is changed
+
+- name: Start the pool
+  community.libvirt.virt_pool:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_pool }}"
+    state: active
+
+- name: Start the pool at boot
+  community.libvirt.virt_pool:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ lab_pool }}"
+    autostart: true
+
+- name: List the lab VMs
+  community.libvirt.virt:
+    uri: "{{ libvirt_uri }}"
+    command: list_vms
+  register: lab_vm_list
+
+- name: Note the existing VMs
+  ansible.builtin.set_fact:
+    lab_existing_vms: "{{ lab_vm_list.list_vms }}"
+
+# Seed inputs. The RHSM activation key registers package-mode VMs; the
+# 'redhat' user gets BOOTC_USER_PASS (environment, or that line of the repo's
+# .env) as a SHA-512 crypt hash, or no password (SSH key only) without it.
+- name: Read the RHSM activation key
+  ansible.builtin.set_fact:
+    lab_rhsm:
+      org: >-
+        {{ lab_rhsm_env | regex_search('(?m)^RHSM_ORG=(.*)$', '\1') | default([''], true) | first
+           | regex_replace('^([\x27"])(.*)\1$', '\2') }}
+      activation-key: >-
+        {{ lab_rhsm_env | regex_search('(?m)^RHSM_ACTIVATION_KEY=(.*)$', '\1') | default([''], true) | first
+           | regex_replace('^([\x27"])(.*)\1$', '\2') }}
+  vars:
+    lab_rhsm_env: "{{ lookup('ansible.builtin.file', lab_state ~ '/rhsm.env', errors='ignore') | default('', true) }}"
+  no_log: true
+
+- name: Read the 'redhat' user's password
+  ansible.builtin.set_fact:
+    lab_user_pass: >-
+      {{ lookup('ansible.builtin.env', 'BOOTC_USER_PASS')
+         or (lookup('ansible.builtin.file', lab_repo ~ '/.env', errors='ignore') | default('', true)
+             | regex_search('(?m)^BOOTC_USER_PASS=(.*)$', '\1') | default([''], true) | first | regex_replace('^([\x27"])(.*)\1$', '\2')) }}
+  no_log: true

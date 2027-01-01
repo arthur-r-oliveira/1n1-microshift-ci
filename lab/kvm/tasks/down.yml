@@ -1,0 +1,49 @@
+---
+# Remove the node and client VMs with their disks and seeds (down_all=true:
+# the bastion and the networks too). The base images stay in the pool.
+- name: List the lab VMs
+  community.libvirt.virt:
+    uri: "{{ libvirt_uri }}"
+    command: list_vms
+  register: lab_vm_list
+
+- name: Pick the VMs to remove
+  ansible.builtin.set_fact:
+    lab_down_vms: >-
+      {{ (lab_nodes + lab_clients + (['bastion'] if down_all | default(false) | bool else []))
+         | map('regex_replace', '^', 'ushift-') | select('in', lab_vm_list.list_vms) | list }}
+
+- name: Stop the VMs
+  community.libvirt.virt:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ item }}"
+    state: destroyed
+  loop: "{{ lab_down_vms }}"
+
+- name: Remove the VMs, their UEFI variables and their volumes
+  community.libvirt.virt:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ item }}"
+    command: undefine
+    flags: [nvram, delete_volumes]
+  loop: "{{ lab_down_vms }}"
+
+- name: Remove the networks
+  when: down_all | default(false) | bool
+  community.libvirt.virt_net:
+    uri: "{{ libvirt_uri }}"
+    name: "{{ item }}"
+    state: absent
+  loop: "{{ [lab_net] + lab_extra_nets | map(attribute='name') | map('regex_replace', '^', lab_net ~ '-') | list }}"
+
+# seed-<vm>: seed inputs lab.sh kept (with the RHSM key); lab.yml builds
+# seeds in memory.
+- name: Remove the env file, the known host keys and old seed directories
+  ansible.builtin.file:
+    path: "{{ lab_state }}/{{ item }}"
+    state: absent
+  loop: "{{ ['env', 'known_hosts'] + lab_down_vms | map('regex_replace', '^ushift-', 'seed-') | list }}"
+
+- name: Report what stays
+  ansible.builtin.debug:
+    msg: The base images stay in pool {{ lab_pool }} (virsh vol-delete --pool {{ lab_pool }} <volume> removes one).

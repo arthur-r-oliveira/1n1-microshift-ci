@@ -1,0 +1,14 @@
+{# The management network: NAT, DHCP with a reservation per lab VM. #}
+<network>
+  <name>{{ lab_net }}</name>
+  <forward mode='nat'/>
+  <bridge name='virbr-{{ lab_net }}' stp='on' delay='0'/>
+  <ip address='{{ lab_subnet }}.1' netmask='255.255.255.0'>
+    <dhcp>
+      <range start='{{ lab_subnet }}.100' end='{{ lab_subnet }}.200'/>
+{% for name, vm in lab_vms.items() %}
+      <host mac='{{ vm.mac }}' name='ushift-{{ name }}' ip='{{ lab_subnet }}.{{ vm.octet }}'/>
+{% endfor %}
+    </dhcp>
+  </ip>
+</network>

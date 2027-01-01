@@ -27,42 +27,45 @@
       register: teardown_cleanup_tool
 
     - name: Wipe MicroShift data, OVN state and certificates
-      ansible.builtin.command: >-
+      ansible.builtin.command: >-  # noqa: command-instead-of-module -- vendor cleanup tool, no module
         microshift-cleanup-data --all {{ '--keep-images' if teardown_keep_images else '' }}
       args:
         stdin: "y"
       when: teardown_cleanup_tool.stat.exists
       changed_when: true
 
+    - name: Read mount and LVM facts
+      ansible.builtin.setup:
+        gather_subset: [hardware]
+        filter: [ansible_mounts, ansible_lvm]
+
     # microshift-cleanup-data removes the pods but leaves kubelet's volume
-    # mounts (e.g. LVMS PVCs), which keeps the LVs open. Unmount deepest first.
+    # mounts (e.g. LVMS PVCs), which keeps the LVs open. Unmount deepest first;
+    # lazy (-l) because a busy mount must not stop the teardown, which
+    # ansible.posix.mount (state: unmounted) can't do.
     - name: Unmount leftover kubelet volume mounts
-      ansible.builtin.shell: |
-        set -o pipefail
-        mounts=$(findmnt -rn -o TARGET | { grep '^/var/lib/kubelet/' || true; } | sort -r)
-        for m in $mounts; do umount -l "$m" && echo "$m"; done
-        exit 0
+      ansible.builtin.command: umount -l {{ item }}  # noqa: command-instead-of-module -- lazy unmount, no module option
+      loop: >-
+        {{ ansible_facts.mounts | map(attribute='mount')
+           | select('match', '/var/lib/kubelet/') | unique | sort(reverse=true) | list }}
       register: teardown_umount
-      changed_when: teardown_umount.stdout | length > 0
+      changed_when: teardown_umount.rc == 0
+      failed_when: false
 
-    - name: List LVMS (TopoLVM) logical volumes
-      # TopoLVM names its LVs by UUID, thick or thin; the OS LVs (root, swap)
-      # and the thin pools themselves (storage.yml) are left alone.
-      ansible.builtin.shell: >-
-        set -o pipefail;
-        lvs --noheadings -o vg_name,lv_name 2>/dev/null
-        | awk -v vgs=" {{ teardown_vgs | join(' ') }} "
-        'index(vgs, " " $1 " ") && $2 ~ /^[0-9a-f]{8}-[0-9a-f-]{27}$/ {print $1 "/" $2}'
-      register: teardown_lvms_lvs
-      changed_when: false
-
-    - name: Remove LVMS logical volumes
+    # TopoLVM names its LVs by UUID, thick or thin; the OS LVs (root, swap)
+    # and the thin pools themselves (storage.yml) are left alone.
+    - name: Remove LVMS (TopoLVM) logical volumes
       community.general.lvol:
-        vg: "{{ item.split('/')[0] }}"
-        lv: "{{ item.split('/')[1] }}"
+        vg: "{{ item.value.vg }}"
+        lv: "{{ item.key }}"
         state: absent
         force: true
-      loop: "{{ teardown_lvms_lvs.stdout_lines }}"
+      loop: >-
+        {{ ansible_facts.lvm.lvs | default({}) | dict2items
+           | selectattr('value.vg', 'in', teardown_vgs)
+           | selectattr('key', 'match', '^[0-9a-f]{8}-[0-9a-f-]{27}$') | list }}
+      loop_control:
+        label: "{{ item.value.vg }}/{{ item.key }}"
 
     - name: Check whether this is an image-mode (bootc) host
       ansible.builtin.stat:
@@ -88,6 +91,9 @@
         - /etc/crio/openshift-pull-secret
         - /etc/microshift/argocd-repo.yaml
         - /etc/keepalived/keepalived.conf
+        - /usr/libexec/keepalived/microshift_check.py
+        - /usr/libexec/keepalived/app_role.py
+        - /usr/libexec/keepalived/app_role_sync.py
         - /usr/libexec/keepalived/microshift_check.sh
         - /usr/libexec/keepalived/app_role.sh
         - /usr/libexec/keepalived/app_role_sync.sh

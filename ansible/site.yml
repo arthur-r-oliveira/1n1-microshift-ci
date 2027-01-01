@@ -7,8 +7,13 @@
       ansible.builtin.assert:
         that:
           - microshift_pull_secret | length > 0
+          # A whole JSON document: a truncated value would replace the nodes'
+          # pull secret and break every image pull (FAILURES.md #42).
+          - microshift_pull_secret | trim is match('[{]')
+          - microshift_pull_secret | trim is search('[}]$')
+          - "'\"auths\"' in microshift_pull_secret"
           - keepalived_active_vips | length > 0
-        fail_msg: PULL_SECRET and VIP_ADDRESS must be set in the environment.
+        fail_msg: PULL_SECRET (the whole pull-secret JSON) and VIP_ADDRESS must be set in the environment.
 
     # Image mode (bootc, user-docs/IMAGE-MODE.md): the packages come with the
     # image, so repo and dnf tasks are skipped and only their presence is checked.
@@ -30,9 +35,10 @@
       ansible.builtin.assert:
         that: item in ansible_facts.packages
         fail_msg: "{{ item }} is not in the bootc image; rebuild it from bootc/Containerfile."
-      loop: [microshift, microshift-gitops, openshift-clients, keepalived, tcpdump]
+      loop: [microshift, microshift-gitops, openshift-clients, keepalived, tcpdump, nmstate]
   roles:
     - timesync
+    - nmstate  # host networking as nmstate state files (vip_nic, lab_nets, prp)
     - vip_nic
     - lab_nets
     - prp

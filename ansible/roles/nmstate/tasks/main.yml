@@ -1,0 +1,30 @@
+---
+# Host networking is declared as nmstate state files in /etc/nmstate (the same
+# YAML as an OpenShift NodeNetworkConfigurationPolicy desiredState) and
+# applied by RHEL's nmstate.service. No nmcli. Roles vip_nic, lab_nets and prp
+# write their files with tasks_from: apply. The management NIC (and br-ex,
+# which MicroShift builds on it) is never declared, so nmstate leaves it alone.
+- name: Install nmstate (package mode)
+  ansible.builtin.dnf:
+    name: nmstate
+    state: present
+  when: not (os_image_mode | default(false))
+
+# Keep each state file after it is applied and write a copy with the .applied
+# suffix: the default renames the file, so the next template run would write
+# it again and report a change every time. nmstate.service then applies only
+# files that differ from their .applied copy.
+- name: Keep state files after they are applied
+  ansible.builtin.copy:
+    dest: "{{ nmstate_dir }}/nmstate.conf"
+    mode: "0644"
+    content: |
+      # Managed by Ansible (1n1-microshift-ci).
+      [service]
+      keep_state_file_after_apply = true
+
+# Enabled, it re-applies changed files at boot; unchanged files are skipped.
+- name: Enable nmstate.service
+  ansible.builtin.systemd_service:
+    name: nmstate
+    enabled: true
