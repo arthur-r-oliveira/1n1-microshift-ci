@@ -240,3 +240,17 @@ def test_island_split_each_client_keeps_writing(islands):
     for c in ("A", "B"):
         v = i.verify(c)
         assert v["writes_lost"] == 0 and v["identical"], (c, v)
+
+
+def test_plc_in_step_covers_both_modes():
+    """T26's convergence check on the lab (run_tests.plc_in_step): single-writer
+    status has no version vector, and used to never count as converged."""
+    import run_tests
+    sw = {"mode": "single-writer", "setpoint": 5.0, "last_seq": 40}
+    assert run_tests.plc_in_step(sw, dict(sw))
+    assert not run_tests.plc_in_step(sw, {**sw, "last_seq": 39})
+    assert not run_tests.plc_in_step(sw, {**sw, "setpoint": 6.0})
+    isl = {"mode": "islands", "setpoint": 5.0, "vv": {"node01": 3, "node02": 2}, "last_seq": 5}
+    assert run_tests.plc_in_step(isl, dict(isl))
+    assert not run_tests.plc_in_step(isl, {**isl, "vv": {"node01": 3, "node02": 1}})
+    assert not run_tests.plc_in_step(None, isl)

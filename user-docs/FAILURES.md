@@ -48,6 +48,7 @@ Status: **fixed** (with the guard that catches a regression), **open**, or **by 
 | 38 | Lab / T26 | First clean T26 runs: write gaps of 1.1–2.0 s and wrong conflict counts, from four causes (frozen VM's clock, carrier loss, islands promotion stop, runner windows) | fixed |
 | 39 | Test runner / T27 | T27c expected a MASTER/MASTER split of the shadow VRRP instance; the double-LAN cut put it into FAULT on both nodes instead | fixed (expectation) |
 | 40 | Unit tests / T26 | `test_replication_cut_only_keeps_one_writer` failed on a GitHub-hosted lint runner (1 setpoint conflict, expected 0): start-up writes to the home node raced the peer cut | fixed |
+| 41 | Test runner / T26 | Single-writer runs always reported "converged False" for T26b–d: the check needed a version vector, which only islands mode reports | fixed |
 
 ## Replication and application behaviour
 
@@ -396,6 +397,16 @@ T20 also reported "node02 MASTER 16.65 s after the cut", which is impossible wit
 **Fix:** `Islands.settled()` waits until both clients ack on node01, lets the journals converge, and records each node's conflict count. The test now asserts that the cut adds no conflict.
 
 **Guard:** same as T26c on the lab: a phase is judged by its delta, not by state left over from start-up.
+
+### 41. T26 never converged in single-writer mode (fixed)
+
+**Symptom:** T26b, T26c and T26d reported "journals converged False" in both single-writer runs so far: the local KVM run of 1 Jan 2027 and CI run #45. T26d added "92.74 s after the heal". T26 is informational in single-writer mode, so neither run failed. Every earlier T26 run was in islands mode.
+
+**Root cause:** T26's `converge()` waited for both PLCs to report equal version vectors, and required one to be present. The PLC reports `vv` only in islands mode. In single-writer mode the check could never succeed: it waited out its 90 s timeout three times per run (about 4.5 min) and reported False, whatever the journals held.
+
+**Fix:** `plc_in_step()` compares setpoints, plus version vectors when the status has them (islands) or journal lengths when it doesn't (single-writer), the same comparison T24 uses.
+
+**Guard:** `test_direct_local.py::test_plc_in_step_covers_both_modes`.
 
 ## Behaviour by design, reported as findings
 
