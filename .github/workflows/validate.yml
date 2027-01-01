@@ -3,9 +3,9 @@ name: Validate 1+1 MicroShift failover
 on:
   push:
     branches: [main]
-    paths: ["ansible/**", "apps/**", "tools/**", "dashboard/**", ".github/workflows/validate.yml"]
+    paths: ["ansible/**", "apps/**", "tools/**", "tests/**", "dashboard/**", ".github/workflows/validate.yml"]
   pull_request:
-    paths: ["ansible/**", "apps/**", "tools/**", "dashboard/**", ".github/workflows/validate.yml"]
+    paths: ["ansible/**", "apps/**", "tools/**", "tests/**", "dashboard/**", ".github/workflows/validate.yml"]
   schedule:
     # Weekly, Mondays 16:30 Europe/Lisbon, with the disruptive extras. Cron is
     # UTC, so there is one entry per Lisbon offset (summer UTC+1, winter UTC+0)
