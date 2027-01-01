@@ -170,3 +170,84 @@ tr.total td { font-weight: 600; }
 /* A run that stopped before the tests (lint or deploy failed): status "serious", with its own icon and label. */
 .badge.error .ico { background: var(--serious); }
 .cell-error { background: var(--serious); }
+
+/* ---------------------------------------------------------- Why it matters */
+.hero { padding: 8px 0 16px; max-width: 82ch; }
+.eyebrow { margin: 0 0 6px; font-size: 12px; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--series-1); }
+.hero-title { font-size: 24px; line-height: 1.25; margin: 0 0 10px; }
+.lede { font-size: 15px; margin: 0 0 8px; color: var(--text-primary); }
+.why-tiles { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.why-tiles .value { font-size: 32px; }
+.sowhat { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-bottom: 16px; }
+.sowhat .card { margin: 0; }
+.sowhat h3, .persona h3 { margin: 0 0 6px; }
+.sowhat p, .persona p { margin: 0; color: var(--text-secondary); }
+
+.scene-controls { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 12px 0 4px; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.seg button { font: inherit; background: transparent; color: var(--text-secondary); border: 0; padding: 6px 12px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button[aria-pressed="true"] { background: color-mix(in srgb, var(--series-1) 14%, transparent); color: var(--text-primary); font-weight: 600; }
+.seg button:focus-visible, #scene-play:focus-visible { outline: 2px solid var(--series-1); outline-offset: 2px; }
+.scrub { display: inline-flex; gap: 8px; align-items: center; color: var(--text-secondary); }
+.scrub input { width: clamp(140px, 24vw, 320px); accent-color: var(--series-1); }
+.clock { font-variant-numeric: tabular-nums; color: var(--text-primary); font-weight: 600; min-width: 20ch; }
+.scene-what { max-width: 90ch; }
+.scene svg { display: block; width: 100%; max-width: 920px; height: auto; margin: 4px 0; }
+.scene .scene-box { fill: var(--page); stroke: var(--border); stroke-width: 1; transition: opacity 0.3s, stroke 0.3s; }
+.scene .scene-title { fill: var(--text-primary); font-size: 16px; font-weight: 600; }
+.scene .scene-sub { fill: var(--text-secondary); font-size: 12px; }
+.scene .scene-role { fill: var(--text-primary); font-size: 13px; font-weight: 600; }
+.scene .node.active .node-box { stroke: var(--text-secondary); stroke-width: 1.5; }
+.scene .node.down { opacity: 0.55; }
+.scene .node.lost .node-box { stroke: var(--critical); stroke-dasharray: 5 4; stroke-width: 1.5; }
+.scene .scene-link { stroke: var(--axis); stroke-width: 2; }
+.scene .scene-link.off { stroke: var(--critical); stroke-dasharray: 4 4; }
+.scene .scene-hb { stroke: var(--muted); stroke-width: 1.5; stroke-dasharray: 2 4; }
+.scene .scene-hb.broken { stroke: var(--critical); }
+.scene .scene-hb-dot { fill: var(--text-secondary); }
+.scene .scene-dot { stroke: var(--surface-1); stroke-width: 2; }
+.scene .scene-vip circle { fill: var(--text-primary); }
+.scene .scene-vip text { fill: var(--page); font-size: 13px; font-weight: 700; }
+.scene .scene-vip.moving { animation: vip-pulse 0.8s ease-in-out infinite; }
+@keyframes vip-pulse { 50% { opacity: 0.35; } }
+.scene-caption { min-height: 2.9em; margin: 4px 0 8px; font-size: 15px; max-width: 90ch; }
+#scene-strip svg text { font-size: 12px; }
+
+.personas { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; margin-top: 10px; }
+.persona { background: var(--page); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; }
+.persona .evidence { margin-top: auto; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+table.compare th[scope="row"] { color: var(--text-secondary); white-space: normal; min-width: 140px; }
+table.compare td { min-width: 150px; }
+table.compare td.hl { background: color-mix(in srgb, var(--series-1) 8%, transparent); font-weight: 600; }
+.sources a { white-space: nowrap; }
+
+.trade, .next { margin: 8px 0 0; padding-left: 18px; }
+.trade li, .next li { margin: 0 0 10px; max-width: 95ch; }
+.trade li b { color: var(--text-primary); }
+
+@media (prefers-reduced-motion: reduce) {
+  .scene .scene-vip.moving { animation: none; opacity: 0.5; }
+  .scene .scene-box { transition: none; }
+}
+
+/* Direct clients and replication scenes */
+.scene .scene-session { stroke: var(--grid); stroke-width: 1.5; stroke-dasharray: 3 4; }
+.scene .scene-write { stroke-width: 2.5; opacity: 0.55; }
+.scene .scene-repl { stroke: var(--muted); stroke-width: 2; stroke-dasharray: 2 4; }
+.scene .scene-repl.broken { stroke: var(--critical); stroke-dasharray: 6 4; }
+.scene .scene-vip.small text { font-size: 11px; }
+.scene .node.active .node-box { stroke: var(--text-secondary); stroke-width: 1.5; }
+.scene .log-track { fill: var(--grid); }
+.scene .log-base { fill: var(--neutral); }
+.scene .log-count { font-size: 11px; }
+.scene .discarded { fill: var(--muted) !important; opacity: 0.55; }
+.scene .log-strike { stroke: var(--text-primary); stroke-width: 1.5; }
+.tag { display: inline-block; vertical-align: middle; margin-left: 6px; padding: 1px 8px; border: 1px solid var(--border); border-radius: 999px; font-size: 12px; font-weight: 600; color: var(--text-secondary); }
+.tag:empty { display: none; }
+.tag.warn { border-color: color-mix(in srgb, var(--warning) 70%, transparent); background: color-mix(in srgb, var(--warning) 14%, transparent); color: var(--text-primary); }
+.schematic-note { display: inline-block; margin: 4px 0; padding: 4px 10px; border-left: 3px solid var(--warning); background: color-mix(in srgb, var(--warning) 10%, transparent); font-size: 13px; color: var(--text-primary); }
+.seg[hidden] { display: none; }
+button:disabled { opacity: 0.5; cursor: default; }
+input[type="range"]:disabled { opacity: 0.5; }
